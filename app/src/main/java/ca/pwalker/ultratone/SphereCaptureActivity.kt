@@ -1,0 +1,173 @@
+package ca.pwalker.ultratone
+
+import android.os.Bundle
+import android.hardware.*
+import android.view.*
+import android.widget.*
+import androidx.activity.ComponentActivity
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import java.io.File
+import org.json.JSONObject
+import kotlin.math.*
+
+/** Capture-only engineering build. Source JPEGs and sensor poses are retained for stitching tests. */
+class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
+    private lateinit var sensors: SensorManager
+    private lateinit var preview: PreviewView
+    private lateinit var status: TextView
+    private lateinit var guide: View
+    private lateinit var directory: File
+    private var capture: ImageCapture? = null
+    private var provider: ProcessCameraProvider? = null
+    private var active = false
+    private var busy = false
+    private var rotation = FloatArray(9)
+    private var origin: FloatArray? = null
+    private var timestamp = 0L
+    private var stableSince = 0L
+    private var previous: FloatArray? = null
+    private var current = floatArrayOf(0f,0f,1f)
+    private val targets = mutableListOf<FloatArray>()
+    private val done = mutableSetOf<Int>()
+    private var nearest = -1
+    private var angle = 180.0
+    private fun dot(a: FloatArray,b: FloatArray) = (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]).coerceIn(-1f,1f)
+    private fun distance(a: FloatArray,b: FloatArray) = Math.toDegrees(acos(dot(a,b).toDouble()))
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        sensors = getSystemService(SENSOR_SERVICE) as SensorManager
+        directory = File(getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
+        val root = FrameLayout(this)
+        preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
+        root.addView(preview, FrameLayout.LayoutParams(-1,-1))
+        guide = object : View(this) {
+            private val paint = android.graphics.Paint(3)
+            override fun onDraw(c: android.graphics.Canvas) {
+                super.onDraw(c)
+                val x = width/2f; val y = height/2f
+                paint.color = 0xffffd54f.toInt(); paint.style = android.graphics.Paint.Style.STROKE; paint.strokeWidth = 4f
+                c.drawCircle(x,y,30f,paint)
+                val base = origin ?: return
+                for ((i,t) in targets.withIndex()) {
+                    if (i in done) continue
+                    val w = FloatArray(3) { j -> base[j*3]*t[0]+base[j*3+1]*t[1]+base[j*3+2]*t[2] }
+                    val dx = rotation[0]*w[0]+rotation[3]*w[1]+rotation[6]*w[2]
+                    val dy = rotation[1]*w[0]+rotation[4]*w[1]+rotation[7]*w[2]
+                    val dz = -(rotation[2]*w[0]+rotation[5]*w[1]+rotation[8]*w[2])
+                    if (dz <= 0.1f) continue
+                    val scale = min(width,height)*0.85f
+                    val displayRotation = windowManager.defaultDisplay.rotation
+                    val sx = when(displayRotation) { Surface.ROTATION_90 -> -dy; Surface.ROTATION_180 -> -dx; Surface.ROTATION_270 -> dy; else -> dx }
+                    val sy = when(displayRotation) { Surface.ROTATION_90 -> dx; Surface.ROTATION_180 -> -dy; Surface.ROTATION_270 -> -dx; else -> dy }
+                    paint.style = android.graphics.Paint.Style.FILL
+                    c.drawCircle(x+scale*sx/dz,y-scale*sy/dz,9f,paint)
+                }
+            }
+        }
+        root.addView(guide,FrameLayout.LayoutParams(-1,-1))
+        val controls = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(0xcc000000.toInt()) }
+        status = TextView(this).apply { setTextColor(-1); text="Stand still at head height. Start facing forward."; gravity=Gravity.CENTER; textSize=16f }
+        controls.addView(status)
+        val buttons = LinearLayout(this)
+        fun button(label:String, action:()->Unit) { buttons.addView(Button(this).apply { text=label; setOnClickListener { action() } },LinearLayout.LayoutParams(0,-2,1f)) }
+        button("Start") { if (!active && !busy && timestamp!=0L && capture!=null && done.isEmpty()) startSession() }
+        button("Undo") { if (!busy && done.isNotEmpty()) { val i=done.last(); done.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
+        button("Finish") { if (!busy) { active=false; exportDataset() } }
+        controls.addView(buttons)
+        root.addView(controls,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
+        setContentView(root)
+        val future=ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            if (isFinishing || isDestroyed) return@addListener
+            try {
+                provider=future.get()
+                val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
+                val ic=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF).build()
+                provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic)
+                capture=ic
+            } catch(e:Exception) { status.text="Camera unavailable: "+e.message }
+        },ContextCompat.getMainExecutor(this))
+    }
+    private fun startSession() {
+        // Establish a level reference frame using gravity and the initial optical heading.
+        val forward=floatArrayOf(-rotation[2],-rotation[5],0f)
+        val n=hypot(forward[0],forward[1]); if(n<0.2f) { status.text="Point toward the horizon first"; return }
+        val fx=forward[0]/n; val fy=forward[1]/n
+        origin=floatArrayOf(fy,0f,fx,-fx,0f,fy,0f,1f,0f)
+        targets.clear()
+        for (pitch in -90..90 step 30) {
+            val p=Math.toRadians(pitch.toDouble())
+            val count=if(abs(pitch)==90) 1 else max(1,(12*cos(p)).roundToInt())
+            for(i in 0 until count) {
+                val a=2*PI*i/count
+                targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
+            }
+        }
+        active=true
+    }
+    override fun onResume() {
+        super.onResume()
+        val sensor=sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        if(sensor==null) status.text="Orientation sensor unavailable" else sensors.registerListener(this,sensor,SensorManager.SENSOR_DELAY_GAME)
+    }
+    override fun onPause() { active=false; sensors.unregisterListener(this); super.onPause() }
+    override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int) {}
+    override fun onSensorChanged(event:SensorEvent) {
+        SensorManager.getRotationMatrixFromVector(rotation,event.values)
+        timestamp=event.timestamp
+        val b=origin ?: return
+        val world=floatArrayOf(-rotation[2],-rotation[5],-rotation[8])
+        current=FloatArray(3){ j -> b[j]*world[0]+b[3+j]*world[1]+b[6+j]*world[2] }
+        val old=previous; previous=current.copyOf()
+        nearest=targets.indices.filter { it !in done }.minByOrNull { distance(current,targets[it]) } ?: -1
+        angle=if(nearest>=0) distance(current,targets[nearest]) else 180.0
+        guide.invalidate()
+        if(!active || busy) return
+        if(nearest<0) { active=false; exportDataset(); return }
+        status.text="${done.size}/${targets.size} captured • nearest ${angle.roundToInt()}°"
+        if(angle<3 && old!=null && distance(old,current)<0.35) {
+            if(stableSince==0L) stableSince=timestamp
+            if(timestamp-stableSince>350_000_000L) takeFrame(nearest)
+        } else stableSince=0L
+    }
+    private fun takeFrame(i:Int) {
+        val ic=capture ?: return
+        busy=true; stableSince=0
+        val pose=rotation.copyOf(); val time=timestamp
+        ic.targetRotation=windowManager.defaultDisplay.rotation
+        val file=File(directory,"frame-$i.jpg")
+        ic.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(this),object:ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(result:ImageCapture.OutputFileResults) {
+                try {
+                    File(directory,"frame-$i.json").writeText(JSONObject().put("target",i).put("sensorTimestampNs",time).put("rotationMatrix",org.json.JSONArray(pose.toList())).put("targetDirection",org.json.JSONArray(targets[i].toList())).toString())
+                    done.add(i)
+                } catch(e:Exception) { file.delete(); status.text="Metadata save failed" }
+                busy=false; guide.invalidate()
+            }
+            override fun onError(exception:ImageCaptureException) { busy=false; status.text="Capture failed; try again" }
+        })
+    }
+    private fun exportDataset() {
+        if(done.isEmpty()) { status.text="No photographs captured"; return }
+        status.text="Saving source dataset…"
+        Thread {
+            try {
+                val zip=File(directory.parentFile,directory.name+".zip")
+                java.util.zip.ZipOutputStream(zip.outputStream()).use { out ->
+                    directory.listFiles()?.sortedBy { it.name }?.forEach { f -> out.putNextEntry(java.util.zip.ZipEntry(f.name)); f.inputStream().use { it.copyTo(out) }; out.closeEntry() }
+                }
+                runOnUiThread {
+                    if(isFinishing || isDestroyed) return@runOnUiThread
+                    val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",zip)
+                    val intent=android.content.Intent(android.content.Intent.ACTION_SEND).apply { type="application/zip"; putExtra(android.content.Intent.EXTRA_STREAM,uri); addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                    status.text="Dataset saved: ${done.size} photographs"
+                    startActivity(android.content.Intent.createChooser(intent,"Share sphere dataset"))
+                }
+            } catch(e:Exception) { runOnUiThread { status.text="Export failed: "+e.message } }
+        }.start()
+    }
+}
