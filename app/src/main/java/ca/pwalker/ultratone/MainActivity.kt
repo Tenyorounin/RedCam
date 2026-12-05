@@ -657,6 +657,7 @@ class MainActivity : ComponentActivity() {
             addView(pill("User guide") { showUserGuide() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f).apply { marginEnd = dp(6) })
             addView(pill("Quick tutorial") { startTutorial() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f))
         }
+        moreMenuPanel.addView(pill("Photo Sphere (test)") { if (!isBusy && !longExposureHoldActive) startActivity(Intent(this, SphereCaptureActivity::class.java)) }, LinearLayout.LayoutParams(-1, dp(32)))
         moreMenuPanel.addView(helpButtons, LinearLayout.LayoutParams(-1, dp(26)).apply { topMargin = dp(6) })
         moreMenuPanel.addView(pill("Support UltraTone") { showSupportDialog() }.apply {
             textSize = 10f
