@@ -19,6 +19,8 @@
         android:usesCleartextTraffic="false">
         <service android:name=".PhotoProcessingService" android:exported="false"
             android:foregroundServiceType="mediaProcessing|dataSync" />
+        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.spherefiles" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/sphere_paths" /></provider>
+        <activity android:name=".SphereCaptureActivity" android:exported="false" />
         <activity android:name=".AlbumActivity" android:exported="false" />
         <activity
             android:name=".MainActivity"
