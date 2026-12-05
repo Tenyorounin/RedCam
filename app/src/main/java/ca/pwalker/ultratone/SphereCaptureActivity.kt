@@ -24,7 +24,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var provider: ProcessCameraProvider? = null
     private var active = false
     private var busy = false
-    private var rotation = FloatArray(9)
+    private var sensorRotation = FloatArray(9)
     private var origin: FloatArray? = null
     private var timestamp = 0L
     private var stableSince = 0L
@@ -55,9 +55,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 for ((i,t) in targets.withIndex()) {
                     if (i in done) continue
                     val w = FloatArray(3) { j -> base[j*3]*t[0]+base[j*3+1]*t[1]+base[j*3+2]*t[2] }
-                    val dx = rotation[0]*w[0]+rotation[3]*w[1]+rotation[6]*w[2]
-                    val dy = rotation[1]*w[0]+rotation[4]*w[1]+rotation[7]*w[2]
-                    val dz = -(rotation[2]*w[0]+rotation[5]*w[1]+rotation[8]*w[2])
+                    val dx = sensorRotation[0]*w[0]+sensorRotation[3]*w[1]+sensorRotation[6]*w[2]
+                    val dy = sensorRotation[1]*w[0]+sensorRotation[4]*w[1]+sensorRotation[7]*w[2]
+                    val dz = -(sensorRotation[2]*w[0]+sensorRotation[5]*w[1]+sensorRotation[8]*w[2])
                     if (dz <= 0.1f) continue
                     val scale = min(width,height)*0.85f
                     val displayRotation = windowManager.defaultDisplay.rotation
@@ -94,7 +94,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     }
     private fun startSession() {
         // Establish a level reference frame using gravity and the initial optical heading.
-        val forward=floatArrayOf(-rotation[2],-rotation[5],0f)
+        val forward=floatArrayOf(-sensorRotation[2],-sensorRotation[5],0f)
         val n=hypot(forward[0],forward[1]); if(n<0.2f) { status.text="Point toward the horizon first"; return }
         val fx=forward[0]/n; val fy=forward[1]/n
         origin=floatArrayOf(fy,0f,fx,-fx,0f,fy,0f,1f,0f)
@@ -117,10 +117,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     override fun onPause() { active=false; sensors.unregisterListener(this); super.onPause() }
     override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int) {}
     override fun onSensorChanged(event:SensorEvent) {
-        SensorManager.getRotationMatrixFromVector(rotation,event.values)
+        SensorManager.getRotationMatrixFromVector(sensorRotation,event.values)
         timestamp=event.timestamp
         val b=origin ?: return
-        val world=floatArrayOf(-rotation[2],-rotation[5],-rotation[8])
+        val world=floatArrayOf(-sensorRotation[2],-sensorRotation[5],-sensorRotation[8])
         current=FloatArray(3){ j -> b[j]*world[0]+b[3+j]*world[1]+b[6+j]*world[2] }
         val old=previous; previous=current.copyOf()
         nearest=targets.indices.filter { it !in done }.minByOrNull { distance(current,targets[it]) } ?: -1
@@ -137,7 +137,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private fun takeFrame(i:Int) {
         val ic=capture ?: return
         busy=true; stableSince=0
-        val pose=rotation.copyOf(); val time=timestamp
+        val pose=sensorRotation.copyOf(); val time=timestamp
         ic.targetRotation=windowManager.defaultDisplay.rotation
         val file=File(directory,"frame-$i.jpg")
         ic.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(this),object:ImageCapture.OnImageSavedCallback {
