@@ -22,9 +22,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        val labels=arrayOf("Camera calibration","Pairwise matching","Joint alignment","Local mesh","Exposure compensation","Strong feather weighting","Colour compensation","Regional overlap weighting")
-        val checked=booleanArrayOf(options.calibration,options.matching,options.joint,options.mesh,options.exposure,options.feather,options.color,options.seam)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_-> options=SphereStitcher.Options(checked[0],checked[1],checked[2],checked[3],checked[4],checked[5],checked[6],checked[7]) }.setNegativeButton("Cancel",null).show()
+        val labels=arrayOf("Camera calibration","Pairwise matching","Joint alignment","Local mesh","Exposure compensation","Strong feather weighting","Colour compensation","Regional overlap weighting","Depth-aware mesh","Lens distortion correction")
+        val checked=booleanArrayOf(options.calibration,options.matching,options.joint,options.mesh,options.exposure,options.feather,options.color,options.seam,options.depth,options.distortion)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_-> options=SphereStitcher.Options(checked[0],checked[1],checked[2],checked[3],checked[4],checked[5],checked[6],checked[7],checked[8],checked[9]) }.setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File
@@ -85,7 +85,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val frames=work.listFiles()?.filter{it.extension=="jpg"} ?: emptyList()
                 require(frames.isNotEmpty() && frames.all{File(work,it.nameWithoutExtension+".json").isFile}){"Missing source frames or poses"}
                 val output=File(work,"result.tmp")
-                SphereStitcher.stitch(work,output,options){msg->runOnUiThread{status.text=msg}}
+                SphereStitcher.stitch(work,output,options,applicationContext){msg->runOnUiThread{status.text=msg}}
                 val values=android.content.ContentValues().apply{
                     put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,"UltraTone-sphere-reprocessed-"+System.currentTimeMillis()+".jpg")
                     put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
@@ -340,7 +340,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val output=File(cacheDir,directory.name+".jpg")
                 var stitchError:String?=null
                 try {
-                    SphereStitcher.stitch(directory,output,options){ msg -> runOnUiThread { status.text=msg } }
+                    SphereStitcher.stitch(directory,output,options,applicationContext){ msg -> runOnUiThread { status.text=msg } }
                     val values=android.content.ContentValues().apply {
                         put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,"UltraTone-"+directory.name+".jpg")
                         put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
