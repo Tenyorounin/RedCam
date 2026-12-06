@@ -58,6 +58,7 @@ object SphereStitcher {
         val reference=IntArray(lowW*lowH)
         val weights=IntArray(lowW*lowH)
         
+        val visibility=FloatArray(width*height){Float.POSITIVE_INFINITY}
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
         val coarseR=FloatArray(lowW*lowH);val coarseG=FloatArray(lowW*lowH);val coarseB=FloatArray(lowW*lowH);val coarseW=FloatArray(lowW*lowH)
         val fineR=red;val fineG=green;val fineB=blue;val fineW=total
@@ -318,7 +319,7 @@ object SphereStitcher {
                     val v=ray(x+0.5,y+0.5,lowW,lowH)
                     val world=SphereGeometry.V(v[0],v[1],v[2])
                     val distance=scale/(0.15+depths[k])
-                    val source=(world*distance-center).unit()
+                    val source=(world*distance-center).unit().rotate(reconstruction.rotations[index]*(-1.0))
                     val az=atan2(source.x,source.y)-heading
                     val sx=((az/(2*PI)+0.5)*lowW-x-0.5+lowW*1.5)%lowW-lowW/2
                     val sy=(0.5-asin(source.z.coerceIn(-1.0,1.0))/PI)*lowH-y-0.5
@@ -430,7 +431,17 @@ object SphereStitcher {
                     val a=((x+0.5+sx*8)/width-0.5)*2*PI+heading
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
-                    val i=y*width+x;val weight=(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/8)*lowW+x/8]
+                    val i=y*width+x
+                    if(reconstruction!=null && options.occlusion && depthMap!=null && !options.multiband){
+                        val k=(y/8/step).coerceIn(0,rows-1)*cols+(x/8/step)%cols
+                        val distance=reconstruction.scales[index]/(0.15+depths[k])
+                        val ray=SphereGeometry.V(sin(a)*cb,cos(a)*cb,z).rotate(reconstruction.rotations[index])
+                        val range=(reconstruction.centers[index]+ray*distance).norm().toFloat()
+                        if(range>visibility[i]*1.25f)continue
+                        if(range<visibility[i]*0.8f){red[i]=0f;green[i]=0f;blue[i]=0f;total[i]=0f}
+                        visibility[i]=min(visibility[i],range)
+                    }
+                    val weight=(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/8)*lowW+x/8]
                     if(!options.multiband) red[i]+=((c shr 16 and 255)*gains[0]).coerceAtMost(255.0).toFloat()*weight
                     if(!options.multiband) green[i]+=((c shr 8 and 255)*gains[1]).coerceAtMost(255.0).toFloat()*weight
                     if(!options.multiband) blue[i]+=((c and 255)*gains[2]).coerceAtMost(255.0).toFloat()*weight
@@ -462,7 +473,7 @@ object SphereStitcher {
         }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
-        val report=JSONObject().put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
+        val report=JSONObject().put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null).put("engine",if(reconstruction!=null)"3D" else "legacy").put("angularResidual",reconstruction?.residual ?: -1.0).put("cameraCenters",org.json.JSONArray(reconstruction?.centers?.map{listOf(it.x,it.y,it.z)} ?: emptyList<List<Double>>())).put("rotationCorrections",org.json.JSONArray(reconstruction?.rotations?.map{it.norm()*180/PI} ?: emptyList<Double>()))
         android.util.Log.i("UltraToneSphere",report.toString())
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
