@@ -44,7 +44,7 @@ object SphereStitcher {
         val lowW=512;val lowH=256
         val reference=IntArray(lowW*lowH)
         val weights=IntArray(lowW*lowH)
-        val winner=FloatArray(width*height)
+        
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
         val first=load(files[files.size/2])
         val heading=atan2(-first.r[2].toDouble(),-first.r[5].toDouble())
@@ -93,8 +93,9 @@ object SphereStitcher {
                         val j=ty*lowW+(cx+ox+sx+lowW)%lowW
                         if(weights[i]<20||projected[j] ushr 24 <20||weights[i+lowW]<20||projected[j+lowW] ushr 24 <20)continue
                         val a=lum(reference[i])-lum(reference[i+lowW]);val b=lum(projected[j])-lum(projected[j+lowW])
-                        if(abs(a)+abs(b)<10)continue
-                        cost+=min(45,abs(a-b));n++
+                        val ar=lum(reference[i])-lum(reference[yy*lowW+(cx+ox+1+lowW)%lowW]);val br=lum(projected[j])-lum(projected[ty*lowW+(cx+ox+sx+1+lowW)%lowW])
+                        if(abs(a)+abs(b)+abs(ar)+abs(br)<16)continue
+                        cost+=min(45,abs(a-b))+min(45,abs(ar-br));n++
                     }
                     if(n>=10){
                         val score=cost/n+0.35*(abs(sx-dx)+abs(sy-dy))
@@ -141,18 +142,7 @@ object SphereStitcher {
                     val a=((x+0.5+sx*8)/width-0.5)*2*PI+heading
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
-                    val i=y*width+x;val weight=w*w*w*w
-                    // Prefer a single source where overlap disagrees, feather only consistent pixels.
-                    val old=total[i]
-                    if(old>0f){
-                        val previous=(red[i]*0.299f+green[i]*0.587f+blue[i]*0.114f)/old
-                        val delta=abs(previous-lum(c)*gain)
-                        if(delta>22){
-                            if(weight<=winner[i])continue
-                            red[i]=0f;green[i]=0f;blue[i]=0f;total[i]=0f
-                        }
-                    }
-                    winner[i]=max(winner[i],weight)
+                    val i=y*width+x;val weight=w*w*w*w*w*w*w*w
                     red[i]+=((c shr 16 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     green[i]+=((c shr 8 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     blue[i]+=((c and 255)*gain).coerceAtMost(255.0).toFloat()*weight
