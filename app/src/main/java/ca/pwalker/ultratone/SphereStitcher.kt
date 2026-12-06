@@ -8,8 +8,9 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double)
-    private fun load(file:File):Frame {
+    private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
         val a=j.getJSONArray("rotationMatrix")
         val r=FloatArray(9){a.getDouble(it).toFloat()}
@@ -19,8 +20,8 @@ object SphereStitcher {
         val ex=ExifInterface(file.path)
         val focal=ex.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH,0.0)
         val sw=j.optDouble("sensorWidthMm",0.0);val sh=j.optDouble("sensorHeightMm",0.0)
-        val fx=if(focal>0 && sw>0) focal*w/sw else w/1.35
-        val fy=if(focal>0 && sh>0) focal*h/sh else fx
+        val fx=if(options.calibration && focal>0 && sw>0) focal*w/sw else w/1.35
+        val fy=if(options.calibration && focal>0 && sh>0) focal*h/sh else fx
         return Frame(p,w,h,r,fx,fy,w/2.0,h/2.0)
     }
     private fun File.resolveSibling(name:String)=File(parentFile,name)
@@ -37,7 +38,7 @@ object SphereStitcher {
         val weight=(edge*510).toInt().coerceIn(1,255)
         return (f.pixels[iy*f.w+ix] and 0xffffff) or (weight shl 24)
     }
-    fun stitch(dir:File,out:File,progress:(String)->Unit) {
+    fun stitch(dir:File,out:File,options:Options=Options(),progress:(String)->Unit) {
         val files=dir.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
         require(files.isNotEmpty())
         val width=4096;val height=2048
@@ -46,7 +47,7 @@ object SphereStitcher {
         val weights=IntArray(lowW*lowH)
         
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
-        val first=load(files[files.size/2])
+        val first=load(files[files.size/2],options)
         val heading=atan2(-first.r[2].toDouble(),-first.r[5].toDouble())
         fun ray(px:Double,py:Double,w:Int,h:Int):DoubleArray {
             val a=(px/w-0.5)*2*PI+heading
@@ -56,7 +57,7 @@ object SphereStitcher {
         // Project each original independently; no accumulated mosaic participates in global matching.
         val projections=files.mapIndexed { index,file ->
             progress("Preparing overlap ${index+1}/${files.size}")
-            val f=load(file)
+            val f=load(file,options)
             IntArray(lowW*lowH){i->
                 val v=ray(i%lowW+0.5,i/lowW+0.5,lowW,lowH)
                 sample(f,v[0],v[1],v[2])
@@ -74,7 +75,7 @@ object SphereStitcher {
             if(candidates.size<35)continue
             var best=Double.POSITIVE_INFINITY;var zero=Double.POSITIVE_INFINITY
             var bx=0;var by=0;var support=0
-            for(dy in -7..7)for(dx in -10..10){
+            for(dy in if(options.matching) -7..7 else 0..0)for(dx in if(options.matching) -10..10 else 0..0){
                 var cost=0.0;var n=0
                 for(i in candidates){
                     val x=i%lowW;val y=i/lowW
@@ -98,7 +99,7 @@ object SphereStitcher {
         }
         // Robust joint graph relaxation with a sensor prior on every node.
         val gx=DoubleArray(files.size);val gy=DoubleArray(files.size)
-        repeat(60){
+        repeat(if(options.joint && options.matching) 60 else 0){
             val nx=DoubleArray(files.size);val ny=DoubleArray(files.size);val nw=DoubleArray(files.size){1.5}
             for(e in edges){
                 val residual=hypot(gx[e.b]-gx[e.a]-e.dx,gy[e.b]-gy[e.a]-e.dy)
@@ -110,7 +111,7 @@ object SphereStitcher {
         }
         for((index,file) in files.withIndex()){
             progress("Stitching ${index+1}/${files.size} • ${edges.size} overlap matches")
-            val f=load(file)
+            val f=load(file,options)
             val projected=projections[index]
             val dx=gx[index].roundToInt();val dy=gy[index].roundToInt()
             // Build local reference exclusively from independently aligned neighboring originals.
@@ -131,7 +132,7 @@ object SphereStitcher {
             val step=16;val cols=lowW/step;val rows=lowH/step
             val mx=FloatArray(cols*rows){dx.toFloat()};val my=FloatArray(cols*rows){dy.toFloat()}
             val confidence=FloatArray(cols*rows)
-            for(gy in 1 until rows-1)for(gx in 0 until cols){
+            if(options.mesh) for(gy in 1 until rows-1)for(gx in 0 until cols){
                 val cx=gx*step;val cy=gy*step;val k=gy*cols+gx
                 var bestLocal=Double.POSITIVE_INFINITY;var baseline=Double.POSITIVE_INFINITY
                 var bx=dx;var by=dy
@@ -179,7 +180,7 @@ object SphereStitcher {
                 val i=y*lowW+x;val j=(y+dy)*lowW+(x+dx+lowW)%lowW
                 if(weights[i]>40 && projected[j] ushr 24 >40){sumA+=lum(reference[i]);sumB+=lum(projected[j]);count++}
             }
-            val gain=if(count>100 && sumB>0) (sumA/sumB).coerceIn(0.8,1.25) else 1.0
+            val gain=if(options.exposure && count>100 && sumB>0) (sumA/sumB).coerceIn(0.8,1.25) else 1.0
             for(y in 0 until lowH)for(x in 0 until lowW){
                 val yy=y+shift(my,x.toDouble(),y.toDouble()).roundToInt();if(yy !in 0 until lowH)continue
                 val i=y*lowW+x;val c=projected[yy*lowW+(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW];val w=c ushr 24
@@ -193,7 +194,7 @@ object SphereStitcher {
                     val a=((x+0.5+sx*8)/width-0.5)*2*PI+heading
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
-                    val i=y*width+x;val weight=w*w*w*w*w*w*w*w
+                    val i=y*width+x;val weight=if(options.feather) w*w*w*w*w*w*w*w else w
                     red[i]+=((c shr 16 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     green[i]+=((c shr 8 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     blue[i]+=((c and 255)*gain).coerceAtMost(255.0).toFloat()*weight
