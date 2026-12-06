@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val globalExposure:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val globalExposure:Boolean=true,val coherentSeams:Boolean=true,val structural:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -228,7 +228,9 @@ object SphereStitcher {
                     val yy=y+dy;if(yy !in 0 until lowH)continue
                     val a=projections[e.a][y*lowW+x];val b=projections[e.b][yy*lowW+(x+dx+lowW)%lowW]
                     if(a ushr 24<45||b ushr 24<45||lum(a) !in 30..220||lum(b) !in 30..220)continue
-                    for(k in 0..2){val sh=16-8*k;sums[k]+=ln(((a shr sh and 255)+8.0)/((b shr sh and 255)+8.0))}
+                    if((0..2).any{k->val sh=16-8*k;(a shr sh and 255) !in 20..235 || (b shr sh and 255) !in 20..235})continue
+                    val l=ln((lum(a)+8.0)/(lum(b)+8.0));if(abs(l)>0.25)continue
+                    for(k in 0..2){val sh=16-8*k;sums[k]+=l+(ln(((a shr sh and 255)+8.0)/((b shr sh and 255)+8.0))-l).coerceIn(-0.035,0.035)}
                     n++
                 }
                 if(n>=50)gainEdges.add(GainEdge(e.a,e.b,DoubleArray(3){sums[it]/n},min(5.0,n/100.0)))
@@ -240,10 +242,13 @@ object SphereStitcher {
                     weights[e.a]+=e.weight;weights[e.b]+=e.weight
                     for(k in 0..2){next[e.a][k]+=e.weight*(logs[e.b][k]-e.ratios[k]);next[e.b][k]+=e.weight*(logs[e.a][k]+e.ratios[k])}
                 }
-                for(i in logs.indices)for(k in 0..2)logs[i][k]=(0.5*logs[i][k]+0.5*next[i][k]/weights[i]).coerceIn(-0.35,0.35)
+                for(i in logs.indices)for(k in 0..2)logs[i][k]=(0.5*logs[i][k]+0.5*next[i][k]/weights[i]).coerceIn(-0.12,0.12)
             }
             for(i in logs.indices)for(k in 0..2)globalGains[i][k]=exp(if(options.color)logs[i][k] else logs[i].average())
         }
+        val seamOwner=IntArray(lowW*lowH){-1}
+        val seamQuality=FloatArray(lowW*lowH)
+        val seamColors=IntArray(lowW*lowH)
         try { for((index,file) in files.withIndex()){
             progress("Stitching ${index+1}/${files.size} • ${edges.size} overlap matches")
             val f=load(file,options)
@@ -305,6 +310,35 @@ object SphereStitcher {
                     }
                 }
                 if(baseline.isFinite() && bestLocal<baseline*0.8){mx[k]=bx.toFloat();my[k]=by.toFloat();confidence[k]=1f}
+            }
+            // Long coherent gradient runs supply additional normal-direction constraints.
+            if(options.structural && options.mesh){
+                for(k in mx.indices){
+                    val x=k%cols*step;val y=k/cols*step
+                    if(y<12||y>=lowH-12)continue
+                    var best=Double.POSITIVE_INFINITY;var bx=0;var by=0;var baseline=Double.POSITIVE_INFINITY
+                    for(oy in -3..3)for(ox in -3..3){
+                        var cost=0.0;var n=0
+                        for(j in -8..8 step 2)for(i in -8..8 step 2){
+                            val yy=y+j;val xx=(x+i+lowW)%lowW
+                            val sy=yy+my[k].roundToInt()+oy;if(sy !in 1 until lowH-1)continue
+                            val sx=(xx+mx[k].roundToInt()+ox+lowW)%lowW
+                            val p=yy*lowW+xx;val q=sy*lowW+sx
+                            if(weights[p]<40||projected[q] ushr 24<40)continue
+                            val ax=lum(reference[yy*lowW+(xx+1)%lowW])-lum(reference[yy*lowW+(xx+lowW-1)%lowW])
+                            val ay=lum(reference[p+lowW])-lum(reference[p-lowW])
+                            if(abs(ax)+abs(ay)<35)continue
+                            val bxg=lum(projected[sy*lowW+(sx+1)%lowW])-lum(projected[sy*lowW+(sx+lowW-1)%lowW])
+                            val byg=lum(projected[q+lowW])-lum(projected[q-lowW])
+                            cost+=min(100,abs(ax-bxg)+abs(ay-byg));n++
+                        }
+                        if(n<12)continue
+                        val score=cost/n+0.8*hypot(ox.toDouble(),oy.toDouble())
+                        if(ox==0&&oy==0)baseline=score
+                        if(score<best){best=score;bx=ox;by=oy}
+                    }
+                    if(baseline.isFinite()&&best<baseline*0.7){mx[k]+=bx*0.5f;my[k]+=by*0.5f}
+                }
             }
             val depths=FloatArray(cols*rows){k->depthAt(k%cols*step,k/cols*step)}
             // Reproject a common virtual viewpoint using the fitted camera center and
@@ -405,6 +439,43 @@ object SphereStitcher {
                 val i=y*lowW+x;val c=projected[yy*lowW+(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW];val w=c ushr 24
                 if(w>weights[i]){reference[i]=c;weights[i]=w}
             }
+            // Binary region optimization against the accumulated mosaic. The
+            // neighborhood penalty routes cuts away from conflicting detail.
+            val cut=FloatArray(lowW*lowH){1f}
+            if(options.coherentSeams && !options.multiband){
+                val candidate=IntArray(lowW*lowH)
+                val quality=FloatArray(lowW*lowH)
+                val label=BooleanArray(lowW*lowH)
+                for(y in 0 until lowH)for(x in 0 until lowW){
+                    val i=y*lowW+x;val yy=y+shift(my,x.toDouble(),y.toDouble()).roundToInt()
+                    if(yy !in 0 until lowH)continue
+                    val c=projected[yy*lowW+(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW]
+                    candidate[i]=c;quality[i]=(c ushr 24)/255f
+                    label[i]=quality[i]>0 && (seamOwner[i]<0||quality[i]>seamQuality[i])
+                }
+                repeat(12){pass->
+                    for(y in 0 until lowH)for(x in 0 until lowW){
+                        val i=y*lowW+x;if((x+y)%2!=pass%2||quality[i]<=0||seamOwner[i]<0)continue
+                        var oldCost=quality[i]*2.0;var newCost=seamQuality[i]*2.0
+                        val neighbors=intArrayOf(y*lowW+(x+lowW-1)%lowW,y*lowW+(x+1)%lowW,((y-1).coerceAtLeast(0))*lowW+x,((y+1).coerceAtMost(lowH-1))*lowW+x)
+                        for(n in neighbors){
+                            val penalty=0.12+abs(lum(candidate[i])-lum(seamColors[i]))/100.0+abs(lum(candidate[n])-lum(seamColors[n]))/100.0
+                            if(label[n])oldCost+=penalty else newCost+=penalty
+                        }
+                        label[i]=newCost<oldCost
+                    }
+                }
+                for(i in label.indices)cut[i]=if(label[i])1f else 0f
+                repeat(3){
+                    val next=cut.copyOf()
+                    for(y in 1 until lowH-1)for(x in 0 until lowW){
+                        val i=y*lowW+x
+                        if(quality[i]>0&&seamOwner[i]>=0)next[i]=(cut[i]*4+cut[y*lowW+(x+lowW-1)%lowW]+cut[y*lowW+(x+1)%lowW]+cut[i-lowW]+cut[i+lowW])/8
+                    }
+                    next.copyInto(cut)
+                }
+                for(i in label.indices)if(label[i]){seamOwner[i]=index;seamQuality[i]=quality[i];seamColors[i]=candidate[i]}
+            }
             // Two-band blend: low frequencies use broad support, detail uses narrow support.
             val lowColor=IntArray(lowW*lowH)
             if(options.multiband){
@@ -431,7 +502,10 @@ object SphereStitcher {
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
                     val i=y*width+x
-                    val weight=(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/8)*lowW+x/8]
+                    val seamMix=if(options.coherentSeams && !options.multiband && total[i]>0f) cut[(y/8)*lowW+x/8] else 1f
+                    if(seamMix<=0f)continue
+                    if(options.coherentSeams && !options.multiband && total[i]>0f){val keep=1f-seamMix;red[i]*=keep;green[i]*=keep;blue[i]*=keep;total[i]*=keep}
+                    val weight=seamMix*(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/8)*lowW+x/8]
                     if(!options.multiband) red[i]+=((c shr 16 and 255)*gains[0]).coerceAtMost(255.0).toFloat()*weight
                     if(!options.multiband) green[i]+=((c shr 8 and 255)*gains[1]).coerceAtMost(255.0).toFloat()*weight
                     if(!options.multiband) blue[i]+=((c and 255)*gains[2]).coerceAtMost(255.0).toFloat()*weight
