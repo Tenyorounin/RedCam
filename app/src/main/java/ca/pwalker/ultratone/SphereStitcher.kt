@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -140,7 +140,7 @@ object SphereStitcher {
                     var cost=0.0;var n=0
                     for(oy in -6..6 step 2)for(ox in -6..6 step 2){
                         val yy=cy+oy;val ty=yy+sy
-                        if(ty<1||ty>=lowH-1)continue
+                        if(yy<1||yy>=lowH-1||ty<1||ty>=lowH-1)continue
                         val i=yy*lowW+(cx+ox+lowW)%lowW
                         val j=ty*lowW+(cx+ox+sx+lowW)%lowW
                         if(weights[i]<20||projected[j] ushr 24 <20||weights[i+lowW]<20||projected[j+lowW] ushr 24 <20)continue
@@ -176,11 +176,34 @@ object SphereStitcher {
                 return (grid[iy*cols+l]*(1-a)+grid[iy*cols+r]*a)*(1-b)+(grid[(iy+1)*cols+l]*(1-a)+grid[(iy+1)*cols+r]*a)*b
             }
             var sumA=0.0;var sumB=0.0;var count=0
-            for(y in 4 until lowH-4)for(x in 0 until lowW){
+            val ca=DoubleArray(3);val cbSum=DoubleArray(3)
+            for(y in 8 until lowH-8)for(x in 0 until lowW){
                 val i=y*lowW+x;val j=(y+dy)*lowW+(x+dx+lowW)%lowW
-                if(weights[i]>40 && projected[j] ushr 24 >40){sumA+=lum(reference[i]);sumB+=lum(projected[j]);count++}
+                if(weights[i]>40 && projected[j] ushr 24 >40){sumA+=lum(reference[i]);sumB+=lum(projected[j]);count++;for(k in 0..2){val sh=16-8*k;ca[k]+=(reference[i] shr sh and 255);cbSum[k]+=(projected[j] shr sh and 255)}}
             }
             val gain=if(options.exposure && count>100 && sumB>0) (sumA/sumB).coerceIn(0.8,1.25) else 1.0
+            val gains=DoubleArray(3){k->if(options.color && count>100 && cbSum[k]>0 && sumA>0 && sumB>0) gain*(ca[k]/cbSum[k]/(sumA/sumB)).coerceIn(0.9,1.1) else gain}
+            // Smooth overlap disagreement into a regional confidence mask, never hard pixel switches.
+            var mask=FloatArray(lowW*lowH){1f}
+            if(options.seam){
+                for(y in 0 until lowH)for(x in 0 until lowW){
+                    val i=y*lowW+x;val yy=y+shift(my,x.toDouble(),y.toDouble()).roundToInt()
+                    if(yy !in 0 until lowH || weights[i]<30)continue
+                    val c=projected[yy*lowW+(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW]
+                    val w=c ushr 24
+                    if(w<20)continue
+                    val delta=abs(lum(reference[i])-lum(c)*gain)
+                    if(w<weights[i])mask[i]=(1.0/(1.0+delta/20.0)).toFloat()
+                }
+                repeat(5){
+                    val next=mask.copyOf()
+                    for(y in 1 until lowH-1)for(x in 0 until lowW){
+                        val i=y*lowW+x
+                        next[i]=(mask[i]*4+mask[y*lowW+(x+lowW-1)%lowW]+mask[y*lowW+(x+1)%lowW]+mask[i-lowW]+mask[i+lowW])/8
+                    }
+                    mask=next
+                }
+            }
             for(y in 0 until lowH)for(x in 0 until lowW){
                 val yy=y+shift(my,x.toDouble(),y.toDouble()).roundToInt();if(yy !in 0 until lowH)continue
                 val i=y*lowW+x;val c=projected[yy*lowW+(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW];val w=c ushr 24
@@ -194,15 +217,16 @@ object SphereStitcher {
                     val a=((x+0.5+sx*8)/width-0.5)*2*PI+heading
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
-                    val i=y*width+x;val weight=if(options.feather) w*w*w*w*w*w*w*w else w
-                    red[i]+=((c shr 16 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
-                    green[i]+=((c shr 8 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
-                    blue[i]+=((c and 255)*gain).coerceAtMost(255.0).toFloat()*weight
+                    val i=y*width+x;val weight=(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/8)*lowW+x/8]
+                    red[i]+=((c shr 16 and 255)*gains[0]).coerceAtMost(255.0).toFloat()*weight
+                    green[i]+=((c shr 8 and 255)*gains[1]).coerceAtMost(255.0).toFloat()*weight
+                    blue[i]+=((c and 255)*gains[2]).coerceAtMost(255.0).toFloat()*weight
                     total[i]+=weight
                 }
             }
         }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
+        progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
         bitmap.recycle()
