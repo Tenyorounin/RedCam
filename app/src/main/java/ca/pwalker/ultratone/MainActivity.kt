@@ -657,7 +657,7 @@ class MainActivity : ComponentActivity() {
             addView(pill("User guide") { showUserGuide() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f).apply { marginEnd = dp(6) })
             addView(pill("Quick tutorial") { startTutorial() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f))
         }
-        moreMenuPanel.addView(pill("Photo Sphere (test)") { if (!isBusy && !longExposureHoldActive) startActivity(Intent(this, SphereCaptureActivity::class.java)) }, LinearLayout.LayoutParams(-1, dp(32)))
+
         moreMenuPanel.addView(helpButtons, LinearLayout.LayoutParams(-1, dp(26)).apply { topMargin = dp(6) })
         moreMenuPanel.addView(pill("Support UltraTone") { showSupportDialog() }.apply {
             textSize = 10f
@@ -1122,7 +1122,7 @@ class MainActivity : ComponentActivity() {
             // Applying OEM bokeh before software depth estimation can erase depth cues
             // and leave a second blurred edge around the selected subject.
             ReferenceRenderer.Mode.CLOSE_UP -> null
-            ReferenceRenderer.Mode.SUNSET, ReferenceRenderer.Mode.LONG_EXPOSURE, ReferenceRenderer.Mode.LANDSCAPE -> null
+            ReferenceRenderer.Mode.SUNSET, ReferenceRenderer.Mode.LONG_EXPOSURE, ReferenceRenderer.Mode.LANDSCAPE, ReferenceRenderer.Mode.SPHERE -> null
         }
         var selector = baseSelector
         var usingExtension = false
@@ -1523,6 +1523,11 @@ class MainActivity : ComponentActivity() {
 
     private fun selectMode(mode: ReferenceRenderer.Mode) {
         if (longExposureHoldActive) return
+        if (mode == ReferenceRenderer.Mode.SPHERE) {
+            if (!isBusy) startActivity(Intent(this, SphereCaptureActivity::class.java))
+            updateModeButtons()
+            return
+        }
         activeMode = mode
         updateFlashButtonAvailability()
         updateDetailMergeButton()
@@ -2797,6 +2802,7 @@ class MainActivity : ComponentActivity() {
         ReferenceRenderer.Mode.SUNSET -> "Sunset"
         ReferenceRenderer.Mode.LONG_EXPOSURE -> "Long exp."
         ReferenceRenderer.Mode.LANDSCAPE -> "Landscape"
+        ReferenceRenderer.Mode.SPHERE -> "Photo Sphere"
     }
     private fun message(text: String) = setStatusMessage(text, 2_800L)
 
