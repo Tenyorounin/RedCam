@@ -97,6 +97,9 @@ object SphereStitcher {
             val matcher=org.opencv.features2d.DescriptorMatcher.create(org.opencv.features2d.DescriptorMatcher.BRUTEFORCE_HAMMING)
             data class Features(val points:Array<org.opencv.core.KeyPoint>,val descriptors:org.opencv.core.Mat,val rays:List<SphereGeometry.V>,val depths:DoubleArray)
             val features=mutableListOf<Features>()
+            val recovery=mutableMapOf<Int,Features>()
+            val sift=org.opencv.features2d.SIFT.create(1400)
+            val l2=org.opencv.features2d.DescriptorMatcher.create(org.opencv.features2d.DescriptorMatcher.BRUTEFORCE)
             try {
                 for((i,file) in files.withIndex()){
                     progress("3D features ${i+1}/${files.size}")
@@ -153,13 +156,58 @@ object SphereStitcher {
                         if(consistent>=10 && consistent*2>=shifts.size && abs(dx)<=10 && abs(dy)<=7)pairShift[a to b]=dx to dy
                     }
                 }
+                // Recover weakly connected cameras with scale-invariant features.
+                fun recover(i:Int):Features = recovery.getOrPut(i){
+                    val f=load(files[i],options)
+                    val bmp=BitmapFactory.decodeFile(files[i].path,BitmapFactory.Options().apply{inSampleSize=4}) ?: error("JPEG decode")
+                    val mat=org.opencv.core.Mat();val gray=org.opencv.core.Mat();val kp=org.opencv.core.MatOfKeyPoint();val desc=org.opencv.core.Mat();val empty=org.opencv.core.Mat()
+                    try{
+                        org.opencv.android.Utils.bitmapToMat(bmp,mat)
+                        org.opencv.imgproc.Imgproc.cvtColor(mat,gray,org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY)
+                        sift.detectAndCompute(gray,empty,kp,desc)
+                        val pts=kp.toArray();val dm=depthCache.getValue(i)
+                        val rays=pts.map{p->
+                            val u=(p.pt.x*f.w/bmp.width-f.cx)/f.fx;val v=(p.pt.y*f.h/bmp.height-f.cy)/f.fy;val r=f.r
+                            SphereGeometry.V(-r[1]*u-r[0]*v-r[2],-r[4]*u-r[3]*v-r[5],-r[7]*u-r[6]*v-r[8]).unit()
+                        }
+                        val depths=DoubleArray(pts.size){k->val p=pts[k].pt;1.0/(0.15+dm.values[(p.y*dm.height/bmp.height).toInt().coerceIn(0,dm.height-1)*dm.width+(p.x*dm.width/bmp.width).toInt().coerceIn(0,dm.width-1)])}
+                        Features(pts,desc,rays,depths)
+                    }finally{bmp.recycle();mat.release();gray.release();kp.release();empty.release()}
+                }
+                val weak=files.indices.filter{pairSupport[it].count{n->n>0}<3}.toSet()
+                val groups=network(files.indices.flatMap{a->(a+1 until files.size).filter{b->pairSupport[a][b]>0}.map{b->a to b}})
+                val groupId=IntArray(files.size);groups.forEachIndexed{g,ids->ids.forEach{groupId[it]=g}}
+                for(a in files.indices)for(b in a+1 until files.size){
+                    if(pairSupport[a][b]>0 || (a !in weak && b !in weak && groupId[a]==groupId[b]))continue
+                    var overlap=0
+                    for(k in projections[a].indices step 16)if(projections[a][k] ushr 24>0 && projections[b][k] ushr 24>0)overlap++
+                    if(overlap<4)continue
+                    progress("Recovering overlap ${a+1} / ${b+1}")
+                    val fa=recover(a);val fb=recover(b)
+                    if(fa.descriptors.empty()||fb.descriptors.empty())continue
+                    val forward=mutableListOf<org.opencv.core.MatOfDMatch>();val reverse=mutableListOf<org.opencv.core.MatOfDMatch>()
+                    l2.knnMatch(fa.descriptors,fb.descriptors,forward,2);l2.knnMatch(fb.descriptors,fa.descriptors,reverse,2)
+                    val back=IntArray(fb.points.size){-1}
+                    for(m in reverse){val p=m.toArray();m.release();if(p.size>=2&&p[0].distance<0.8f*p[1].distance)back[p[0].queryIdx]=p[0].trainIdx}
+                    val candidates=mutableListOf<SphereGeometry.Track>()
+                    for(m in forward){val p=m.toArray();m.release();if(p.size<2||p[0].distance>=0.8f*p[1].distance)continue
+                        val x=p[0].queryIdx;val y=p[0].trainIdx
+                        if(back[y]!=x||fa.rays[x].dot(fb.rays[y])<0.88)continue
+                        candidates.add(SphereGeometry.Track(listOf(SphereGeometry.Observation(a,fa.rays[x],fa.depths[x]),SphereGeometry.Observation(b,fb.rays[y],fb.depths[y]))))
+                    }
+                    if(candidates.size<10)continue
+                    val shifts=candidates.map{t->val u=t.observations[0].ray;val v=t.observations[1].ray;v-u}
+                    val center=SphereGeometry.V(shifts.map{it.x}.sorted()[shifts.size/2],shifts.map{it.y}.sorted()[shifts.size/2],shifts.map{it.z}.sorted()[shifts.size/2])
+                    val accepted=candidates.filterIndexed{i,_->(shifts[i]-center).norm()<0.12}
+                    if(accepted.size>=10&&accepted.size*2>=candidates.size){tracks.addAll(accepted);pairSupport[a][b]=accepted.size;pairSupport[b][a]=accepted.size}
+                }
                 require(tracks.size>=60){"Insufficient 3D correspondences"}
                 val solved=SphereGeometry.solve(files.size,tracks)
                 val baseline=sqrt(tracks.map{val o=it.observations;(o[0].ray-o[1].ray).norm().pow(2)/4}.average())
                 require(solved.residual<baseline && solved.centers.all{it.norm()<3.0}){"3D fit rejected"}
                 android.util.Log.i("UltraToneSphere","3D tracks=${tracks.size} residual=${solved.residual} baseline=$baseline")
                 solved
-            }finally{features.forEach{it.descriptors.release()};orb.clear();matcher.clear()}
+            }finally{features.forEach{it.descriptors.release()};recovery.values.forEach{it.descriptors.release()};orb.clear();matcher.clear();sift.clear();l2.clear()}
         }.getOrElse{depthEstimator?.close();throw IllegalStateException("3D reconstruction failed: "+it.message,it)} else null
         data class Edge(val a:Int,val b:Int,val dx:Double,val dy:Double,val weight:Double)
         val edges=mutableListOf<Edge>()
@@ -454,8 +502,38 @@ object SphereStitcher {
         // Independent corrected images are retained at seam resolution; no full-canvas PNGs.
         val correctedViews=plans.mapIndexed{index,p->
             progress("Correcting viewpoint ${index+1}/${plans.size}")
+            if(options.exposure)p.gains.fill(1.0)
             val f=load(p.file,options)
             IntArray(lowW*lowH){i->corrected(p,f,(i%lowW).toDouble(),(i/lowW).toDouble())}
+        }
+        // Robust global exposure solve on independently corrected views.
+        if(options.exposure){
+            data class LightEdge(val a:Int,val b:Int,val delta:Double,val weight:Double)
+            val light=mutableListOf<LightEdge>()
+            for(a in correctedViews.indices)for(b in a+1 until correctedViews.size){
+                val ratios=mutableListOf<Double>()
+                for(i in correctedViews[a].indices step 8){
+                    val p=correctedViews[a][i];val q=correctedViews[b][i]
+                    if(p ushr 24<35||q ushr 24<35)continue
+                    val x=lum(p);val y=lum(q)
+                    if(x in 25..230&&y in 25..230&&abs(x-y)<65)ratios.add(ln(x.toDouble()/y))
+                }
+                if(ratios.size>=40){ratios.sort();light.add(LightEdge(a,b,ratios[ratios.size/2],min(4.0,ratios.size/100.0)))}
+            }
+            val g=DoubleArray(plans.size)
+            repeat(60){
+                val sums=DoubleArray(g.size);val weights=DoubleArray(g.size){0.4}
+                for(e in light){val w=e.weight*min(1.0,0.12/max(0.001,abs(g[e.b]-g[e.a]-e.delta)))
+                    sums[e.a]+=w*(g[e.b]-e.delta);weights[e.a]+=w
+                    sums[e.b]+=w*(g[e.a]+e.delta);weights[e.b]+=w}
+                for(i in g.indices)g[i]=(0.5*g[i]+0.5*sums[i]/weights[i]).coerceIn(-0.35,0.35)
+            }
+            for(i in plans.indices){
+                val gain=exp(g[i]);plans[i].gains.fill(gain)
+                val v=correctedViews[i]
+                for(k in v.indices){val c=v[k];if(c ushr 24==0)continue;var rgb=c and 0xff000000.toInt()
+                    for(ch in 0..2){val sh=16-8*ch;rgb=rgb or (((c shr sh and 255)*gain).roundToInt().coerceIn(0,255) shl sh)};v[k]=rgb}
+            }
         }
         val seamStarted=android.os.SystemClock.elapsedRealtime()
         val owners=IntArray(lowW*lowH){i->
