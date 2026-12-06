@@ -168,7 +168,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         targets.clear()
         for (pitch in listOf(-90,-45,0,45,90)) {
             val p=Math.toRadians(pitch.toDouble())
-            val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else if(pitch<0) 8 else 6
+            val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else 8
             for(i in 0 until count) {
                 val a=2*PI*i/count
                 targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
