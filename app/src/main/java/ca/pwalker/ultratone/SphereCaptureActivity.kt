@@ -95,6 +95,29 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             finally{work.deleteRecursively();runOnUiThread{processing=false}}
         }.start()
     }
+    private var lastAnalysis=0L
+    private var sharpness=0.0
+    private var analysisTime=0L
+    private var softSince=0L
+    private fun analyzeQuality(image:ImageProxy){
+        try{
+            val now=android.os.SystemClock.elapsedRealtime()
+            if(!active || busy || angle>8 || now-lastAnalysis<180)return
+            lastAnalysis=now
+            val p=image.planes[0];val buf=p.buffer
+            var sum=0.0;var n=0
+            val stride=p.rowStride;val pixel=p.pixelStride
+            for(y in 4 until image.height-4 step 8)for(x in 4 until image.width-4 step 8){
+                val i=y*stride+x*pixel
+                if(i+stride*2>=buf.limit())continue
+                val c=buf.get(i).toInt() and 255
+                val a=buf.get(i+2*pixel).toInt() and 255
+                val b=buf.get(i+2*stride).toInt() and 255
+                sum+=abs(c-a)+abs(c-b);n++
+            }
+            sharpness=if(n>0)sum/n else 0.0;analysisTime=now
+        }finally{image.close()}
+    }
     private var nearest = -1
     private var angle = 180.0
     private fun dot(a: FloatArray,b: FloatArray) = (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]).coerceIn(-1f,1f)
@@ -191,7 +214,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 provider=future.get()
                 val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
                 val ic=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF).build()
-                val camera=provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic)
+                val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(320,240)).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                analysis.setAnalyzer(ContextCompat.getMainExecutor(this)){image->analyzeQuality(image)}
+                val camera=try{provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic,analysis)}catch(_:IllegalArgumentException){provider!!.unbindAll();provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic)}
                 try {
                     val info=androidx.camera.camera2.interop.Camera2CameraInfo.from(camera.cameraInfo)
                     val size=info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
@@ -251,8 +276,14 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         status.text="${done.size}/${targets.size} • $prompt"
         if(angle<3 && old!=null && distance(old,current)<0.35) {
             if(stableSince==0L) stableSince=timestamp
-            if(timestamp-stableSince>350_000_000L) takeFrame(nearest)
-        } else stableSince=0L
+            if(timestamp-stableSince>350_000_000L){
+                val now=android.os.SystemClock.elapsedRealtime()
+                val soft=now-analysisTime<500 && sharpness<3.0
+                if(soft && softSince==0L)softSince=now
+                if(soft && now-softSince<900){status.text="${done.size}/${targets.size} • HOLD";return}
+                softSince=0L;takeFrame(nearest)
+            }
+        } else {stableSince=0L;softSince=0L}
     }
     private fun takeFrame(i:Int) {
         val ic=capture ?: return
