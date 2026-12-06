@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -223,6 +223,29 @@ object SphereStitcher {
                 if(baseline.isFinite() && bestLocal<baseline*0.8){mx[k]=bx.toFloat();my[k]=by.toFloat();confidence[k]=1f}
             }
             val depths=FloatArray(cols*rows){k->depthAt(k%cols*step,k/cols*step)}
+            // Fit a depth-dependent displacement field to reliable local correspondences.
+            // Relative inverse depth is not metric; coefficients are angular pixel offsets.
+            if(options.parallax && options.mesh && depthMap!=null){
+                val valid=confidence.indices.filter{confidence[it]>0f}
+                if(valid.size>=8){
+                    val mean=valid.map{depths[it].toDouble()}.average()
+                    val variance=valid.sumOf{(depths[it]-mean).pow(2)}
+                    if(variance>0.04){
+                        fun fit(grid:FloatArray,base:Int){
+                            val offset=valid.map{grid[it].toDouble()-base}.average()
+                            val slope=(valid.sumOf{(depths[it]-mean)*(grid[it]-base-offset)}/(variance+0.15)).coerceIn(-12.0,12.0)
+                            val before=valid.sumOf{(grid[it]-base).toDouble().pow(2)}
+                            val after=valid.sumOf{(grid[it]-base-offset-slope*(depths[it]-mean)).pow(2)}
+                            if(after<before*0.75){
+                                for(k in grid.indices)if(confidence[k]==0f && projected[(k/cols*step)*lowW+k%cols*step] ushr 24>20){
+                                    grid[k]=(base+offset+slope*(depths[k]-mean)).coerceIn(base-6.0,base+6.0).toFloat()
+                                }
+                            }
+                        }
+                        fit(mx,dx);fit(my,dy)
+                    }
+                }
+            }
             repeat(3){
                 val nx=mx.copyOf();val ny=my.copyOf()
                 for(y in 1 until rows-1)for(x in 0 until cols){
