@@ -34,6 +34,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private val done = mutableSetOf<Int>()
     private val tiles = mutableMapOf<Int, android.graphics.Bitmap>()
     private val poses = mutableMapOf<Int, FloatArray>()
+    private val tileRotations = mutableMapOf<Int, Int>()
     private var processing = false
     private var lastZip: File? = null
     private var nearest = -1
@@ -76,7 +77,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     for(k in 0..3) {
                         val u=corners[k*2]*0.55f*min(1f,aspect)
                         val v=-corners[k*2+1]*0.55f*min(1f,1f/aspect)
-                        val w=FloatArray(3){j -> pose[j*3]*u+pose[j*3+1]*v-pose[j*3+2]}
+                        val dr=tileRotations[i] ?: Surface.ROTATION_0
+                        val du=when(dr){Surface.ROTATION_90 -> v; Surface.ROTATION_180 -> -u; Surface.ROTATION_270 -> -v; else -> u}
+                        val dv=when(dr){Surface.ROTATION_90 -> -u; Surface.ROTATION_180 -> -v; Surface.ROTATION_270 -> u; else -> v}
+                        val w=FloatArray(3){j -> pose[j*3]*du+pose[j*3+1]*dv-pose[j*3+2]}
                         val p=project(w)
                         if(p==null){visible=false;break}
                         dst[k*2]=p[0];dst[k*2+1]=p[1]
@@ -112,7 +116,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val buttons = LinearLayout(this)
         fun button(label:String, action:()->Unit) { buttons.addView(Button(this).apply { text=label; setOnClickListener { action() } },LinearLayout.LayoutParams(0,-2,1f)) }
         button("Start") { if (!active && !busy && !processing && timestamp!=0L && capture!=null && done.isEmpty()) startSession() }
-        button("Undo") { if (!busy && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
+        button("Undo") { if (!busy && !processing && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); tileRotations.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
         button("Finish") { if (!busy && !processing) { active=false; exportDataset() } }
         button("Share") { lastZip?.let { shareDataset(it) } }
         button("Back") { if (!busy && !processing) finish() }
@@ -179,7 +183,8 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val ic=capture ?: return
         busy=true; stableSince=0
         val pose=sensorRotation.copyOf(); val time=timestamp
-        ic.targetRotation=windowManager.defaultDisplay.rotation
+        val captureRotation=windowManager.defaultDisplay.rotation
+        ic.targetRotation=captureRotation
         val file=File(directory,"frame-$i.jpg")
         ic.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(this),object:ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(result:ImageCapture.OutputFileResults) {
@@ -195,6 +200,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                         tiles[i]=bmp
                     }
                     poses[i]=pose
+                    tileRotations[i]=captureRotation
                     done.add(i)
                 } catch(e:Exception) { file.delete(); status.text="Metadata save failed" }
                 busy=false; guide.invalidate()
@@ -217,8 +223,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 runOnUiThread {
                     if(isFinishing || isDestroyed) return@runOnUiThread
                     lastZip=zip
+                    active=false
                     val count=done.size
-                    tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); done.clear(); targets.clear()
+                    tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); tileRotations.clear(); done.clear(); targets.clear()
                     origin=null; previous=null; stableSince=0L; processing=false
                     guide.invalidate()
                     status.text="Dataset saved: $count photographs. Start a new sphere or Share."
