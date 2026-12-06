@@ -22,9 +22,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting","Joint region selection")
-        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam,options.regionSelection)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4],regionSelection=checked[5])}.setNegativeButton("Cancel",null).show()
+        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting","Joint region selection","Protect depth boundaries","Export diagnostic views")
+        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam,options.regionSelection,options.preserveDepth,options.diagnostics)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4],regionSelection=checked[5],preserveDepth=checked[6],diagnostics=checked[7])}.setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File
@@ -97,6 +97,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     contentResolver.openOutputStream(dest)?.use{out->output.inputStream().use{it.copyTo(out)}} ?: error("Cannot write image")
                     values.clear();values.put(android.provider.MediaStore.Images.Media.IS_PENDING,0);contentResolver.update(dest,values,null,null)
                 }catch(e:Exception){contentResolver.delete(dest,null,null);throw e}
+                runCatching{exportSphereDiagnostics(work)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
                 runOnUiThread{status.text="Reprocessed ${frames.size} images • saved to Pictures/UltraTone"}
             }catch(e:Exception){runOnUiThread{status.text="Reprocess failed: "+e.message}}
             finally{work.deleteRecursively();runOnUiThread{processing=false}}
@@ -367,6 +368,14 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 }
             } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
         }.start()
+    }
+    private fun exportSphereDiagnostics(work:File){
+        val folder=File(work,"sphere-diagnostics");if(!folder.isDirectory)return
+        val zip=File(work,"sphere-diagnostics-"+System.currentTimeMillis()+".zip")
+        java.util.zip.ZipOutputStream(zip.outputStream()).use{out->
+            folder.listFiles()?.filter{it.isFile}?.forEach{f->out.putNextEntry(java.util.zip.ZipEntry(f.name));f.inputStream().use{it.copyTo(out)};out.closeEntry()}
+        }
+        saveDataset(zip)
     }
     private fun saveDataset(zip:File):android.net.Uri {
         val tree=documentTree

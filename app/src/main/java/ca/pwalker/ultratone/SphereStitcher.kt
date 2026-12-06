@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -571,6 +571,29 @@ object SphereStitcher {
                     for(ch in 0..2){val sh=16-8*ch;rgb=rgb or (((c shr sh and 255)*gain).roundToInt().coerceIn(0,255) shl sh)};v[k]=rgb}
             }
         }
+        // Depth is relative within each image. Use it only to protect boundaries,
+        // never as a cross-camera absolute visibility test.
+        val boundary=FloatArray(lowW*lowH)
+        if(options.preserveDepth){
+            for((index,p) in plans.withIndex()){
+                val dm=depthCache[index] ?: continue
+                val f=load(p.file,options)
+                val d=FloatArray(lowW*lowH){Float.NaN}
+                for(i in d.indices){
+                    if(correctedViews[index][i] ushr 24==0)continue
+                    val x=(i%lowW).toDouble();val y=(i/lowW).toDouble()
+                    val v=ray(x+0.5+displacement(p,p.mx,x,y),y+0.5+displacement(p,p.my,x,y),lowW,lowH)
+                    val r=f.r;val z=-(r[2]*v[0]+r[5]*v[1]+r[8]*v[2]);if(z<=0)continue
+                    val u=(f.cx-f.fx*(r[1]*v[0]+r[4]*v[1]+r[7]*v[2])/z)/f.w
+                    val w=(f.cy-f.fy*(r[0]*v[0]+r[3]*v[1]+r[6]*v[2])/z)/f.h
+                    if(u in 0.0..1.0&&w in 0.0..1.0)d[i]=dm.values[(w*dm.height).toInt().coerceIn(0,dm.height-1)*dm.width+(u*dm.width).toInt().coerceIn(0,dm.width-1)]
+                }
+                for(y in 1 until lowH-1)for(x in 0 until lowW){
+                    val i=y*lowW+x;val a=d[i];val b=d[y*lowW+(x+1)%lowW];val c=d[i+lowW]
+                    if(a.isFinite()&&b.isFinite()&&c.isFinite())boundary[i]=max(boundary[i],max(abs(a-b),abs(a-c)))
+                }
+            }
+        }
         val seamStarted=android.os.SystemClock.elapsedRealtime()
         val owners=IntArray(lowW*lowH){i->
             var best=-1;var score=0
@@ -590,15 +613,26 @@ object SphereStitcher {
                         var v=-q/255.0
                         for(n in ns){val j=owners[n];if(j<0||j==k)continue
                             val other=correctedViews[j][i];val next=correctedViews[k][n]
-                            v+=0.12+(if(other ushr 24>0)abs(lum(c)-lum(other))/100.0 else 0.0)+(if(next ushr 24>0)abs(lum(c)-lum(next))/150.0 else 0.0)
+                            v+=0.12+min(2.0,boundary[i]*8.0)+(if(other ushr 24>0)abs(lum(c)-lum(other))/100.0 else 0.0)+(if(next ushr 24>0)abs(lum(c)-lum(next))/150.0 else 0.0)
                         }
                         return v
                     }
                     var best=current;var score=cost(current)
-                    for(n in ns){val k=owners[n];val v=cost(k);if(v<score){best=k;score=v}}
+                    for(k in correctedViews.indices){if(correctedViews[k][i] ushr 24==0)continue;val v=cost(k);if(v<score){best=k;score=v}}
                     owners[i]=best
                 }
             }
+        }
+        if(options.diagnostics){
+            val diagnostic=File(dir,"sphere-diagnostics").apply{mkdirs()}
+            fun save(name:String,pixels:IntArray,w:Int,h:Int){
+                val bmp=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888)
+                try{File(diagnostic,name).outputStream().use{bmp.compress(Bitmap.CompressFormat.PNG,100,it)}}finally{bmp.recycle()}
+            }
+            fun opaque(im:IntArray)=IntArray(im.size){i->if(im[i] ushr 24==0)0xff000000.toInt() else im[i] or 0xff000000.toInt()}
+            for(i in plans.indices){save("frame-${i+1}-before.png",opaque(projections[i]),lowW,lowH);save("frame-${i+1}-after.png",opaque(correctedViews[i]),lowW,lowH)}
+            save("source-ownership.png",IntArray(owners.size){i->val k=owners[i];if(k<0)0xff000000.toInt() else android.graphics.Color.HSVToColor(floatArrayOf((k*137.508f)%360f,0.85f,1f))},lowW,lowH)
+            save("coverage-change.png",IntArray(owners.size){i->val before=projections.any{it[i] ushr 24>0};val after=correctedViews.any{it[i] ushr 24>0};when{before&&!after->0xffff0000.toInt();after&&!before->0xff00aaff.toInt();after->0xffeeeeee.toInt();else->0xff000000.toInt()}},lowW,lowH)
         }
         val seamMs=android.os.SystemClock.elapsedRealtime()-seamStarted
         val renderStarted=android.os.SystemClock.elapsedRealtime()
@@ -643,8 +677,9 @@ object SphereStitcher {
         }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
-        val report=JSONObject().put("featurePairs",featurePairs.size).put("featureComponents",org.json.JSONArray(featureComponents.map{org.json.JSONArray(it)})).put("localComponents",org.json.JSONArray(localComponents.map{org.json.JSONArray(it)})).put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name).put("featureMatches",pairSupport[i].sum()).put("featureNeighbors",pairSupport[i].count{it>0}).put("localNeighbors",edges.count{it.a==i||it.b==i}).put("translation",reconstruction?.centers?.get(i)?.norm() ?: 0.0)})).put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
+        val report=JSONObject().put("featurePairs",featurePairs.size).put("featureComponents",org.json.JSONArray(featureComponents.map{org.json.JSONArray(it)})).put("localComponents",org.json.JSONArray(localComponents.map{org.json.JSONArray(it)})).put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name).put("originalCoveragePixels",projections[i].count{it ushr 24>0}).put("correctedCoveragePixels",correctedViews[i].count{it ushr 24>0}).put("ownedPixels",owners.count{it==i}).put("featureMatches",pairSupport[i].sum()).put("featureNeighbors",pairSupport[i].count{it>0}).put("localNeighbors",edges.count{it.a==i||it.b==i}).put("translation",reconstruction?.centers?.get(i)?.norm() ?: 0.0)})).put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
         android.util.Log.i("UltraToneSphere",report.toString())
+        if(options.diagnostics)File(File(dir,"sphere-diagnostics"),"report.json").writeText(report.toString(2))
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
         bitmap.recycle()
