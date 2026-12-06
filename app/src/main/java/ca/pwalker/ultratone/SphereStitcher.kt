@@ -58,7 +58,6 @@ object SphereStitcher {
         val reference=IntArray(lowW*lowH)
         val weights=IntArray(lowW*lowH)
         
-        val visibility=FloatArray(width*height){Float.POSITIVE_INFINITY}
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
         val coarseR=FloatArray(lowW*lowH);val coarseG=FloatArray(lowW*lowH);val coarseB=FloatArray(lowW*lowH);val coarseW=FloatArray(lowW*lowH)
         val fineR=red;val fineG=green;val fineB=blue;val fineW=total
@@ -432,15 +431,6 @@ object SphereStitcher {
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
                     val i=y*width+x
-                    if(reconstruction!=null && options.occlusion && depthMap!=null && !options.multiband){
-                        val k=(y/8/step).coerceIn(0,rows-1)*cols+(x/8/step)%cols
-                        val distance=reconstruction.scales[index]/(0.15+depths[k])
-                        val ray=SphereGeometry.V(sin(a)*cb,cos(a)*cb,z).rotate(reconstruction.rotations[index])
-                        val range=(reconstruction.centers[index]+ray*distance).norm().toFloat()
-                        if(range>visibility[i]*1.25f)continue
-                        if(range<visibility[i]*0.8f){red[i]=0f;green[i]=0f;blue[i]=0f;total[i]=0f}
-                        visibility[i]=min(visibility[i],range)
-                    }
                     val weight=(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/8)*lowW+x/8]
                     if(!options.multiband) red[i]+=((c shr 16 and 255)*gains[0]).coerceAtMost(255.0).toFloat()*weight
                     if(!options.multiband) green[i]+=((c shr 8 and 255)*gains[1]).coerceAtMost(255.0).toFloat()*weight
