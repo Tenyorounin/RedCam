@@ -53,6 +53,48 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             } catch(e:Exception){status.text="Folder permission failed: "+e.message}
         }
     }
+    private val importZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
+        if(uri!=null && !active && !busy && !processing) reprocess(uri)
+    }
+    private fun reprocess(uri:android.net.Uri){
+        processing=true;status.text="Reading dataset…"
+        Thread {
+            val work=File(cacheDir,"sphere-import-"+System.currentTimeMillis()).apply{mkdirs()}
+            try {
+                var bytes=0L;var entries=0
+                java.util.zip.ZipInputStream(contentResolver.openInputStream(uri) ?: error("Cannot open ZIP")).use { zip ->
+                    while(true){
+                        val entry=zip.nextEntry ?: break
+                        require(++entries<=100) {"Too many ZIP entries"}
+                        if(!entry.isDirectory && entry.name.matches(Regex("frame-[0-9]+\\.(jpg|json)"))){
+                            File(work,entry.name).outputStream().use { out ->
+                                val buffer=ByteArray(65536)
+                                while(true){val n=zip.read(buffer);if(n<0)break;bytes+=n;require(bytes<=600_000_000L){"Dataset too large"};out.write(buffer,0,n)}
+                            }
+                        }
+                        zip.closeEntry()
+                    }
+                }
+                val frames=work.listFiles()?.filter{it.extension=="jpg"} ?: emptyList()
+                require(frames.isNotEmpty() && frames.all{File(work,it.nameWithoutExtension+".json").isFile}){"Missing source frames or poses"}
+                val output=File(work,"result.tmp")
+                SphereStitcher.stitch(work,output){msg->runOnUiThread{status.text=msg}}
+                val values=android.content.ContentValues().apply{
+                    put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,"UltraTone-sphere-reprocessed-"+System.currentTimeMillis()+".jpg")
+                    put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
+                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,"Pictures/UltraTone/")
+                    put(android.provider.MediaStore.Images.Media.IS_PENDING,1)
+                }
+                val dest=contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values) ?: error("Cannot save image")
+                try{
+                    contentResolver.openOutputStream(dest)?.use{out->output.inputStream().use{it.copyTo(out)}} ?: error("Cannot write image")
+                    values.clear();values.put(android.provider.MediaStore.Images.Media.IS_PENDING,0);contentResolver.update(dest,values,null,null)
+                }catch(e:Exception){contentResolver.delete(dest,null,null);throw e}
+                runOnUiThread{status.text="Reprocessed ${frames.size} images • saved to Pictures/UltraTone"}
+            }catch(e:Exception){runOnUiThread{status.text="Reprocess failed: "+e.message}}
+            finally{work.deleteRecursively();runOnUiThread{processing=false}}
+        }.start()
+    }
     private var nearest = -1
     private var angle = 180.0
     private fun dot(a: FloatArray,b: FloatArray) = (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]).coerceIn(-1f,1f)
@@ -139,6 +181,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         button("Folder") { if(!processing && !busy && !active) chooseDocuments.launch(android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments")) }
         button("Back") { if (!busy && !processing) finish() }
         controls.addView(buttons)
+        controls.addView(Button(this).apply { text="Reprocess ZIP";setOnClickListener{if(!active && !busy && !processing && done.isEmpty()) importZip.launch(arrayOf("application/zip","application/octet-stream"))} })
         root.addView(controls,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
         setContentView(root)
         val future=ProcessCameraProvider.getInstance(this)
@@ -197,7 +240,15 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         guide.invalidate()
         if(!active || busy) return
         if(nearest<0) { active=false; exportDataset(); return }
-        status.text="${done.size}/${targets.size} captured • nearest ${angle.roundToInt()}°"
+        val target=targets[nearest]
+        val w=FloatArray(3){j->b[j*3]*target[0]+b[j*3+1]*target[1]+b[j*3+2]*target[2]}
+        val tx=sensorRotation[0]*w[0]+sensorRotation[3]*w[1]+sensorRotation[6]*w[2]
+        val ty=sensorRotation[1]*w[0]+sensorRotation[4]*w[1]+sensorRotation[7]*w[2]
+        val dr=windowManager.defaultDisplay.rotation
+        val sx=when(dr){Surface.ROTATION_90 -> -ty;Surface.ROTATION_180 -> -tx;Surface.ROTATION_270 -> ty;else -> tx}
+        val sy=when(dr){Surface.ROTATION_90 -> tx;Surface.ROTATION_180 -> -ty;Surface.ROTATION_270 -> -tx;else -> ty}
+        val prompt=if(angle<3) "HOLD" else if(angle>90) "TURN ↻" else if(abs(sx)>abs(sy)) if(sx>0) "RIGHT →" else "← LEFT" else if(sy>0) "↑ UP" else "↓ DOWN"
+        status.text="${done.size}/${targets.size} • $prompt"
         if(angle<3 && old!=null && distance(old,current)<0.35) {
             if(stableSince==0L) stableSince=timestamp
             if(timestamp-stableSince>350_000_000L) takeFrame(nearest)
