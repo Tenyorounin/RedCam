@@ -58,6 +58,7 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
             ReferenceRenderer.Mode.SUNSET -> 3
             ReferenceRenderer.Mode.LONG_EXPOSURE -> 4
             ReferenceRenderer.Mode.LANDSCAPE -> 5
+            ReferenceRenderer.Mode.SPHERE -> 0
         })
         shader.setIntUniform("sculptEnabled", if (effects.sculpt) 1 else 0)
         shader.setIntUniform("glowEnabled", if (effects.glow) 1 else 0)
