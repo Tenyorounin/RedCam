@@ -40,12 +40,26 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var sensorWidthMm=0.0
     private var sensorHeightMm=0.0
     private var lastZip: File? = null
+    private var lastPublicUri: android.net.Uri? = null
+    private var documentTree: android.net.Uri? = null
+    private val chooseDocuments = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if(uri!=null) {
+            try {
+                contentResolver.takePersistableUriPermission(uri,android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                documentTree=uri
+                getPreferences(MODE_PRIVATE).edit().putString("sphereDocumentTree",uri.toString()).apply()
+                status.text="Dataset folder configured. Start a sphere."
+                lastZip?.let { zip -> Thread { try { lastPublicUri=saveDataset(zip); runOnUiThread { status.text="Dataset copied to Documents" } } catch(e:Exception){runOnUiThread{status.text="Dataset copy failed: "+e.message}} }.start() }
+            } catch(e:Exception){status.text="Folder permission failed: "+e.message}
+        }
+    }
     private var nearest = -1
     private var angle = 180.0
     private fun dot(a: FloatArray,b: FloatArray) = (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]).coerceIn(-1f,1f)
     private fun distance(a: FloatArray,b: FloatArray) = Math.toDegrees(acos(dot(a,b).toDouble()))
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        documentTree=getPreferences(MODE_PRIVATE).getString("sphereDocumentTree",null)?.let { android.net.Uri.parse(it) }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         sensors = getSystemService(SENSOR_SERVICE) as SensorManager
         directory = File(getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
@@ -122,6 +136,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         button("Undo") { if (!busy && !processing && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); tileRotations.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
         button("Finish") { if (!busy && !processing) { active=false; exportDataset() } }
         button("Share") { lastZip?.let { shareDataset(it) } }
+        button("Folder") { if(!processing && !busy && !active) chooseDocuments.launch(android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments")) }
         button("Back") { if (!busy && !processing) finish() }
         controls.addView(buttons)
         root.addView(controls,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
@@ -153,7 +168,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         targets.clear()
         for (pitch in listOf(-90,-45,0,45,90)) {
             val p=Math.toRadians(pitch.toDouble())
-            val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else 6
+            val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else if(pitch<0) 8 else 6
             for(i in 0 until count) {
                 val a=2*PI*i/count
                 targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
@@ -229,22 +244,8 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 java.util.zip.ZipOutputStream(zip.outputStream()).use { out ->
                     directory.listFiles()?.sortedBy { it.name }?.forEach { f -> out.putNextEntry(java.util.zip.ZipEntry(f.name)); f.inputStream().use { it.copyTo(out) }; out.closeEntry() }
                 }
-                if(android.os.Build.VERSION.SDK_INT >= 29) {
-                    val values=android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,zip.name)
-                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/zip")
-                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Documents/UltraTone/PhotoSphere/")
-                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
-                    }
-                    val collection=android.provider.MediaStore.Files.getContentUri("external_primary")
-                    val uri=contentResolver.insert(collection,values) ?: error("Could not create document")
-                    try {
-                        contentResolver.openOutputStream(uri)?.use { out -> zip.inputStream().use { it.copyTo(out) } } ?: error("Could not write document")
-                        values.clear(); values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)
-                        contentResolver.update(uri,values,null,null)
-                    } catch(e:Exception) { contentResolver.delete(uri,null,null); throw e }
-
-                }
+                var datasetError:String?=null
+                try { lastPublicUri=saveDataset(zip) } catch(e:Exception){datasetError=e.message ?: "Dataset export failed"}
                 val output=File(cacheDir,directory.name+".jpg")
                 var stitchError:String?=null
                 try {
@@ -262,7 +263,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     } catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
                 } catch(e:Exception){stitchError=e.message ?: "Unknown stitching error"}
                 finally { output.delete() }
-                if(android.os.Build.VERSION.SDK_INT>=29) directory.deleteRecursively()
+                if(lastPublicUri!=null && datasetError==null) directory.deleteRecursively()
                 runOnUiThread {
                     if(isFinishing || isDestroyed) return@runOnUiThread
                     lastZip=zip
@@ -271,10 +272,42 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); tileRotations.clear(); done.clear(); targets.clear()
                     origin=null; previous=null; stableSince=0L; processing=false
                     guide.invalidate()
-                    status.text=if(stitchError==null) "Sphere and dataset saved. Start a new sphere." else "Dataset saved; stitching failed: $stitchError"
+                    status.text=listOfNotNull(if(stitchError==null) "Sphere saved" else "Stitch failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately; tap Folder or Share: $datasetError").joinToString(" • ")
                 }
             } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
         }.start()
+    }
+    private fun saveDataset(zip:File):android.net.Uri {
+        val tree=documentTree
+        if(tree!=null) {
+            val rootId=android.provider.DocumentsContract.getTreeDocumentId(tree)
+            var parent=android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,rootId)
+            for(name in listOf("UltraTone","PhotoSphere")) {
+                val children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,android.provider.DocumentsContract.getDocumentId(parent))
+                var found:android.net.Uri?=null
+                contentResolver.query(children,arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE),null,null,null)?.use { c ->
+                    while(c.moveToNext()) if(c.getString(1)==name && c.getString(2)==android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { found=android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0));break }
+                }
+                parent=found ?: android.provider.DocumentsContract.createDocument(contentResolver,parent,android.provider.DocumentsContract.Document.MIME_TYPE_DIR,name) ?: error("Cannot create "+name)
+            }
+            val uri=android.provider.DocumentsContract.createDocument(contentResolver,parent,"application/zip",zip.name) ?: error("Cannot create ZIP")
+            try { contentResolver.openOutputStream(uri)?.use { out -> zip.inputStream().use { it.copyTo(out) } } ?: error("Cannot write ZIP") }
+            catch(e:Exception){android.provider.DocumentsContract.deleteDocument(contentResolver,uri);throw e}
+            return uri
+        }
+        if(android.os.Build.VERSION.SDK_INT<29) error("Choose Documents using Folder")
+        val values=android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,zip.name)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/zip")
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Download/UltraTone/PhotoSphere/")
+            put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+        }
+        val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values) ?: error("Cannot create download")
+        try {
+            contentResolver.openOutputStream(uri)?.use { out -> zip.inputStream().use { it.copyTo(out) } } ?: error("Cannot write ZIP")
+            values.clear();values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);contentResolver.update(uri,values,null,null)
+        } catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+        return uri
     }
     private fun shareDataset(zip: File) {
         val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",zip)
