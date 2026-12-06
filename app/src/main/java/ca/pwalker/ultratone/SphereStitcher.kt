@@ -34,7 +34,7 @@ object SphereStitcher {
         val ix=u.toInt();val iy=v.toInt()
         if(u<0||v<0||ix>=f.w-1||iy>=f.h-1)return 0
         val edge=min(min(u,f.w-1-u)/f.w,min(v,f.h-1-v)/f.h)
-        val weight=(edge*1500).toInt().coerceIn(1,255)
+        val weight=(edge*510).toInt().coerceIn(1,255)
         return (f.pixels[iy*f.w+ix] and 0xffffff) or (weight shl 24)
     }
     fun stitch(dir:File,out:File,progress:(String)->Unit) {
@@ -44,6 +44,7 @@ object SphereStitcher {
         val lowW=512;val lowH=256
         val reference=IntArray(lowW*lowH)
         val weights=IntArray(lowW*lowH)
+        val winner=FloatArray(width*height)
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
         val first=load(files[files.size/2])
         val heading=atan2(-first.r[2].toDouble(),-first.r[5].toDouble())
@@ -75,6 +76,52 @@ object SphereStitcher {
                 }
                 if(n>=35){val score=cost/n+0.25*(abs(sx)+abs(sy));if(score<best){best=score;dx=sx;dy=sy}}
             }
+            // Local overlap registration: bounded gradient patch search, regularized to global shift.
+            val step=16;val cols=lowW/step;val rows=lowH/step
+            val mx=FloatArray(cols*rows){dx.toFloat()};val my=FloatArray(cols*rows){dy.toFloat()}
+            val confidence=FloatArray(cols*rows)
+            for(gy in 1 until rows-1)for(gx in 0 until cols){
+                val cx=gx*step;val cy=gy*step;val k=gy*cols+gx
+                var bestLocal=Double.POSITIVE_INFINITY;var baseline=Double.POSITIVE_INFINITY
+                var bx=dx;var by=dy
+                for(sy in dy-5..dy+5)for(sx in dx-6..dx+6){
+                    var cost=0.0;var n=0
+                    for(oy in -6..6 step 2)for(ox in -6..6 step 2){
+                        val yy=cy+oy;val ty=yy+sy
+                        if(ty<1||ty>=lowH-1)continue
+                        val i=yy*lowW+(cx+ox+lowW)%lowW
+                        val j=ty*lowW+(cx+ox+sx+lowW)%lowW
+                        if(weights[i]<20||projected[j] ushr 24 <20||weights[i+lowW]<20||projected[j+lowW] ushr 24 <20)continue
+                        val a=lum(reference[i])-lum(reference[i+lowW]);val b=lum(projected[j])-lum(projected[j+lowW])
+                        if(abs(a)+abs(b)<10)continue
+                        cost+=min(45,abs(a-b));n++
+                    }
+                    if(n>=10){
+                        val score=cost/n+0.35*(abs(sx-dx)+abs(sy-dy))
+                        if(sx==dx&&sy==dy)baseline=score
+                        if(score<bestLocal){bestLocal=score;bx=sx;by=sy}
+                    }
+                }
+                if(baseline.isFinite() && bestLocal<baseline*0.8){mx[k]=bx.toFloat();my[k]=by.toFloat();confidence[k]=1f}
+            }
+            repeat(3){
+                val nx=mx.copyOf();val ny=my.copyOf()
+                for(y in 1 until rows-1)for(x in 0 until cols){
+                    val k=y*cols+x
+                    val neighbors=intArrayOf(y*cols+(x+cols-1)%cols,y*cols+(x+1)%cols,k-cols,k+cols)
+                    val anchor=if(confidence[k]>0) 4f else 0.5f
+                    nx[k]=(mx[k]*anchor+neighbors.sumOf{mx[it].toDouble()}.toFloat())/(anchor+4)
+                    ny[k]=(my[k]*anchor+neighbors.sumOf{my[it].toDouble()}.toFloat())/(anchor+4)
+                }
+                nx.copyInto(mx);ny.copyInto(my)
+            }
+            fun shift(grid:FloatArray,x:Double,y:Double):Double{
+                val xx=x/step;val yy=(y/step).coerceIn(0.0,rows-1.001)
+                val ix=floor(xx).toInt();val iy=floor(yy).toInt()
+                val a=xx-ix;val b=yy-iy
+                val l=(ix+cols)%cols;val r=(l+1)%cols
+                return (grid[iy*cols+l]*(1-a)+grid[iy*cols+r]*a)*(1-b)+(grid[(iy+1)*cols+l]*(1-a)+grid[(iy+1)*cols+r]*a)*b
+            }
             var sumA=0.0;var sumB=0.0;var count=0
             for(y in 4 until lowH-4)for(x in 0 until lowW){
                 val i=y*lowW+x;val j=(y+dy)*lowW+(x+dx+lowW)%lowW
@@ -82,18 +129,30 @@ object SphereStitcher {
             }
             val gain=if(count>100 && sumB>0) (sumA/sumB).coerceIn(0.8,1.25) else 1.0
             for(y in 0 until lowH)for(x in 0 until lowW){
-                val yy=y+dy;if(yy !in 0 until lowH)continue
-                val i=y*lowW+x;val c=projected[yy*lowW+(x+dx+lowW)%lowW];val w=c ushr 24
+                val yy=y+shift(my,x.toDouble(),y.toDouble()).roundToInt();if(yy !in 0 until lowH)continue
+                val i=y*lowW+x;val c=projected[yy*lowW+(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW];val w=c ushr 24
                 if(w>weights[i]){reference[i]=c;weights[i]=w}
             }
             for(y in 0 until height){
-                val b=(0.5-(y+0.5+dy*8)/height)*PI
-                val cb=cos(b);val z=sin(b)
                 for(x in 0 until width){
-                    val a=((x+0.5+dx*8)/width-0.5)*2*PI+heading
+                    val sx=shift(mx,x/8.0,y/8.0);val sy=shift(my,x/8.0,y/8.0)
+                    val b=(0.5-(y+0.5+sy*8)/height)*PI
+                    val cb=cos(b);val z=sin(b)
+                    val a=((x+0.5+sx*8)/width-0.5)*2*PI+heading
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
-                    val i=y*width+x;val weight=w*w*w*w*w*w
+                    val i=y*width+x;val weight=w*w*w*w
+                    // Prefer a single source where overlap disagrees, feather only consistent pixels.
+                    val old=total[i]
+                    if(old>0f){
+                        val previous=(red[i]*0.299f+green[i]*0.587f+blue[i]*0.114f)/old
+                        val delta=abs(previous-lum(c)*gain)
+                        if(delta>22){
+                            if(weight<=winner[i])continue
+                            red[i]=0f;green[i]=0f;blue[i]=0f;total[i]=0f
+                        }
+                    }
+                    winner[i]=max(winner[i],weight)
                     red[i]+=((c shr 16 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     green[i]+=((c shr 8 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     blue[i]+=((c and 255)*gain).coerceAtMost(255.0).toFloat()*weight
