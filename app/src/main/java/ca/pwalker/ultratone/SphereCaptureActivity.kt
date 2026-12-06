@@ -144,7 +144,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         targets.clear()
         for (pitch in listOf(-90,-45,0,45,90)) {
             val p=Math.toRadians(pitch.toDouble())
-            val count=if(abs(pitch)==90) 1 else if(pitch==0) 8 else 6
+            val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else 6
             for(i in 0 until count) {
                 val a=2*PI*i/count
                 targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
@@ -219,6 +219,22 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val zip=File(directory.parentFile,directory.name+".zip")
                 java.util.zip.ZipOutputStream(zip.outputStream()).use { out ->
                     directory.listFiles()?.sortedBy { it.name }?.forEach { f -> out.putNextEntry(java.util.zip.ZipEntry(f.name)); f.inputStream().use { it.copyTo(out) }; out.closeEntry() }
+                }
+                if(android.os.Build.VERSION.SDK_INT >= 29) {
+                    val values=android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,zip.name)
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/zip")
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Documents/UltraTone/PhotoSphere/")
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                    }
+                    val collection=android.provider.MediaStore.Files.getContentUri("external_primary")
+                    val uri=contentResolver.insert(collection,values) ?: error("Could not create document")
+                    try {
+                        contentResolver.openOutputStream(uri)?.use { out -> zip.inputStream().use { it.copyTo(out) } } ?: error("Could not write document")
+                        values.clear(); values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)
+                        contentResolver.update(uri,values,null,null)
+                    } catch(e:Exception) { contentResolver.delete(uri,null,null); throw e }
+                    directory.deleteRecursively()
                 }
                 runOnUiThread {
                     if(isFinishing || isDestroyed) return@runOnUiThread
