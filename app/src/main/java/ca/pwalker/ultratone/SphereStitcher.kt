@@ -105,7 +105,25 @@ object SphereStitcher {
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
         bitmap.recycle()
-        val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
-        val ex=ExifInterface(out.path);ex.setAttribute(ExifInterface.TAG_XMP,xmp);ex.saveAttributes()
+        val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" GPano:CaptureSoftware="UltraTone" GPano:StitchingSoftware="UltraTone" GPano:SourcePhotosCount="${files.size}" GPano:InitialViewPitchDegrees="0" GPano:InitialViewRollDegrees="0" GPano:InitialHorizontalFOVDegrees="75" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
+        val header="http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
+        val payload=header+xmp.toByteArray(Charsets.UTF_8)
+        require(payload.size+2<=65535)
+        val temp=File(out.parentFile,out.name+".xmp")
+        try {
+            out.inputStream().buffered().use { input ->
+                check(input.read()==255 && input.read()==216) {"Invalid JPEG"}
+                java.io.DataOutputStream(temp.outputStream().buffered()).use { stream ->
+                    stream.writeShort(0xffd8)
+                    stream.writeShort(0xffe1)
+                    stream.writeShort(payload.size+2)
+                    stream.write(payload)
+                    input.copyTo(stream)
+                }
+            }
+            check(temp.renameTo(out)) {"Cannot install panorama metadata"}
+            val verified=ExifInterface(out.path).getAttribute(ExifInterface.TAG_XMP)
+            check(verified?.contains("GPano:ProjectionType") == true) {"Panorama metadata verification failed"}
+        } finally { temp.delete() }
     }
 }
