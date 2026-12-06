@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -221,6 +221,9 @@ object SphereStitcher {
             }
             for(i in gx.indices){gx[i]=(0.5*gx[i]+0.5*nx[i]/nw[i]).coerceIn(-10.0,10.0);gy[i]=(0.5*gy[i]+0.5*ny[i]/nw[i]).coerceIn(-7.0,7.0)}
         }
+        data class RenderPlan(val file:File,val mx:FloatArray,val my:FloatArray,val cols:Int,val rows:Int,val step:Int,val gains:DoubleArray,val mask:FloatArray)
+        val plans=mutableListOf<RenderPlan>()
+        val geometryStarted=android.os.SystemClock.elapsedRealtime()
         try { for((index,file) in files.withIndex()){
             progress("Stitching ${index+1}/${files.size} • ${edges.size} overlap matches")
             val f=load(file,options)
@@ -399,45 +402,87 @@ object SphereStitcher {
                     if(n>0)lowColor[y*lowW+x]=0xff000000.toInt() or ((r/n) shl 16) or ((g/n) shl 8) or (b/n)
                 }
             }
-            // Conservative tile culling: retain a halo larger than the bounded mesh displacement.
-            val activeTiles=BooleanArray(lowW/16*(lowH/16))
-            for(ty in 0 until lowH/16)for(tx in 0 until lowW/16){
-                var covered=false
-                loop@ for(yy in (ty*16-48).coerceAtLeast(0) until ((ty+1)*16+48).coerceAtMost(lowH) step 4)for(xx in tx*16-48 until (tx+1)*16+48 step 4){
-                    if(projected[yy*lowW+(xx+lowW)%lowW] ushr 24>0){covered=true;break@loop}
-                }
-                activeTiles[ty*(lowW/16)+tx]=covered
-            }
-            for(y in 0 until height){
-                for(x in 0 until width){
-                    if(!activeTiles[(y/scale/16)*(lowW/16)+x/scale/16])continue
-                    val sx=shift(mx,x/scale.toDouble(),y/scale.toDouble());val sy=shift(my,x/8.0,y/8.0)
-                    val b=(0.5-(y+0.5+sy*scale)/height)*PI
-                    val cb=cos(b);val z=sin(b)
-                    val a=((x+0.5+sx*scale)/width-0.5)*2*PI+heading
-                    val c=sample(f,sin(a)*cb,cos(a)*cb,z)
-                    val w=(c ushr 24)/255f;if(w<=0)continue
-                    val i=y*width+x;val weight=(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/scale)*lowW+x/scale]
-                    if(!options.multiband) red[i]+=((c shr 16 and 255)*gains[0]).coerceAtMost(255.0).toFloat()*weight
-                    if(!options.multiband) green[i]+=((c shr 8 and 255)*gains[1]).coerceAtMost(255.0).toFloat()*weight
-                    if(!options.multiband) blue[i]+=((c and 255)*gains[2]).coerceAtMost(255.0).toFloat()*weight
-                    total[i]+=weight
-                    if(options.multiband){
-                        val k=(y/scale)*lowW+x/scale;val base=lowColor[k]
-                        val br=if(base==0)0 else base shr 16 and 255
-                        val bg=if(base==0)0 else base shr 8 and 255
-                        val bb=if(base==0)0 else base and 255
-                        fineR[i]+=((c shr 16 and 255)-br)*gains[0].toFloat()*weight
-                        fineG[i]+=((c shr 8 and 255)-bg)*gains[1].toFloat()*weight
-                        fineB[i]+=((c and 255)-bb)*gains[2].toFloat()*weight
-
-                        if(x%scale==scale/2&&y%scale==scale/2){coarseR[k]+=br*gains[0].toFloat()*w;coarseG[k]+=bg*gains[1].toFloat()*w;coarseB[k]+=bb*gains[2].toFloat()*w;coarseW[k]+=w}
+            plans.add(RenderPlan(file,mx.copyOf(),my.copyOf(),cols,rows,step,gains.copyOf(),mask.copyOf()))
+        }
+        } finally { depthEstimator?.close() }
+        val geometryMs=android.os.SystemClock.elapsedRealtime()-geometryStarted
+        fun displacement(p:RenderPlan,grid:FloatArray,x:Double,y:Double):Double {
+            val xx=x/p.step;val yy=(y/p.step).coerceIn(0.0,p.rows-1.001)
+            val ix=floor(xx).toInt();val iy=floor(yy).toInt();val a=xx-ix;val b=yy-iy
+            val l=(ix+p.cols)%p.cols;val r=(l+1)%p.cols
+            return (grid[iy*p.cols+l]*(1-a)+grid[iy*p.cols+r]*a)*(1-b)+(grid[(iy+1)*p.cols+l]*(1-a)+grid[(iy+1)*p.cols+r]*a)*b
+        }
+        fun corrected(p:RenderPlan,f:Frame,x:Double,y:Double):Int {
+            val sx=displacement(p,p.mx,x,y);val sy=displacement(p,p.my,x,y)
+            val v=ray(x+0.5+sx,y+0.5+sy,lowW,lowH)
+            val c=sample(f,v[0],v[1],v[2]);if(c ushr 24==0)return 0
+            var rgb=c and 0xff000000.toInt()
+            for(k in 0..2){val sh=16-8*k;rgb=rgb or (((c shr sh and 255)*p.gains[k]).roundToInt().coerceIn(0,255) shl sh)}
+            return rgb
+        }
+        // Independent corrected images are retained at seam resolution; no full-canvas PNGs.
+        val correctedViews=plans.mapIndexed{index,p->
+            progress("Correcting viewpoint ${index+1}/${plans.size}")
+            val f=load(p.file,options)
+            IntArray(lowW*lowH){i->corrected(p,f,(i%lowW).toDouble(),(i/lowW).toDouble())}
+        }
+        val seamStarted=android.os.SystemClock.elapsedRealtime()
+        val owners=IntArray(lowW*lowH){i->
+            var best=-1;var score=0
+            for(k in correctedViews.indices){val q=correctedViews[k][i] ushr 24;if(q>score){score=q;best=k}}
+            best
+        }
+        // Joint multi-label region refinement. Penalize cuts through disagreements and strong edges.
+        if(options.regionSelection && options.geometry3d){
+            repeat(8){pass->
+                for(y in 0 until lowH)for(x in 0 until lowW){
+                    if((x+y)%2!=pass%2)continue
+                    val i=y*lowW+x;val current=owners[i];if(current<0)continue
+                    val ns=intArrayOf(y*lowW+(x+lowW-1)%lowW,y*lowW+(x+1)%lowW,(y-1).coerceAtLeast(0)*lowW+x,(y+1).coerceAtMost(lowH-1)*lowW+x)
+                    fun cost(k:Int):Double {
+                        if(k<0)return Double.POSITIVE_INFINITY
+                        val c=correctedViews[k][i];val q=c ushr 24;if(q==0)return Double.POSITIVE_INFINITY
+                        var v=-q/255.0
+                        for(n in ns){val j=owners[n];if(j<0||j==k)continue
+                            val other=correctedViews[j][i];val next=correctedViews[k][n]
+                            v+=0.12+(if(other ushr 24>0)abs(lum(c)-lum(other))/100.0 else 0.0)+(if(next ushr 24>0)abs(lum(c)-lum(next))/150.0 else 0.0)
+                        }
+                        return v
                     }
+                    var best=current;var score=cost(current)
+                    for(n in ns){val k=owners[n];val v=cost(k);if(v<score){best=k;score=v}}
+                    owners[i]=best
                 }
             }
         }
-        } finally { depthEstimator?.close() }
-        if(options.multiband){
+        val seamMs=android.os.SystemClock.elapsedRealtime()-seamStarted
+        val renderStarted=android.os.SystemClock.elapsedRealtime()
+        for((index,p) in plans.withIndex()){
+            progress("Rendering ${index+1}/${plans.size}")
+            val f=load(p.file,options)
+            val view=correctedViews[index]
+            val useRegions=options.regionSelection && options.geometry3d
+            val region=FloatArray(lowW*lowH){i->if(owners[i]==index)1f else 0f}
+            if(useRegions)repeat(3){
+                val next=region.copyOf()
+                for(y in 0 until lowH)for(x in 0 until lowW){
+                    val i=y*lowW+x
+                    next[i]=(region[i]*4+region[y*lowW+(x+lowW-1)%lowW]+region[y*lowW+(x+1)%lowW]+region[(y-1).coerceAtLeast(0)*lowW+x]+region[(y+1).coerceAtMost(lowH-1)*lowW+x])/8
+                }
+                next.copyInto(region)
+            }
+            for(y in 0 until height)for(x in 0 until width){
+                val k=(y/scale)*lowW+x/scale
+                val c=corrected(p,f,(x+0.5)/scale-0.5,(y+0.5)/scale-0.5)
+                val q=(c ushr 24)/255f;if(q<=0)continue
+                // Small positive fallback preserves valid pixels even at subpixel coverage edges.
+                val w=if(useRegions)max(0.00001f,region[k])*q else q.pow(8)
+                val i=y*width+x
+                red[i]+=(c shr 16 and 255)*w;green[i]+=(c shr 8 and 255)*w;blue[i]+=(c and 255)*w;total[i]+=w
+            }
+        }
+        val renderMs=android.os.SystemClock.elapsedRealtime()-renderStarted
+        if(false && options.multiband){
             for(i in total.indices){
                 val k=(i/width/scale)*lowW+(i%width/scale)
                 if(coarseW[k]>0 && fineW[i]>0){
@@ -449,7 +494,7 @@ object SphereStitcher {
         }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
-        val report=JSONObject().put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
+        val report=JSONObject().put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
         android.util.Log.i("UltraToneSphere",report.toString())
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
