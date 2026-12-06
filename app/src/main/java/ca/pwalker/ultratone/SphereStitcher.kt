@@ -8,8 +8,8 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true)
-    private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true)
+    private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
         val a=j.getJSONArray("rotationMatrix")
@@ -22,7 +22,8 @@ object SphereStitcher {
         val sw=j.optDouble("sensorWidthMm",0.0);val sh=j.optDouble("sensorHeightMm",0.0)
         val fx=if(options.calibration && focal>0 && sw>0) focal*w/sw else w/1.35
         val fy=if(options.calibration && focal>0 && sh>0) focal*h/sh else fx
-        return Frame(p,w,h,r,fx,fy,w/2.0,h/2.0)
+        val coefficients=j.optJSONArray("lensDistortion")
+        return Frame(p,w,h,r,fx,fy,w/2.0,h/2.0,DoubleArray(5){if(options.distortion) coefficients?.optDouble(it,0.0) ?: 0.0 else 0.0})
     }
     private fun File.resolveSibling(name:String)=File(parentFile,name)
     private fun lum(c:Int)=((c shr 16 and 255)*77+(c shr 8 and 255)*150+(c and 255)*29)/256
@@ -30,15 +31,19 @@ object SphereStitcher {
         val r=f.r
         val d=-(r[2]*x+r[5]*y+r[8]*z)
         if(d<=0.0)return 0
-        val u=f.cx-f.fx*(r[1]*x+r[4]*y+r[7]*z)/d
-        val v=f.cy-f.fy*(r[0]*x+r[3]*y+r[6]*z)/d
+        val nx=-(r[1]*x+r[4]*y+r[7]*z)/d
+        val ny=-(r[0]*x+r[3]*y+r[6]*z)/d
+        val rr=nx*nx+ny*ny;val k=f.distortion
+        val radial=1+k[0]*rr+k[1]*rr*rr+k[2]*rr*rr*rr
+        val u=f.cx+f.fx*(nx*radial+2*k[3]*nx*ny+k[4]*(rr+2*nx*nx))
+        val v=f.cy+f.fy*(ny*radial+k[3]*(rr+2*ny*ny)+2*k[4]*nx*ny)
         val ix=u.toInt();val iy=v.toInt()
         if(u<0||v<0||ix>=f.w-1||iy>=f.h-1)return 0
         val edge=min(min(u,f.w-1-u)/f.w,min(v,f.h-1-v)/f.h)
         val weight=(edge*510).toInt().coerceIn(1,255)
         return (f.pixels[iy*f.w+ix] and 0xffffff) or (weight shl 24)
     }
-    fun stitch(dir:File,out:File,options:Options=Options(),progress:(String)->Unit) {
+    fun stitch(dir:File,out:File,options:Options=Options(),context:android.content.Context?=null,progress:(String)->Unit) {
         val files=dir.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
         require(files.isNotEmpty())
         val width=4096;val height=2048
@@ -47,6 +52,8 @@ object SphereStitcher {
         val weights=IntArray(lowW*lowH)
         
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
+        val started=android.os.SystemClock.elapsedRealtime()
+        val depthEstimator=if(options.depth && context!=null) runCatching{RelativeDepthEstimator(context)}.getOrNull() else null
         val first=load(files[files.size/2],options)
         val heading=atan2(-first.r[2].toDouble(),-first.r[5].toDouble())
         fun ray(px:Double,py:Double,w:Int,h:Int):DoubleArray {
@@ -109,10 +116,24 @@ object SphereStitcher {
             }
             for(i in gx.indices){gx[i]=(0.5*gx[i]+0.5*nx[i]/nw[i]).coerceIn(-10.0,10.0);gy[i]=(0.5*gy[i]+0.5*ny[i]/nw[i]).coerceIn(-7.0,7.0)}
         }
-        for((index,file) in files.withIndex()){
+        try { for((index,file) in files.withIndex()){
             progress("Stitching ${index+1}/${files.size} • ${edges.size} overlap matches")
             val f=load(file,options)
             val projected=projections[index]
+            val depthMap=depthEstimator?.let { estimator ->
+                val bitmap=BitmapFactory.decodeFile(file.path,BitmapFactory.Options().apply{inSampleSize=8})
+                if(bitmap==null)null else try{estimator.estimate(bitmap)}finally{bitmap.recycle()}
+            }
+            fun depthAt(x:Int,y:Int):Float {
+                val map=depthMap ?: return 0.5f
+                val v=ray(x+0.5,y+0.5,lowW,lowH);val r=f.r
+                val d=-(r[2]*v[0]+r[5]*v[1]+r[8]*v[2])
+                if(d<=0)return 0.5f
+                val u=(f.cx-f.fx*(r[1]*v[0]+r[4]*v[1]+r[7]*v[2])/d)/f.w
+                val t=(f.cy-f.fy*(r[0]*v[0]+r[3]*v[1]+r[6]*v[2])/d)/f.h
+                if(u !in 0.0..1.0 || t !in 0.0..1.0)return 0.5f
+                return map.values[(t*map.height).toInt().coerceIn(0,map.height-1)*map.width+(u*map.width).toInt().coerceIn(0,map.width-1)]
+            }
             val dx=gx[index].roundToInt();val dy=gy[index].roundToInt()
             // Build local reference exclusively from independently aligned neighboring originals.
             reference.fill(0);weights.fill(0)
@@ -157,14 +178,16 @@ object SphereStitcher {
                 }
                 if(baseline.isFinite() && bestLocal<baseline*0.8){mx[k]=bx.toFloat();my[k]=by.toFloat();confidence[k]=1f}
             }
+            val depths=FloatArray(cols*rows){k->depthAt(k%cols*step,k/cols*step)}
             repeat(3){
                 val nx=mx.copyOf();val ny=my.copyOf()
                 for(y in 1 until rows-1)for(x in 0 until cols){
                     val k=y*cols+x
                     val neighbors=intArrayOf(y*cols+(x+cols-1)%cols,y*cols+(x+1)%cols,k-cols,k+cols)
                     val anchor=if(confidence[k]>0) 4f else 0.5f
-                    nx[k]=(mx[k]*anchor+neighbors.sumOf{mx[it].toDouble()}.toFloat())/(anchor+4)
-                    ny[k]=(my[k]*anchor+neighbors.sumOf{my[it].toDouble()}.toFloat())/(anchor+4)
+                    var ax=mx[k]*anchor;var ay=my[k]*anchor;var aw=anchor
+                    for(n in neighbors){val w=if(depthMap!=null) exp(-8f*abs(depths[k]-depths[n])) else 1f;ax+=mx[n]*w;ay+=my[n]*w;aw+=w}
+                    nx[k]=ax/aw;ny[k]=ay/aw
                 }
                 nx.copyInto(mx);ny.copyInto(my)
             }
@@ -225,8 +248,11 @@ object SphereStitcher {
                 }
             }
         }
+        } finally { depthEstimator?.close() }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
+        val report=JSONObject().put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
+        android.util.Log.i("UltraToneSphere",report.toString())
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
         bitmap.recycle()
