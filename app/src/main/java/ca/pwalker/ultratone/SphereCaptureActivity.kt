@@ -14,6 +14,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 /** Capture-only engineering build. Source JPEGs and sensor poses are retained for stitching tests. */
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
 class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var sensors: SensorManager
     private lateinit var preview: PreviewView
@@ -36,6 +37,8 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private val poses = mutableMapOf<Int, FloatArray>()
     private val tileRotations = mutableMapOf<Int, Int>()
     private var processing = false
+    private var sensorWidthMm=0.0
+    private var sensorHeightMm=0.0
     private var lastZip: File? = null
     private var nearest = -1
     private var angle = 180.0
@@ -130,7 +133,13 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 provider=future.get()
                 val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
                 val ic=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF).build()
-                provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic)
+                val camera=provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic)
+                try {
+                    val info=androidx.camera.camera2.interop.Camera2CameraInfo.from(camera.cameraInfo)
+                    val size=info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                    sensorWidthMm=size?.width?.toDouble() ?: 0.0
+                    sensorHeightMm=size?.height?.toDouble() ?: 0.0
+                } catch(_:Exception) { }
                 capture=ic
             } catch(e:Exception) { status.text="Camera unavailable: "+e.message }
         },ContextCompat.getMainExecutor(this))
@@ -189,7 +198,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         ic.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(this),object:ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(result:ImageCapture.OutputFileResults) {
                 try {
-                    File(directory,"frame-$i.json").writeText(JSONObject().put("target",i).put("sensorTimestampNs",time).put("rotationMatrix",org.json.JSONArray(pose.toList())).put("targetDirection",org.json.JSONArray(targets[i].toList())).toString())
+                    File(directory,"frame-$i.json").writeText(JSONObject().put("sensorWidthMm",sensorWidthMm).put("sensorHeightMm",sensorHeightMm).put("displayRotation",captureRotation).put("target",i).put("sensorTimestampNs",time).put("rotationMatrix",org.json.JSONArray(pose.toList())).put("targetDirection",org.json.JSONArray(targets[i].toList())).toString())
                     val opts=android.graphics.BitmapFactory.Options().apply { inSampleSize=8 }
                     android.graphics.BitmapFactory.decodeFile(file.absolutePath,opts)?.let { raw ->
                         val ex=androidx.exifinterface.media.ExifInterface(file.absolutePath)
@@ -234,8 +243,26 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                         values.clear(); values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)
                         contentResolver.update(uri,values,null,null)
                     } catch(e:Exception) { contentResolver.delete(uri,null,null); throw e }
-                    directory.deleteRecursively()
+
                 }
+                val output=File(cacheDir,directory.name+".jpg")
+                var stitchError:String?=null
+                try {
+                    SphereStitcher.stitch(directory,output){ msg -> runOnUiThread { status.text=msg } }
+                    val values=android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,"UltraTone-"+directory.name+".jpg")
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,"Pictures/UltraTone/")
+                        put(android.provider.MediaStore.Images.Media.IS_PENDING,1)
+                    }
+                    val uri=contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values) ?: error("Cannot save sphere")
+                    try {
+                        contentResolver.openOutputStream(uri)?.use { out -> output.inputStream().use { it.copyTo(out) } } ?: error("Cannot write sphere")
+                        values.clear();values.put(android.provider.MediaStore.Images.Media.IS_PENDING,0);contentResolver.update(uri,values,null,null)
+                    } catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+                } catch(e:Exception){stitchError=e.message ?: "Unknown stitching error"}
+                finally { output.delete() }
+                if(android.os.Build.VERSION.SDK_INT>=29) directory.deleteRecursively()
                 runOnUiThread {
                     if(isFinishing || isDestroyed) return@runOnUiThread
                     lastZip=zip
@@ -244,7 +271,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); tileRotations.clear(); done.clear(); targets.clear()
                     origin=null; previous=null; stableSince=0L; processing=false
                     guide.invalidate()
-                    status.text="Dataset saved: $count photographs. Start a new sphere or Share."
+                    status.text=if(stitchError==null) "Sphere and dataset saved. Start a new sphere." else "Dataset saved; stitching failed: $stitchError"
                 }
             } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
         }.start()
