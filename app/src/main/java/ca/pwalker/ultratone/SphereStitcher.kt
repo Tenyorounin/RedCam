@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -59,6 +59,8 @@ object SphereStitcher {
         val weights=IntArray(lowW*lowH)
         
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
+        val coarseR=FloatArray(lowW*lowH);val coarseG=FloatArray(lowW*lowH);val coarseB=FloatArray(lowW*lowH);val coarseW=FloatArray(lowW*lowH)
+        val fineR=red;val fineG=green;val fineB=blue;val fineW=total
         val started=android.os.SystemClock.elapsedRealtime()
         val depthEstimator=if(options.depth && context!=null) runCatching{RelativeDepthEstimator(context)}.getOrNull() else null
         val first=load(files[files.size/2],options)
@@ -258,7 +260,7 @@ object SphereStitcher {
                     val w=c ushr 24
                     if(w<20)continue
                     val delta=abs(lum(reference[i])-lum(c)*gain)
-                    if(w<weights[i])mask[i]=(1.0/(1.0+delta/20.0)).toFloat()
+                    if(options.occlusion && w<weights[i])mask[i]=(1.0/(1.0+delta/20.0)).toFloat()
                 }
                 repeat(5){
                     val next=mask.copyOf()
@@ -274,6 +276,23 @@ object SphereStitcher {
                 val i=y*lowW+x;val c=projected[yy*lowW+(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW];val w=c ushr 24
                 if(w>weights[i]){reference[i]=c;weights[i]=w}
             }
+            // Two-band blend: low frequencies use broad support, detail uses narrow support.
+            val lowColor=IntArray(lowW*lowH)
+            if(options.multiband){
+                for(y in 0 until lowH)for(x in 0 until lowW){
+                    var r=0;var g=0;var b=0;var n=0
+                    for(oy in -2..2)for(ox in -2..2){
+                        val yy=(y+oy).coerceIn(0,lowH-1)
+                        val ty=yy+shift(my,(x+ox+lowW).rem(lowW).toDouble(),yy.toDouble()).roundToInt()
+                        if(ty !in 0 until lowH)continue
+                        val xx=(x+ox+lowW)%lowW
+                        val c=projected[ty*lowW+(xx+shift(mx,xx.toDouble(),yy.toDouble()).roundToInt()+lowW)%lowW]
+                        if(c ushr 24<10)continue
+                        r+=c shr 16 and 255;g+=c shr 8 and 255;b+=c and 255;n++
+                    }
+                    if(n>0)lowColor[y*lowW+x]=0xff000000.toInt() or ((r/n) shl 16) or ((g/n) shl 8) or (b/n)
+                }
+            }
             for(y in 0 until height){
                 for(x in 0 until width){
                     val sx=shift(mx,x/8.0,y/8.0);val sy=shift(my,x/8.0,y/8.0)
@@ -283,14 +302,35 @@ object SphereStitcher {
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
                     val i=y*width+x;val weight=(if(options.feather) w*w*w*w*w*w*w*w else w)*mask[(y/8)*lowW+x/8]
-                    red[i]+=((c shr 16 and 255)*gains[0]).coerceAtMost(255.0).toFloat()*weight
-                    green[i]+=((c shr 8 and 255)*gains[1]).coerceAtMost(255.0).toFloat()*weight
-                    blue[i]+=((c and 255)*gains[2]).coerceAtMost(255.0).toFloat()*weight
+                    if(!options.multiband) red[i]+=((c shr 16 and 255)*gains[0]).coerceAtMost(255.0).toFloat()*weight
+                    if(!options.multiband) green[i]+=((c shr 8 and 255)*gains[1]).coerceAtMost(255.0).toFloat()*weight
+                    if(!options.multiband) blue[i]+=((c and 255)*gains[2]).coerceAtMost(255.0).toFloat()*weight
                     total[i]+=weight
+                    if(options.multiband){
+                        val k=(y/8)*lowW+x/8;val base=lowColor[k]
+                        val br=if(base==0)0 else base shr 16 and 255
+                        val bg=if(base==0)0 else base shr 8 and 255
+                        val bb=if(base==0)0 else base and 255
+                        fineR[i]+=((c shr 16 and 255)-br)*gains[0].toFloat()*weight
+                        fineG[i]+=((c shr 8 and 255)-bg)*gains[1].toFloat()*weight
+                        fineB[i]+=((c and 255)-bb)*gains[2].toFloat()*weight
+
+                        if(x%8==4&&y%8==4){coarseR[k]+=br*gains[0].toFloat()*w;coarseG[k]+=bg*gains[1].toFloat()*w;coarseB[k]+=bb*gains[2].toFloat()*w;coarseW[k]+=w}
+                    }
                 }
             }
         }
         } finally { depthEstimator?.close() }
+        if(options.multiband){
+            for(i in total.indices){
+                val k=(i/width/8)*lowW+(i%width/8)
+                if(coarseW[k]>0 && fineW[i]>0){
+                    red[i]=(coarseR[k]/coarseW[k]+fineR[i]/fineW[i])*total[i]
+                    green[i]=(coarseG[k]/coarseW[k]+fineG[i]/fineW[i])*total[i]
+                    blue[i]=(coarseB[k]/coarseW[k]+fineB[i]/fineW[i])*total[i]
+                }
+            }
+        }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
         val report=JSONObject().put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
