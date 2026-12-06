@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -41,7 +41,14 @@ object SphereStitcher {
         if(u<0||v<0||ix>=f.w-1||iy>=f.h-1)return 0
         val edge=min(min(u,f.w-1-u)/f.w,min(v,f.h-1-v)/f.h)
         val weight=(edge*510).toInt().coerceIn(1,255)
-        return (f.pixels[iy*f.w+ix] and 0xffffff) or (weight shl 24)
+        val a=f.pixels[iy*f.w+ix];val b=f.pixels[iy*f.w+ix+1];val c=f.pixels[(iy+1)*f.w+ix];val e=f.pixels[(iy+1)*f.w+ix+1]
+        val tx=u-ix;val ty=v-iy
+        var rgb=0
+        for(sh in 16 downTo 0 step 8){
+            val value=((a shr sh and 255)*(1-tx)+(b shr sh and 255)*tx)*(1-ty)+((c shr sh and 255)*(1-tx)+(e shr sh and 255)*tx)*ty
+            rgb=rgb or (value.roundToInt().coerceIn(0,255) shl sh)
+        }
+        return rgb or (weight shl 24)
     }
     fun stitch(dir:File,out:File,options:Options=Options(),context:android.content.Context?=null,progress:(String)->Unit) {
         val files=dir.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
@@ -99,6 +106,41 @@ object SphereStitcher {
                 val score=cost/n+0.18*(abs(dx)+abs(dy))+4.0*(1.0-n.toDouble()/candidates.size)
                 if(dx==0&&dy==0)zero=score
                 if(score<best){best=score;bx=dx;by=dy;support=n}
+            }
+            if(options.features && options.matching){
+                // Sparse binary census descriptors on textured, sensor-projected overlap.
+                fun descriptor(im:IntArray,x:Int,y:Int):Int {
+                    val center=lum(im[y*lowW+x]);var bits=0
+                    for(oy in -2..2)for(ox in -2..2){
+                        if(ox==0&&oy==0)continue
+                        bits=(bits shl 1) or if(lum(im[(y+oy)*lowW+(x+ox+lowW)%lowW])>center)1 else 0
+                    }
+                    return bits
+                }
+                val votes=mutableListOf<Pair<Int,Int>>()
+                for(i in candidates){
+                    val x=i%lowW;val y=i/lowW
+                    if(y<12||y>=lowH-12)continue
+                    val center=lum(p[i])
+                    if(abs(center-lum(p[i+lowW]))+abs(center-lum(p[y*lowW+(x+1)%lowW]))<25)continue
+                    val d=descriptor(p,x,y);var bestD=25;var second=25;var vx=0;var vy=0
+                    for(sy in -7..7)for(sx in -10..10){
+                        val xx=(x+sx+lowW)%lowW;val yy=y+sy
+                        if(q[yy*lowW+xx] ushr 24<25)continue
+                        val dist=Integer.bitCount(d xor descriptor(q,xx,yy))
+                        if(dist<bestD){second=bestD;bestD=dist;vx=sx;vy=sy}else if(dist<second)second=dist
+                    }
+                    if(bestD<=5 && bestD+2<second)votes.add(vx to vy)
+                }
+                if(votes.size>=8){
+                    val mode=votes.maxByOrNull{v->votes.count{abs(it.first-v.first)<=1&&abs(it.second-v.second)<=1}}!!
+                    val inliers=votes.filter{abs(it.first-mode.first)<=1&&abs(it.second-mode.second)<=1}
+                    if(inliers.size>=8 && inliers.size*2>=votes.size){
+                        bx=inliers.map{it.first}.average().roundToInt();by=inliers.map{it.second}.average().roundToInt()
+                        support=max(support,inliers.size*3)
+                        if(zero.isFinite())best=min(best,zero*0.85)
+                    }
+                }
             }
             if(zero.isFinite() && best.isFinite() && (bx==0&&by==0 || best<zero*0.90)){
                 edges.add(Edge(a,b,bx.toDouble(),by.toDouble(),(support/60.0).coerceIn(0.5,5.0)))
