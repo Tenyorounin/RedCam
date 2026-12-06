@@ -82,6 +82,14 @@ object SphereStitcher {
         }
         // Build native-image ORB tracks with sensor-constrained matching and relative depth.
         val depthCache=mutableMapOf<Int,RelativeDepthEstimator.DepthMap>()
+        val pairSupport=Array(files.size){IntArray(files.size)}
+        val pairShift=mutableMapOf<Pair<Int,Int>,Pair<Double,Double>>()
+        fun network(pairs:List<Pair<Int,Int>>):List<List<Int>> {
+            val parent=IntArray(files.size){it}
+            fun root(i:Int):Int {var j=i;while(parent[j]!=j)j=parent[j];return j}
+            for((a,b) in pairs)parent[root(a)]=root(b)
+            return files.indices.groupBy{root(it)}.values.toList()
+        }
         val reconstruction=if(options.geometry3d) runCatching {
             requireNotNull(depthEstimator){"Depth model unavailable"}
             check(org.opencv.android.OpenCVLoader.initLocal())
@@ -117,7 +125,7 @@ object SphereStitcher {
                 for(a in features.indices)for(b in a+1 until features.size){
                     var overlap=0
                     for(k in projections[a].indices step 16)if(projections[a][k] ushr 24>20 && projections[b][k] ushr 24>20)overlap++
-                    if(overlap<12)continue
+                    // All captured pairs remain eligible; sensor overlap is not a rejection criterion.
                     val fa=features[a];val fb=features[b]
                     if(fa.descriptors.empty()||fb.descriptors.empty())continue
                     val matches=mutableListOf<org.opencv.core.MatOfDMatch>()
@@ -130,7 +138,20 @@ object SphereStitcher {
                         if(fa.rays[x].dot(fb.rays[y])<0.94)continue
                         accepted.add(SphereGeometry.Track(listOf(SphereGeometry.Observation(a,fa.rays[x],fa.depths[x]),SphereGeometry.Observation(b,fb.rays[y],fb.depths[y]))))
                     }
-                    if(accepted.size>=12)tracks.addAll(accepted)
+                    if(accepted.size>=12){
+                        tracks.addAll(accepted)
+                        pairSupport[a][b]=accepted.size;pairSupport[b][a]=accepted.size
+                        val shifts=accepted.map{track->
+                            val u=track.observations[0].ray;val v=track.observations[1].ray
+                            val dx=(atan2(v.x,v.y)-atan2(u.x,u.y))*lowW/(2*PI)
+                            val dy=(asin(u.z.coerceIn(-1.0,1.0))-asin(v.z.coerceIn(-1.0,1.0)))*lowH/PI
+                            ((dx+lowW*1.5)%lowW-lowW/2) to dy
+                        }
+                        val dx=shifts.map{it.first}.sorted()[shifts.size/2]
+                        val dy=shifts.map{it.second}.sorted()[shifts.size/2]
+                        val consistent=shifts.count{abs(it.first-dx)<3 && abs(it.second-dy)<3}
+                        if(consistent>=10 && consistent*2>=shifts.size && abs(dx)<=10 && abs(dy)<=7)pairShift[a to b]=dx to dy
+                    }
                 }
                 require(tracks.size>=60){"Insufficient 3D correspondences"}
                 val solved=SphereGeometry.solve(files.size,tracks)
@@ -209,6 +230,16 @@ object SphereStitcher {
                 edges.add(Edge(a,b,bx.toDouble(),by.toDouble(),(support/60.0).coerceIn(0.5,5.0)))
             }
         }
+        // Feature-supported shifts recover links rejected by the gradient-only matcher.
+        for((pair,shift) in pairShift){
+            val (a,b)=pair
+            if(edges.none{it.a==a&&it.b==b})edges.add(Edge(a,b,shift.first,shift.second,0.5))
+        }
+        val featurePairs=files.indices.flatMap{a->(a+1 until files.size).filter{b->pairSupport[a][b]>0}.map{b->a to b}}
+        val featureComponents=network(featurePairs)
+        val localComponents=network(edges.map{it.a to it.b})
+        val connected=featureComponents.maxOf{it.size}
+        progress("3D: ${featurePairs.size} pairs, ${connected}/${files.size} connected")
         // Robust joint graph relaxation with a sensor prior on every node.
         val gx=DoubleArray(files.size);val gy=DoubleArray(files.size)
         repeat(if(options.joint && options.matching) 60 else 0){
@@ -225,7 +256,7 @@ object SphereStitcher {
         val plans=mutableListOf<RenderPlan>()
         val geometryStarted=android.os.SystemClock.elapsedRealtime()
         try { for((index,file) in files.withIndex()){
-            progress("Stitching ${index+1}/${files.size} • ${edges.size} overlap matches")
+            progress("Geometry ${index+1}/${files.size} • 3D ${featurePairs.size} / local ${edges.size} pairs")
             val f=load(file,options)
             val projected=projections[index]
             val depthMap=depthCache[index] ?: depthEstimator?.let { estimator ->
@@ -494,7 +525,7 @@ object SphereStitcher {
         }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
-        val report=JSONObject().put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
+        val report=JSONObject().put("featurePairs",featurePairs.size).put("featureComponents",org.json.JSONArray(featureComponents.map{org.json.JSONArray(it)})).put("localComponents",org.json.JSONArray(localComponents.map{org.json.JSONArray(it)})).put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name).put("featureMatches",pairSupport[i].sum()).put("featureNeighbors",pairSupport[i].count{it>0}).put("localNeighbors",edges.count{it.a==i||it.b==i}).put("translation",reconstruction?.centers?.get(i)?.norm() ?: 0.0)})).put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
         android.util.Log.i("UltraToneSphere",report.toString())
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
