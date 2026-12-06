@@ -32,6 +32,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var current = floatArrayOf(0f,0f,1f)
     private val targets = mutableListOf<FloatArray>()
     private val done = mutableSetOf<Int>()
+    private val tiles = mutableMapOf<Int, android.graphics.Bitmap>()
+    private val poses = mutableMapOf<Int, FloatArray>()
+    private var processing = false
+    private var lastZip: File? = null
     private var nearest = -1
     private var angle = 180.0
     private fun dot(a: FloatArray,b: FloatArray) = (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]).coerceIn(-1f,1f)
@@ -41,7 +45,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         sensors = getSystemService(SENSOR_SERVICE) as SensorManager
         directory = File(getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
-        val root = FrameLayout(this)
+        val root = FrameLayout(this).apply { setOnApplyWindowInsetsListener { v, insets -> v.setPadding(0,insets.systemWindowInsetTop,0,insets.systemWindowInsetBottom + (16*resources.displayMetrics.density).toInt()); insets } }
         preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         root.addView(preview, FrameLayout.LayoutParams(-1,-1))
         guide = object : View(this) {
@@ -52,6 +56,39 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 paint.color = 0xffffd54f.toInt(); paint.style = android.graphics.Paint.Style.STROKE; paint.strokeWidth = 4f
                 c.drawCircle(x,y,30f,paint)
                 val base = origin ?: return
+                fun project(w: FloatArray): FloatArray? {
+                    val dx=sensorRotation[0]*w[0]+sensorRotation[3]*w[1]+sensorRotation[6]*w[2]
+                    val dy=sensorRotation[1]*w[0]+sensorRotation[4]*w[1]+sensorRotation[7]*w[2]
+                    val dz=-(sensorRotation[2]*w[0]+sensorRotation[5]*w[1]+sensorRotation[8]*w[2])
+                    if(dz<0.05f) return null
+                    val scale=min(width,height)*0.85f
+                    val dr=windowManager.defaultDisplay.rotation
+                    val sx=when(dr){Surface.ROTATION_90 -> -dy; Surface.ROTATION_180 -> -dx; Surface.ROTATION_270 -> dy; else -> dx}
+                    val sy=when(dr){Surface.ROTATION_90 -> dx; Surface.ROTATION_180 -> -dy; Surface.ROTATION_270 -> -dx; else -> dy}
+                    return floatArrayOf(x+scale*sx/dz,y-scale*sy/dz)
+                }
+                for ((i,bmp) in tiles) {
+                    val pose=poses[i] ?: continue
+                    val corners=floatArrayOf(-1f,-1f,1f,-1f,1f,1f,-1f,1f)
+                    val dst=FloatArray(8)
+                    var visible=true
+                    val aspect=bmp.width.toFloat()/bmp.height
+                    for(k in 0..3) {
+                        val u=corners[k*2]*0.55f*min(1f,aspect)
+                        val v=-corners[k*2+1]*0.55f*min(1f,1f/aspect)
+                        val w=FloatArray(3){j -> pose[j*3]*u+pose[j*3+1]*v-pose[j*3+2]}
+                        val p=project(w)
+                        if(p==null){visible=false;break}
+                        dst[k*2]=p[0];dst[k*2+1]=p[1]
+                    }
+                    if(visible) {
+                        val matrix=android.graphics.Matrix()
+                        val src=floatArrayOf(0f,0f,bmp.width.toFloat(),0f,bmp.width.toFloat(),bmp.height.toFloat(),0f,bmp.height.toFloat())
+                        if(matrix.setPolyToPoly(src,0,dst,0,4)) c.drawBitmap(bmp,matrix,android.graphics.Paint(3))
+                    }
+                }
+                paint.style=android.graphics.Paint.Style.STROKE
+                c.drawCircle(x,y,30f,paint)
                 for ((i,t) in targets.withIndex()) {
                     if (i in done) continue
                     val w = FloatArray(3) { j -> base[j*3]*t[0]+base[j*3+1]*t[1]+base[j*3+2]*t[2] }
@@ -74,9 +111,11 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         controls.addView(status)
         val buttons = LinearLayout(this)
         fun button(label:String, action:()->Unit) { buttons.addView(Button(this).apply { text=label; setOnClickListener { action() } },LinearLayout.LayoutParams(0,-2,1f)) }
-        button("Start") { if (!active && !busy && timestamp!=0L && capture!=null && done.isEmpty()) startSession() }
-        button("Undo") { if (!busy && done.isNotEmpty()) { val i=done.last(); done.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
-        button("Finish") { if (!busy) { active=false; exportDataset() } }
+        button("Start") { if (!active && !busy && !processing && timestamp!=0L && capture!=null && done.isEmpty()) startSession() }
+        button("Undo") { if (!busy && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
+        button("Finish") { if (!busy && !processing) { active=false; exportDataset() } }
+        button("Share") { lastZip?.let { shareDataset(it) } }
+        button("Back") { if (!busy && !processing) finish() }
         controls.addView(buttons)
         root.addView(controls,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
         setContentView(root)
@@ -99,14 +138,16 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val fx=forward[0]/n; val fy=forward[1]/n
         origin=floatArrayOf(fy,0f,fx,-fx,0f,fy,0f,1f,0f)
         targets.clear()
-        for (pitch in -90..90 step 30) {
+        for (pitch in listOf(-90,-45,0,45,90)) {
             val p=Math.toRadians(pitch.toDouble())
-            val count=if(abs(pitch)==90) 1 else max(1,(12*cos(p)).roundToInt())
+            val count=if(abs(pitch)==90) 1 else if(pitch==0) 8 else 6
             for(i in 0 until count) {
                 val a=2*PI*i/count
                 targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
             }
         }
+        directory = File(getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
+        previous=null; stableSince=0L
         active=true
     }
     override fun onResume() {
@@ -144,16 +185,29 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             override fun onImageSaved(result:ImageCapture.OutputFileResults) {
                 try {
                     File(directory,"frame-$i.json").writeText(JSONObject().put("target",i).put("sensorTimestampNs",time).put("rotationMatrix",org.json.JSONArray(pose.toList())).put("targetDirection",org.json.JSONArray(targets[i].toList())).toString())
+                    val opts=android.graphics.BitmapFactory.Options().apply { inSampleSize=8 }
+                    android.graphics.BitmapFactory.decodeFile(file.absolutePath,opts)?.let { raw ->
+                        val ex=androidx.exifinterface.media.ExifInterface(file.absolutePath)
+                        val degrees=ex.rotationDegrees
+                        val matrix=android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+                        val bmp=android.graphics.Bitmap.createBitmap(raw,0,0,raw.width,raw.height,matrix,true)
+                        if(bmp!==raw) raw.recycle()
+                        tiles[i]=bmp
+                    }
+                    poses[i]=pose
                     done.add(i)
                 } catch(e:Exception) { file.delete(); status.text="Metadata save failed" }
                 busy=false; guide.invalidate()
+                if(done.size==targets.size && active) { active=false; exportDataset() }
             }
             override fun onError(exception:ImageCaptureException) { busy=false; status.text="Capture failed; try again" }
         })
     }
     private fun exportDataset() {
         if(done.isEmpty()) { status.text="No photographs captured"; return }
-        status.text="Saving source dataset…"
+        if(processing) return
+        processing=true
+        status.text="Processing capture dataset…"
         Thread {
             try {
                 val zip=File(directory.parentFile,directory.name+".zip")
@@ -162,12 +216,19 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 }
                 runOnUiThread {
                     if(isFinishing || isDestroyed) return@runOnUiThread
-                    val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",zip)
-                    val intent=android.content.Intent(android.content.Intent.ACTION_SEND).apply { type="application/zip"; putExtra(android.content.Intent.EXTRA_STREAM,uri); addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                    status.text="Dataset saved: ${done.size} photographs"
-                    startActivity(android.content.Intent.createChooser(intent,"Share sphere dataset"))
+                    lastZip=zip
+                    val count=done.size
+                    tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); done.clear(); targets.clear()
+                    origin=null; previous=null; stableSince=0L; processing=false
+                    guide.invalidate()
+                    status.text="Dataset saved: $count photographs. Start a new sphere or Share."
                 }
-            } catch(e:Exception) { runOnUiThread { status.text="Export failed: "+e.message } }
+            } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
         }.start()
+    }
+    private fun shareDataset(zip: File) {
+        val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",zip)
+        val intent=android.content.Intent(android.content.Intent.ACTION_SEND).apply { type="application/zip"; putExtra(android.content.Intent.EXTRA_STREAM,uri); addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        startActivity(android.content.Intent.createChooser(intent,"Share sphere dataset"))
     }
 }
