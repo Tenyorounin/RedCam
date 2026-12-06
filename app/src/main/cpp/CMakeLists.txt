@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(sphere_native)
+find_package(OpenCV REQUIRED)
+add_library(sphere_native SHARED sphere_native.cpp)
+target_compile_features(sphere_native PRIVATE cxx_std_17)
+target_link_libraries(sphere_native PRIVATE ${OpenCV_LIBS})

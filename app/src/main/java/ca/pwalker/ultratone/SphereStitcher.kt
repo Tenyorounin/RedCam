@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val globalExposure:Boolean=true,val coherentSeams:Boolean=true,val structural:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val globalExposure:Boolean=true,val coherentSeams:Boolean=true,val structural:Boolean=true,val nativeBlend:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -58,7 +58,9 @@ object SphereStitcher {
         val reference=IntArray(lowW*lowH)
         val weights=IntArray(lowW*lowH)
         
-        val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
+        val nativeBlend=options.geometry3d && options.nativeBlend
+        val warpDir=if(nativeBlend) java.nio.file.Files.createTempDirectory(out.parentFile!!.toPath(),"sphere-warp-").toFile() else null
+        val red=FloatArray(if(nativeBlend)0 else width*height);val green=FloatArray(red.size);val blue=FloatArray(red.size);val total=FloatArray(red.size)
         val coarseR=FloatArray(lowW*lowH);val coarseG=FloatArray(lowW*lowH);val coarseB=FloatArray(lowW*lowH);val coarseW=FloatArray(lowW*lowH)
         val fineR=red;val fineG=green;val fineB=blue;val fineW=total
         val started=android.os.SystemClock.elapsedRealtime()
@@ -97,6 +99,21 @@ object SphereStitcher {
                         org.opencv.android.Utils.bitmapToMat(bmp,mat)
                         org.opencv.imgproc.Imgproc.cvtColor(mat,gray,org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY)
                         orb.detectAndCompute(gray,empty,kp,desc)
+                        if(options.structural){
+                            val lines=org.opencv.core.Mat();val detector=org.opencv.imgproc.Imgproc.createLineSegmentDetector()
+                            try{
+                                detector.detect(gray,lines)
+                                val points=kp.toArray().toMutableList()
+                                for(j in 0 until min(lines.rows(),200)){
+                                    val l=lines.get(j,0);if(l.size<4||hypot(l[2]-l[0],l[3]-l[1])<40)continue
+                                    for(q in listOf(0.15,0.5,0.85)){
+                                        val x=l[0]+q*(l[2]-l[0]);val y=l[1]+q*(l[3]-l[1])
+                                        if(x>32&&y>32&&x<gray.cols()-32&&y<gray.rows()-32)points.add(org.opencv.core.KeyPoint(x.toFloat(),y.toFloat(),31f))
+                                    }
+                                }
+                                kp.fromList(points);orb.compute(gray,kp,desc)
+                            }finally{lines.release();detector.clear()}
+                        }
                         val dm=depthEstimator.estimate(bmp);val pts=kp.toArray()
                         val rays=pts.map{p->
                             val u=(p.pt.x*f.w/bmp.width-f.cx)/f.fx
@@ -442,7 +459,7 @@ object SphereStitcher {
             // Binary region optimization against the accumulated mosaic. The
             // neighborhood penalty routes cuts away from conflicting detail.
             val cut=FloatArray(lowW*lowH){1f}
-            if(options.coherentSeams && !options.multiband){
+            if(!nativeBlend && options.coherentSeams && !options.multiband){
                 val candidate=IntArray(lowW*lowH)
                 val quality=FloatArray(lowW*lowH)
                 val label=BooleanArray(lowW*lowH)
@@ -493,6 +510,7 @@ object SphereStitcher {
                     if(n>0)lowColor[y*lowW+x]=0xff000000.toInt() or ((r/n) shl 16) or ((g/n) shl 8) or (b/n)
                 }
             }
+            val warped=if(nativeBlend) IntArray(width*height) else null
             for(y in 0 until height){
                 for(x in 0 until width){
                     val sx=shift(mx,x/8.0,y/8.0);val sy=shift(my,x/8.0,y/8.0)
@@ -502,6 +520,7 @@ object SphereStitcher {
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
                     val i=y*width+x
+                    if(warped!=null){warped[i]=c or 0xff000000.toInt();continue}
                     val seamMix=if(options.coherentSeams && !options.multiband && total[i]>0f) cut[(y/8)*lowW+x/8] else 1f
                     if(seamMix<=0f)continue
                     if(options.coherentSeams && !options.multiband && total[i]>0f){val keep=1f-seamMix;red[i]*=keep;green[i]*=keep;blue[i]*=keep;total[i]*=keep}
@@ -523,8 +542,16 @@ object SphereStitcher {
                     }
                 }
             }
+            if(warped!=null){
+                val bitmap=Bitmap.createBitmap(warped,width,height,Bitmap.Config.ARGB_8888)
+                try{File(warpDir,"warp-$index.png").outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.PNG,100,it))}}finally{bitmap.recycle()}
+            }
         }
-        } finally { depthEstimator?.close() }
+        } catch(e:Throwable){warpDir?.deleteRecursively();throw e} finally { depthEstimator?.close() }
+        if(nativeBlend){
+            progress("Optimizing seams and multiband blending")
+            try{SphereNative.blend(warpDir!!.absolutePath,files.size,width,height,out.absolutePath,options.globalExposure,options.coherentSeams)}finally{warpDir?.deleteRecursively()}
+        } else {
         if(options.multiband){
             for(i in total.indices){
                 val k=(i/width/8)*lowW+(i%width/8)
@@ -542,6 +569,7 @@ object SphereStitcher {
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
         bitmap.recycle()
+        }
         val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" GPano:CaptureSoftware="UltraTone" GPano:StitchingSoftware="UltraTone" GPano:SourcePhotosCount="${files.size}" GPano:InitialViewPitchDegrees="0" GPano:InitialViewRollDegrees="0" GPano:InitialHorizontalFOVDegrees="75" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
         val header="http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
         val payload=header+xmp.toByteArray(Charsets.UTF_8)
