@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val globalExposure:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -80,7 +80,8 @@ object SphereStitcher {
             }
         }
         // Build native-image ORB tracks with sensor-constrained matching and relative depth.
-        val reconstruction=if(options.geometry3d && depthEstimator!=null) runCatching {
+        val reconstruction=if(options.geometry3d) runCatching {
+            requireNotNull(depthEstimator){"3D depth model unavailable"}
             check(org.opencv.android.OpenCVLoader.initLocal())
             val orb=org.opencv.features2d.ORB.create(1800)
             val matcher=org.opencv.features2d.DescriptorMatcher.create(org.opencv.features2d.DescriptorMatcher.BRUTEFORCE_HAMMING)
@@ -133,7 +134,7 @@ object SphereStitcher {
                 android.util.Log.i("UltraToneSphere","3D tracks=${tracks.size} residual=${solved.residual} baseline=$baseline")
                 solved
             }finally{features.forEach{it.descriptors.release()};orb.clear();matcher.clear()}
-        }.onFailure{android.util.Log.w("UltraToneSphere","3D fallback",it)}.getOrNull() else null
+        }.getOrElse{depthEstimator?.close();throw IllegalStateException("3D reconstruction failed: "+it.message,it)} else null
         data class Edge(val a:Int,val b:Int,val dx:Double,val dy:Double,val weight:Double)
         val edges=mutableListOf<Edge>()
         for(a in projections.indices)for(b in a+1 until projections.size){
@@ -214,6 +215,34 @@ object SphereStitcher {
                 nx[e.b]+=w*(gx[e.a]+e.dx);ny[e.b]+=w*(gy[e.a]+e.dy);nw[e.b]+=w
             }
             for(i in gx.indices){gx[i]=(0.5*gx[i]+0.5*nx[i]/nw[i]).coerceIn(-10.0,10.0);gy[i]=(0.5*gy[i]+0.5*ny[i]/nw[i]).coerceIn(-7.0,7.0)}
+        }
+        // Joint log-gain solution over all aligned overlaps, anchored to mean exposure.
+        val globalGains=Array(files.size){DoubleArray(3){1.0}}
+        if(options.globalExposure && options.exposure){
+            data class GainEdge(val a:Int,val b:Int,val ratios:DoubleArray,val weight:Double)
+            val gainEdges=mutableListOf<GainEdge>()
+            for(e in edges){
+                val sums=DoubleArray(3);var n=0
+                val dx=(gx[e.b]-gx[e.a]).roundToInt();val dy=(gy[e.b]-gy[e.a]).roundToInt()
+                for(y in 8 until lowH-8 step 2)for(x in 0 until lowW step 2){
+                    val yy=y+dy;if(yy !in 0 until lowH)continue
+                    val a=projections[e.a][y*lowW+x];val b=projections[e.b][yy*lowW+(x+dx+lowW)%lowW]
+                    if(a ushr 24<45||b ushr 24<45||lum(a) !in 30..220||lum(b) !in 30..220)continue
+                    for(k in 0..2){val sh=16-8*k;sums[k]+=ln(((a shr sh and 255)+8.0)/((b shr sh and 255)+8.0))}
+                    n++
+                }
+                if(n>=50)gainEdges.add(GainEdge(e.a,e.b,DoubleArray(3){sums[it]/n},min(5.0,n/100.0)))
+            }
+            val logs=Array(files.size){DoubleArray(3)}
+            repeat(80){
+                val next=Array(files.size){DoubleArray(3)};val weights=DoubleArray(files.size){0.25}
+                for(e in gainEdges){
+                    weights[e.a]+=e.weight;weights[e.b]+=e.weight
+                    for(k in 0..2){next[e.a][k]+=e.weight*(logs[e.b][k]-e.ratios[k]);next[e.b][k]+=e.weight*(logs[e.a][k]+e.ratios[k])}
+                }
+                for(i in logs.indices)for(k in 0..2)logs[i][k]=(0.5*logs[i][k]+0.5*next[i][k]/weights[i]).coerceIn(-0.35,0.35)
+            }
+            for(i in logs.indices)for(k in 0..2)globalGains[i][k]=exp(if(options.color)logs[i][k] else logs[i].average())
         }
         try { for((index,file) in files.withIndex()){
             progress("Stitching ${index+1}/${files.size} • ${edges.size} overlap matches")
@@ -349,7 +378,7 @@ object SphereStitcher {
                 if(weights[i]>40 && projected[j] ushr 24 >40){sumA+=lum(reference[i]);sumB+=lum(projected[j]);count++;for(k in 0..2){val sh=16-8*k;ca[k]+=(reference[i] shr sh and 255);cbSum[k]+=(projected[j] shr sh and 255)}}
             }
             val gain=if(options.exposure && count>100 && sumB>0) (sumA/sumB).coerceIn(0.8,1.25) else 1.0
-            val gains=DoubleArray(3){k->if(options.color && count>100 && cbSum[k]>0 && sumA>0 && sumB>0) gain*(ca[k]/cbSum[k]/(sumA/sumB)).coerceIn(0.9,1.1) else gain}
+            val gains=if(options.globalExposure) globalGains[index] else DoubleArray(3){k->if(options.color && count>100 && cbSum[k]>0 && sumA>0 && sumB>0) gain*(ca[k]/cbSum[k]/(sumA/sumB)).coerceIn(0.9,1.1) else gain}
             // Smooth overlap disagreement into a regional confidence mask, never hard pixel switches.
             var mask=FloatArray(lowW*lowH){1f}
             if(options.seam){
