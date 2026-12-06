@@ -8,7 +8,7 @@ import kotlin.math.sqrt
 
 /** CPU version of the live GPU grade, used to render full-resolution captures. */
 object ReferenceRenderer {
-    enum class Mode { DAY, NIGHT, CLOSE_UP, SUNSET, LONG_EXPOSURE, LANDSCAPE }
+    enum class Mode { DAY, NIGHT, CLOSE_UP, SUNSET, LONG_EXPOSURE, LANDSCAPE, SPHERE }
     enum class Finish { COLOUR, BLACK_AND_WHITE }
 
     data class Effects(
