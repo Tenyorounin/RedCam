@@ -53,28 +53,79 @@ object SphereStitcher {
             val b=(0.5-py/h)*PI
             return doubleArrayOf(sin(a)*cos(b),cos(a)*cos(b),sin(b))
         }
-        for((index,file) in files.withIndex()){
-            progress("Aligning and stitching ${index+1}/${files.size}")
+        // Project each original independently; no accumulated mosaic participates in global matching.
+        val projections=files.mapIndexed { index,file ->
+            progress("Preparing overlap ${index+1}/${files.size}")
             val f=load(file)
-            val projected=IntArray(lowW*lowH)
-            for(y in 0 until lowH)for(x in 0 until lowW){
-                val v=ray(x+0.5,y+0.5,lowW,lowH)
-                projected[y*lowW+x]=sample(f,v[0],v[1],v[2])
+            IntArray(lowW*lowH){i->
+                val v=ray(i%lowW+0.5,i/lowW+0.5,lowW,lowH)
+                sample(f,v[0],v[1],v[2])
             }
-            // Match local gradient patterns in spherical overlap, with bounded sensor prior.
-            var best=Double.POSITIVE_INFINITY;var dx=0;var dy=0
-            for(sy in -3..3)for(sx in -4..4){
+        }
+        data class Edge(val a:Int,val b:Int,val dx:Double,val dy:Double,val weight:Double)
+        val edges=mutableListOf<Edge>()
+        for(a in projections.indices)for(b in a+1 until projections.size){
+            val p=projections[a];val q=projections[b]
+            val candidates=ArrayList<Int>()
+            for(y in 8 until lowH-8 step 4)for(x in 0 until lowW step 4){
+                val i=y*lowW+x
+                if(p[i] ushr 24>20 && q[i] ushr 24>20)candidates.add(i)
+            }
+            if(candidates.size<35)continue
+            var best=Double.POSITIVE_INFINITY;var zero=Double.POSITIVE_INFINITY
+            var bx=0;var by=0;var support=0
+            for(dy in -7..7)for(dx in -10..10){
                 var cost=0.0;var n=0
-                for(y in 5 until lowH-5 step 3)for(x in 0 until lowW step 3){
-                    val i=y*lowW+x;val j=(y+sy)*lowW+(x+sx+lowW)%lowW
-                    if(weights[i]<25 || projected[j] ushr 24 <25)continue
-                    val i2=i+lowW;val j2=j+lowW
-                    if(weights[i2]<25 || projected[j2] ushr 24 <25)continue
-                    val g=lum(reference[i])-lum(reference[i2]);val h=lum(projected[j])-lum(projected[j2])
-                    if(abs(g)+abs(h)<12)continue
-                    cost+=min(50,abs(g-h));n++
+                for(i in candidates){
+                    val x=i%lowW;val y=i/lowW
+                    val j=(y+dy)*lowW+(x+dx+lowW)%lowW
+                    val ir=y*lowW+(x+1)%lowW
+                    val jr=(y+dy)*lowW+(x+dx+1+lowW)%lowW
+                    if(q[j] ushr 24<15||q[j+lowW] ushr 24<15||p[i+lowW] ushr 24<15||p[ir] ushr 24<15||q[jr] ushr 24<15)continue
+                    val ax=lum(p[ir])-lum(p[i]);val ay=lum(p[i+lowW])-lum(p[i])
+                    val bxg=lum(q[jr])-lum(q[j]);val byg=lum(q[j+lowW])-lum(q[j])
+                    if(abs(ax)+abs(ay)<12)continue
+                    cost+=min(60,abs(ax-bxg)+abs(ay-byg));n++
                 }
-                if(n>=35){val score=cost/n+0.25*(abs(sx)+abs(sy));if(score<best){best=score;dx=sx;dy=sy}}
+                if(n<30)continue
+                val score=cost/n+0.18*(abs(dx)+abs(dy))+4.0*(1.0-n.toDouble()/candidates.size)
+                if(dx==0&&dy==0)zero=score
+                if(score<best){best=score;bx=dx;by=dy;support=n}
+            }
+            if(zero.isFinite() && best.isFinite() && (bx==0&&by==0 || best<zero*0.90)){
+                edges.add(Edge(a,b,bx.toDouble(),by.toDouble(),(support/60.0).coerceIn(0.5,5.0)))
+            }
+        }
+        // Robust joint graph relaxation with a sensor prior on every node.
+        val gx=DoubleArray(files.size);val gy=DoubleArray(files.size)
+        repeat(60){
+            val nx=DoubleArray(files.size);val ny=DoubleArray(files.size);val nw=DoubleArray(files.size){1.5}
+            for(e in edges){
+                val residual=hypot(gx[e.b]-gx[e.a]-e.dx,gy[e.b]-gy[e.a]-e.dy)
+                val w=e.weight*min(1.0,3.0/max(0.001,residual))
+                nx[e.a]+=w*(gx[e.b]-e.dx);ny[e.a]+=w*(gy[e.b]-e.dy);nw[e.a]+=w
+                nx[e.b]+=w*(gx[e.a]+e.dx);ny[e.b]+=w*(gy[e.a]+e.dy);nw[e.b]+=w
+            }
+            for(i in gx.indices){gx[i]=(0.5*gx[i]+0.5*nx[i]/nw[i]).coerceIn(-10.0,10.0);gy[i]=(0.5*gy[i]+0.5*ny[i]/nw[i]).coerceIn(-7.0,7.0)}
+        }
+        for((index,file) in files.withIndex()){
+            progress("Stitching ${index+1}/${files.size} • ${edges.size} overlap matches")
+            val f=load(file)
+            val projected=projections[index]
+            val dx=gx[index].roundToInt();val dy=gy[index].roundToInt()
+            // Build local reference exclusively from independently aligned neighboring originals.
+            reference.fill(0);weights.fill(0)
+            for(e in edges){
+                val other=if(e.a==index)e.b else if(e.b==index)e.a else continue
+                val p=projections[other]
+                val ox=gx[other].roundToInt();val oy=gy[other].roundToInt()
+                for(y in 0 until lowH){
+                    val yy=y+oy;if(yy !in 0 until lowH)continue
+                    for(x in 0 until lowW){
+                        val i=y*lowW+x;val c=p[yy*lowW+(x+ox+lowW)%lowW];val w=c ushr 24
+                        if(w>weights[i]){weights[i]=w;reference[i]=c}
+                    }
+                }
             }
             // Local overlap registration: bounded gradient patch search, regularized to global shift.
             val step=16;val cols=lowW/step;val rows=lowH/step
