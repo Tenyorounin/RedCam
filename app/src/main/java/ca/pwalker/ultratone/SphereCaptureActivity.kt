@@ -19,6 +19,13 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var sensors: SensorManager
     private lateinit var preview: PreviewView
     private lateinit var status: TextView
+    private lateinit var assist: TextView
+    private var options=SphereStitcher.Options()
+    private fun devPanel(){
+        val labels=arrayOf("Camera calibration","Pairwise matching","Joint alignment","Local mesh","Exposure compensation","Strong feather weighting")
+        val checked=booleanArrayOf(options.calibration,options.matching,options.joint,options.mesh,options.exposure,options.feather)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_-> options=SphereStitcher.Options(checked[0],checked[1],checked[2],checked[3],checked[4],checked[5]) }.setNegativeButton("Cancel",null).show()
+    }
     private lateinit var guide: View
     private lateinit var directory: File
     private var capture: ImageCapture? = null
@@ -78,7 +85,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val frames=work.listFiles()?.filter{it.extension=="jpg"} ?: emptyList()
                 require(frames.isNotEmpty() && frames.all{File(work,it.nameWithoutExtension+".json").isFile}){"Missing source frames or poses"}
                 val output=File(work,"result.tmp")
-                SphereStitcher.stitch(work,output){msg->runOnUiThread{status.text=msg}}
+                SphereStitcher.stitch(work,output,options){msg->runOnUiThread{status.text=msg}}
                 val values=android.content.ContentValues().apply{
                     put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,"UltraTone-sphere-reprocessed-"+System.currentTimeMillis()+".jpg")
                     put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
@@ -192,19 +199,20 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             }
         }
         root.addView(guide,FrameLayout.LayoutParams(-1,-1))
+        assist=TextView(this).apply { setTextColor(0xffffd54f.toInt());textSize=22f;gravity=Gravity.CENTER;setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);setShadowLayer(5f,0f,1f,0xff000000.toInt());visibility=View.GONE }
+        root.addView(assist,FrameLayout.LayoutParams(-1,-2,Gravity.CENTER).apply { topMargin=(110*resources.displayMetrics.density).toInt() })
         val controls = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(0xcc000000.toInt()) }
         status = TextView(this).apply { setTextColor(-1); text="Stand still at head height. Start facing forward."; gravity=Gravity.CENTER; textSize=16f }
         controls.addView(status)
         val buttons = LinearLayout(this)
-        fun button(label:String, action:()->Unit) { buttons.addView(Button(this).apply { text=label; setOnClickListener { action() } },LinearLayout.LayoutParams(0,-2,1f)) }
+        fun button(label:String, action:()->Unit) { buttons.addView(Button(this).apply { text=label;setTextColor(0xffffd54f.toInt());setBackgroundColor(0xff151515.toInt());textSize=12f; setOnClickListener { action() } },LinearLayout.LayoutParams(0,-2,1f)) }
         button("Start") { if (!active && !busy && !processing && timestamp!=0L && capture!=null && done.isEmpty()) startSession() }
         button("Undo") { if (!busy && !processing && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); tileRotations.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
-        button("Finish") { if (!busy && !processing) { active=false; exportDataset() } }
-        button("Share") { lastZip?.let { shareDataset(it) } }
-        button("Folder") { if(!processing && !busy && !active) chooseDocuments.launch(android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments")) }
+        button("Finish") { if (!busy && !processing) { active=false; assist.visibility=View.GONE; exportDataset() } }
+        button("DEV") { if(!active && !busy && !processing) devPanel() }
+        button("More") { if(!active && !busy && !processing) android.app.AlertDialog.Builder(this).setItems(arrayOf("Reprocess ZIP","Share dataset","Choose folder")){_,i->when(i){0->importZip.launch(arrayOf("application/zip","application/octet-stream"));1->lastZip?.let{shareDataset(it)};2->chooseDocuments.launch(android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments"))}}.show() }
         button("Back") { if (!busy && !processing) finish() }
         controls.addView(buttons)
-        controls.addView(Button(this).apply { text="Reprocess ZIP";setOnClickListener{if(!active && !busy && !processing && done.isEmpty()) importZip.launch(arrayOf("application/zip","application/octet-stream"))} })
         root.addView(controls,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
         setContentView(root)
         val future=ProcessCameraProvider.getInstance(this)
@@ -263,7 +271,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         nearest=targets.indices.filter { it !in done }.minByOrNull { distance(current,targets[it]) } ?: -1
         angle=if(nearest>=0) distance(current,targets[nearest]) else 180.0
         guide.invalidate()
-        if(!active || busy) return
+        if(!active || busy) { assist.visibility=View.GONE;return }
         if(nearest<0) { active=false; exportDataset(); return }
         val target=targets[nearest]
         val w=FloatArray(3){j->b[j*3]*target[0]+b[j*3+1]*target[1]+b[j*3+2]*target[2]}
@@ -273,14 +281,15 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val sx=when(dr){Surface.ROTATION_90 -> -ty;Surface.ROTATION_180 -> -tx;Surface.ROTATION_270 -> ty;else -> tx}
         val sy=when(dr){Surface.ROTATION_90 -> tx;Surface.ROTATION_180 -> -ty;Surface.ROTATION_270 -> -tx;else -> ty}
         val prompt=if(angle<3) "HOLD" else if(angle>90) "TURN ↻" else if(abs(sx)>abs(sy)) if(sx>0) "RIGHT →" else "← LEFT" else if(sy>0) "↑ UP" else "↓ DOWN"
-        status.text="${done.size}/${targets.size} • $prompt"
+        assist.visibility=View.VISIBLE;assist.text=prompt
+        status.text="${done.size}/${targets.size}"
         if(angle<3 && old!=null && distance(old,current)<0.35) {
             if(stableSince==0L) stableSince=timestamp
             if(timestamp-stableSince>350_000_000L){
                 val now=android.os.SystemClock.elapsedRealtime()
                 val soft=now-analysisTime<500 && sharpness<3.0
                 if(soft && softSince==0L)softSince=now
-                if(soft && now-softSince<900){status.text="${done.size}/${targets.size} • HOLD";return}
+                if(soft && now-softSince<900){assist.text="HOLD";return}
                 softSince=0L;takeFrame(nearest)
             }
         } else {stableSince=0L;softSince=0L}
@@ -331,7 +340,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val output=File(cacheDir,directory.name+".jpg")
                 var stitchError:String?=null
                 try {
-                    SphereStitcher.stitch(directory,output){ msg -> runOnUiThread { status.text=msg } }
+                    SphereStitcher.stitch(directory,output,options){ msg -> runOnUiThread { status.text=msg } }
                     val values=android.content.ContentValues().apply {
                         put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,"UltraTone-"+directory.name+".jpg")
                         put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
