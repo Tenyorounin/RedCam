@@ -34,13 +34,10 @@ tasks.named("preBuild").configure { dependsOn(downloadPortraitDepthModel) }
 android {
     namespace = "ca.pwalker.ultratone"
     compileSdk = 35
-    ndkVersion = "27.2.12479018"
-    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
 
     defaultConfig {
         applicationId = "ca.pwalker.ultratone"
         minSdk = 26
-        externalNativeBuild { cmake { abiFilters += "arm64-v8a"; arguments += "-DOpenCV_DIR=" + (System.getenv("OPENCV_ANDROID_SDK") ?: rootProject.file("opencv-sdk").absolutePath) + "/sdk/native/jni" } }
         targetSdk = 35
         versionCode = 68
         versionName = "1.1.0-alpha1"
@@ -79,7 +76,6 @@ android {
         }
     }
 
-    packaging { jniLibs { pickFirsts += "**/libopencv_java4.so" } }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

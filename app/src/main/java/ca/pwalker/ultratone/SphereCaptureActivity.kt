@@ -22,11 +22,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        val labels=arrayOf("Use legacy stitching engine","Global exposure and colour","Local geometric refinement","Depth-aware mesh","Regional seam weighting","Experimental two-band blending","Coherent seam selection","Structural edge refinement")
-        val checked=booleanArrayOf(!options.geometry3d,options.globalExposure,options.mesh,options.depth,options.seam,options.multiband,options.coherentSeams,options.structural)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->
-            options=SphereStitcher.Options(geometry3d=!checked[0],globalExposure=checked[1],mesh=checked[2],depth=if(checked[0])checked[3] else true,seam=checked[4],multiband=checked[5],coherentSeams=checked[6],structural=checked[7])
-        }.setNegativeButton("Cancel",null).show()
+        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting")
+        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4])}.setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File

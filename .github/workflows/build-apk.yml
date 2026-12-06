@@ -30,13 +30,7 @@ jobs:
           log-accepted-android-sdk-licenses: false
 
       - name: Install Android SDK 35
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
-
-      - name: Install matching OpenCV native SDK
-        run: |
-          curl -fL --retry 3 https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-android-sdk.zip -o /tmp/opencv.zip
-          unzip -q /tmp/opencv.zip -d /tmp/opencv-sdk
-          echo "OPENCV_ANDROID_SDK=/tmp/opencv-sdk/OpenCV-android-sdk" >> "$GITHUB_ENV"
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
