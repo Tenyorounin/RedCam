@@ -41,7 +41,7 @@ android {
         applicationId = "ca.pwalker.ultratone"
         minSdk = 26
         ndk { abiFilters += "arm64-v8a" }
-        externalNativeBuild { cmake { arguments += "-DOpenCV_DIR=" + rootProject.file("opencv-sdk/sdk/native/jni").absolutePath } }
+        externalNativeBuild { cmake { arguments += "-DOpenCV_DIR=" + (System.getenv("OPENCV_ANDROID_SDK") ?: rootProject.file("opencv-sdk").absolutePath) + "/sdk/native/jni" } }
         targetSdk = 35
         versionCode = 68
         versionName = "1.1.0-alpha1"
