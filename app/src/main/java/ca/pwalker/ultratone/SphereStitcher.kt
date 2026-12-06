@@ -285,9 +285,45 @@ object SphereStitcher {
         }
         val featurePairs=files.indices.flatMap{a->(a+1 until files.size).filter{b->pairSupport[a][b]>0}.map{b->a to b}}
         val featureComponents=network(featurePairs)
-        val localComponents=network(edges.map{it.a to it.b})
+        
         val connected=featureComponents.maxOf{it.size}
         progress("3D: ${featurePairs.size} pairs, ${connected}/${files.size} connected")
+        // Structural line constraints in the common spherical projection. Local line
+        // segments are compared only inside shared coverage, with orientation and length gates.
+        if(options.geometry3d && options.matching){
+            val detector=org.opencv.imgproc.Imgproc.createLineSegmentDetector()
+            data class Segment(val x:Double,val y:Double,val angle:Double,val length:Double)
+            val lines=projections.map{im->
+                val gray=org.opencv.core.Mat(lowH,lowW,org.opencv.core.CvType.CV_8UC1)
+                val output=org.opencv.core.Mat()
+                try{
+                    gray.put(0,0,ByteArray(im.size){i->if(im[i] ushr 24>30)lum(im[i]).toByte() else 0})
+                    detector.detect(gray,output)
+                    (0 until output.rows()).mapNotNull{k->
+                        val p=output.get(k,0);if(p==null||p.size<4)null else {
+                            val dx=p[2]-p[0];val dy=p[3]-p[1];val len=hypot(dx,dy)
+                            val x=(p[0]+p[2])/2;val y=(p[1]+p[3])/2
+                            val valid=(0..4).all{j->val xx=(p[0]+dx*j/4).roundToInt();val yy=(p[1]+dy*j/4).roundToInt();xx in 2 until lowW-2&&yy in 2 until lowH-2&&im[yy*lowW+xx] ushr 24>50}
+                            if(len<12||!valid)null else Segment(x,y,atan2(dy,dx),len)
+                        }
+                    }.sortedByDescending{it.length}.take(100)
+                }finally{gray.release();output.release()}
+            }
+            detector.clear()
+            for(a in lines.indices)for(b in a+1 until lines.size){
+                if(edges.any{it.a==a&&it.b==b})continue
+                val votes=mutableListOf<Pair<Double,Double>>()
+                for(u in lines[a]){
+                    val candidates=lines[b].filter{v->abs(sin(u.angle-v.angle))<0.12 && abs(ln(u.length/v.length))<0.5 && abs(u.x-v.x)<12 && abs(u.y-v.y)<9}
+                    if(candidates.size==1){val v=candidates[0];votes.add((v.x-u.x) to (v.y-u.y))}
+                }
+                if(votes.size<4)continue
+                val dx=votes.map{it.first}.sorted()[votes.size/2];val dy=votes.map{it.second}.sorted()[votes.size/2]
+                val n=votes.count{abs(it.first-dx)<2.5&&abs(it.second-dy)<2.5}
+                if(n>=4&&n*2>=votes.size&&abs(dx)<=10&&abs(dy)<=7)edges.add(Edge(a,b,dx,dy,0.4))
+            }
+        }
+        val localComponents=network(edges.map{it.a to it.b})
         // Robust joint graph relaxation with a sensor prior on every node.
         val gx=DoubleArray(files.size);val gy=DoubleArray(files.size)
         repeat(if(options.joint && options.matching) 60 else 0){
@@ -377,7 +413,7 @@ object SphereStitcher {
                     val v=ray(x+0.5,y+0.5,lowW,lowH)
                     val world=SphereGeometry.V(v[0],v[1],v[2])
                     val distance=scale/(0.15+depths[k])
-                    val source=(world*distance-center).unit()
+                    val source=(world*distance-center).unit().rotate(reconstruction.rotations[index]*(-1.0))
                     val az=atan2(source.x,source.y)-heading
                     val sx=((az/(2*PI)+0.5)*lowW-x-0.5+lowW*1.5)%lowW-lowW/2
                     val sy=(0.5-asin(source.z.coerceIn(-1.0,1.0))/PI)*lowH-y-0.5
@@ -585,7 +621,11 @@ object SphereStitcher {
                 val c=corrected(p,f,(x+0.5)/scale-0.5,(y+0.5)/scale-0.5)
                 val q=(c ushr 24)/255f;if(q<=0)continue
                 // Small positive fallback preserves valid pixels even at subpixel coverage edges.
-                val w=if(useRegions)max(0.00001f,region[k])*q else q.pow(8)
+                val rx=(x+0.5)/scale-0.5;val ry=((y+0.5)/scale-0.5).coerceIn(0.0,lowH-1.0)
+                val ix=floor(rx).toInt();val iy=floor(ry).toInt();val tx=(rx-ix).toFloat();val ty=(ry-iy).toFloat()
+                val l=(ix+lowW)%lowW;val rr=(l+1)%lowW;val bottom=min(iy+1,lowH-1)
+                val blend=(region[iy*lowW+l]*(1-tx)+region[iy*lowW+rr]*tx)*(1-ty)+(region[bottom*lowW+l]*(1-tx)+region[bottom*lowW+rr]*tx)*ty
+                val w=if(useRegions)max(0.00001f,blend)*q else q.pow(8)
                 val i=y*width+x
                 red[i]+=(c shr 16 and 255)*w;green[i]+=(c shr 8 and 255)*w;blue[i]+=(c and 255)*w;total[i]+=w
             }
