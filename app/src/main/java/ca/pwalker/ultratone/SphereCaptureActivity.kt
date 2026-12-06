@@ -22,9 +22,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        val labels=arrayOf("Camera calibration","Pairwise matching","Joint alignment","Local mesh","Exposure compensation","Strong feather weighting")
-        val checked=booleanArrayOf(options.calibration,options.matching,options.joint,options.mesh,options.exposure,options.feather)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_-> options=SphereStitcher.Options(checked[0],checked[1],checked[2],checked[3],checked[4],checked[5]) }.setNegativeButton("Cancel",null).show()
+        val labels=arrayOf("Camera calibration","Pairwise matching","Joint alignment","Local mesh","Exposure compensation","Strong feather weighting","Colour compensation","Regional overlap weighting")
+        val checked=booleanArrayOf(options.calibration,options.matching,options.joint,options.mesh,options.exposure,options.feather,options.color,options.seam)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_-> options=SphereStitcher.Options(checked[0],checked[1],checked[2],checked[3],checked[4],checked[5],checked[6],checked[7]) }.setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File
