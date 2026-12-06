@@ -29,8 +29,8 @@ object SphereStitcher {
         val r=f.r
         val d=-(r[2]*x+r[5]*y+r[8]*z)
         if(d<=0.0)return 0
-        val u=f.cx+f.fx*(r[0]*x+r[3]*y+r[6]*z)/d
-        val v=f.cy-f.fy*(r[1]*x+r[4]*y+r[7]*z)/d
+        val u=f.cx-f.fx*(r[1]*x+r[4]*y+r[7]*z)/d
+        val v=f.cy-f.fy*(r[0]*x+r[3]*y+r[6]*z)/d
         val ix=u.toInt();val iy=v.toInt()
         if(u<0||v<0||ix>=f.w-1||iy>=f.h-1)return 0
         val edge=min(min(u,f.w-1-u)/f.w,min(v,f.h-1-v)/f.h)
@@ -38,14 +38,14 @@ object SphereStitcher {
         return (f.pixels[iy*f.w+ix] and 0xffffff) or (weight shl 24)
     }
     fun stitch(dir:File,out:File,progress:(String)->Unit) {
-        val files=dir.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.name} ?: error("No frames")
+        val files=dir.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
         require(files.isNotEmpty())
         val width=4096;val height=2048
         val lowW=512;val lowH=256
         val reference=IntArray(lowW*lowH)
         val weights=IntArray(lowW*lowH)
         val red=FloatArray(width*height);val green=FloatArray(width*height);val blue=FloatArray(width*height);val total=FloatArray(width*height)
-        val first=load(files.first())
+        val first=load(files[files.size/2])
         val heading=atan2(-first.r[2].toDouble(),-first.r[5].toDouble())
         fun ray(px:Double,py:Double,w:Int,h:Int):DoubleArray {
             val a=(px/w-0.5)*2*PI+heading
@@ -93,7 +93,7 @@ object SphereStitcher {
                     val a=((x+0.5+dx*8)/width-0.5)*2*PI+heading
                     val c=sample(f,sin(a)*cb,cos(a)*cb,z)
                     val w=(c ushr 24)/255f;if(w<=0)continue
-                    val i=y*width+x;val weight=w*w
+                    val i=y*width+x;val weight=w*w*w*w*w*w
                     red[i]+=((c shr 16 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     green[i]+=((c shr 8 and 255)*gain).coerceAtMost(255.0).toFloat()*weight
                     blue[i]+=((c and 255)*gain).coerceAtMost(255.0).toFloat()*weight
