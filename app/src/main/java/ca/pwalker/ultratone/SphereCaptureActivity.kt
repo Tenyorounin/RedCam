@@ -22,9 +22,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        val labels=arrayOf("Camera calibration","Pairwise matching","Joint alignment","Local mesh","Exposure compensation","Strong feather weighting","Colour compensation","Regional overlap weighting","Depth-aware mesh","Lens distortion correction","Feature descriptor matching","Experimental two-band blending","Overlap disagreement rejection")
-        val checked=booleanArrayOf(options.calibration,options.matching,options.joint,options.mesh,options.exposure,options.feather,options.color,options.seam,options.depth,options.distortion,options.features,options.multiband,options.occlusion)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_-> options=SphereStitcher.Options(checked[0],checked[1],checked[2],checked[3],checked[4],checked[5],checked[6],checked[7],checked[8],checked[9],checked[10],checked[11],checked[12]) }.setNegativeButton("Cancel",null).show()
+        val labels=arrayOf("Camera calibration","Pairwise matching","Joint alignment","Local mesh","Exposure compensation","Strong feather weighting","Colour compensation","Regional overlap weighting","Depth-aware mesh","Lens distortion correction","Feature descriptor matching","Experimental two-band blending","Overlap disagreement rejection","Depth parallax fit","3D reconstruction")
+        val checked=booleanArrayOf(options.calibration,options.matching,options.joint,options.mesh,options.exposure,options.feather,options.color,options.seam,options.depth,options.distortion,options.features,options.multiband,options.occlusion,options.parallax,options.geometry3d)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_-> options=SphereStitcher.Options(checked[0],checked[1],checked[2],checked[3],checked[4],checked[5],checked[6],checked[7],checked[8],checked[9],checked[10],checked[11],checked[12],checked[13],checked[14]) }.setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File

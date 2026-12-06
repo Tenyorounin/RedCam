@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -79,6 +79,61 @@ object SphereStitcher {
                 sample(f,v[0],v[1],v[2])
             }
         }
+        // Build native-image ORB tracks with sensor-constrained matching and relative depth.
+        val reconstruction=if(options.geometry3d && depthEstimator!=null) runCatching {
+            check(org.opencv.android.OpenCVLoader.initLocal())
+            val orb=org.opencv.features2d.ORB.create(1800)
+            val matcher=org.opencv.features2d.DescriptorMatcher.create(org.opencv.features2d.DescriptorMatcher.BRUTEFORCE_HAMMING)
+            data class Features(val points:Array<org.opencv.core.KeyPoint>,val descriptors:org.opencv.core.Mat,val rays:List<SphereGeometry.V>,val depths:DoubleArray)
+            val features=mutableListOf<Features>()
+            try {
+                for((i,file) in files.withIndex()){
+                    progress("3D features ${i+1}/${files.size}")
+                    val f=load(file,options)
+                    val bmp=BitmapFactory.decodeFile(file.path,BitmapFactory.Options().apply{inSampleSize=4}) ?: error("JPEG decode")
+                    val mat=org.opencv.core.Mat();val gray=org.opencv.core.Mat();val kp=org.opencv.core.MatOfKeyPoint();val desc=org.opencv.core.Mat();val empty=org.opencv.core.Mat()
+                    try{
+                        org.opencv.android.Utils.bitmapToMat(bmp,mat)
+                        org.opencv.imgproc.Imgproc.cvtColor(mat,gray,org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY)
+                        orb.detectAndCompute(gray,empty,kp,desc)
+                        val dm=depthEstimator.estimate(bmp);val pts=kp.toArray()
+                        val rays=pts.map{p->
+                            val u=(p.pt.x*f.w/bmp.width-f.cx)/f.fx
+                            val v=(p.pt.y*f.h/bmp.height-f.cy)/f.fy
+                            val r=f.r
+                            SphereGeometry.V(-r[1]*u-r[0]*v-r[2],-r[4]*u-r[3]*v-r[5],-r[7]*u-r[6]*v-r[8]).unit()
+                        }
+                        val depths=DoubleArray(pts.size){k->
+                            val p=pts[k].pt;val x=(p.x*dm.width/bmp.width).toInt().coerceIn(0,dm.width-1);val y=(p.y*dm.height/bmp.height).toInt().coerceIn(0,dm.height-1)
+                            1.0/(0.15+dm.values[y*dm.width+x])
+                        }
+                        features.add(Features(pts,desc,rays,depths))
+                    }finally{bmp.recycle();mat.release();gray.release();kp.release();empty.release()}
+                }
+                val tracks=mutableListOf<SphereGeometry.Track>()
+                for(a in features.indices)for(b in a+1 until features.size){
+                    val fa=features[a];val fb=features[b]
+                    if(fa.descriptors.empty()||fb.descriptors.empty())continue
+                    val matches=mutableListOf<org.opencv.core.MatOfDMatch>()
+                    matcher.knnMatch(fa.descriptors,fb.descriptors,matches,2)
+                    val accepted=mutableListOf<SphereGeometry.Track>()
+                    for(m in matches){
+                        val p=m.toArray();m.release()
+                        if(p.size<2||p[0].distance>=0.72f*p[1].distance)continue
+                        val x=p[0].queryIdx;val y=p[0].trainIdx
+                        if(fa.rays[x].dot(fb.rays[y])<0.94)continue
+                        accepted.add(SphereGeometry.Track(listOf(SphereGeometry.Observation(a,fa.rays[x],fa.depths[x]),SphereGeometry.Observation(b,fb.rays[y],fb.depths[y]))))
+                    }
+                    if(accepted.size>=12)tracks.addAll(accepted)
+                }
+                require(tracks.size>=60){"Insufficient 3D correspondences"}
+                val solved=SphereGeometry.solve(files.size,tracks)
+                val baseline=sqrt(tracks.map{val o=it.observations;(o[0].ray-o[1].ray).norm().pow(2)/4}.average())
+                require(solved.residual<baseline && solved.centers.all{it.norm()<3.0}){"3D fit rejected"}
+                android.util.Log.i("UltraToneSphere","3D tracks=${tracks.size} residual=${solved.residual} baseline=$baseline")
+                solved
+            }finally{features.forEach{it.descriptors.release()};orb.clear();matcher.clear()}
+        }.onFailure{android.util.Log.w("UltraToneSphere","3D fallback",it)}.getOrNull() else null
         data class Edge(val a:Int,val b:Int,val dx:Double,val dy:Double,val weight:Double)
         val edges=mutableListOf<Edge>()
         for(a in projections.indices)for(b in a+1 until projections.size){
@@ -223,6 +278,28 @@ object SphereStitcher {
                 if(baseline.isFinite() && bestLocal<baseline*0.8){mx[k]=bx.toFloat();my[k]=by.toFloat();confidence[k]=1f}
             }
             val depths=FloatArray(cols*rows){k->depthAt(k%cols*step,k/cols*step)}
+            // Reproject a common virtual viewpoint using the fitted camera center and
+            // per-image depth scale. Blend with the measured local field only where supported.
+            if(reconstruction!=null && depthMap!=null){
+                val center=reconstruction.centers[index]
+                val scale=reconstruction.scales[index]
+                for(k in mx.indices){
+                    val x=k%cols*step;val y=k/cols*step
+                    if(projected[y*lowW+x] ushr 24<20)continue
+                    val v=ray(x+0.5,y+0.5,lowW,lowH)
+                    val world=SphereGeometry.V(v[0],v[1],v[2])
+                    val distance=scale/(0.15+depths[k])
+                    val source=(world*distance-center).unit()
+                    val az=atan2(source.x,source.y)-heading
+                    val sx=((az/(2*PI)+0.5)*lowW-x-0.5+lowW*1.5)%lowW-lowW/2
+                    val sy=(0.5-asin(source.z.coerceIn(-1.0,1.0))/PI)*lowH-y-0.5
+                    if(abs(sx)<24 && abs(sy)<20){
+                        val w=if(confidence[k]>0)0.25 else 0.8
+                        mx[k]=(mx[k]*(1-w)+sx*w).toFloat()
+                        my[k]=(my[k]*(1-w)+sy*w).toFloat()
+                    }
+                }
+            }
             // Fit a depth-dependent displacement field to reliable local correspondences.
             // Relative inverse depth is not metric; coefficients are angular pixel offsets.
             if(options.parallax && options.mesh && depthMap!=null){

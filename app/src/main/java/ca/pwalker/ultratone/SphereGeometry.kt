@@ -15,7 +15,7 @@ internal object SphereGeometry {
     }
     data class Observation(val camera:Int,val ray:V,val depth:Double)
     data class Track(val observations:List<Observation>)
-    data class Solution(val centers:List<V>,val landmarks:List<V>,val residual:Double)
+    data class Solution(val centers:List<V>,val landmarks:List<V>,val residual:Double,val scales:DoubleArray)
     private val zero=V(0.0,0.0,0.0)
     /** Alternating robust landmark/translation refinement with fixed sensor rotations.
      * A weak depth prior resolves otherwise unconstrained ray intersections. */
@@ -57,6 +57,6 @@ internal object SphereGeometry {
             val d=(points[i]-centers[o.camera]).unit()-o.ray.unit()
             error+=d.dot(d);n++
         }
-        return Solution(centers,points,sqrt(error/max(1,n)))
+        return Solution(centers,points,sqrt(error/max(1,n)),scales)
     }
 }
