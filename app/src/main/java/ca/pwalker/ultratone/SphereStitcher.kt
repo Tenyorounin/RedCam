@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -588,6 +588,103 @@ object SphereStitcher {
             plans.add(RenderPlan(file,mx.copyOf(),my.copyOf(),cols,rows,step,gains.copyOf(),mask.copyOf()))
         }
         } finally { depthEstimator?.close() }
+        // Dense registration uses the original sensor projections, independently
+        // of the sparse match graph. Process from the middle outward.
+        val flowPairs=IntArray(files.size);val flowSamples=IntArray(files.size)
+        val flowNodes=IntArray(files.size)
+        if(options.denseFlow && hierarchical && !options.sensorOnly){
+            check(org.opencv.android.OpenCVLoader.initLocal())
+            val dw=1024;val dh=512
+            val dense=files.mapIndexed{index,file->
+                progress("Dense projection ${index+1}/${files.size}")
+                val f=load(file,options)
+                IntArray(dw*dh){i->val v=ray(i%dw+0.5,i/dw+0.5,dw,dh);sample(f,v[0],v[1],v[2])}
+            }
+            fun warp(index:Int):IntArray{
+                val p=plans[index]
+                fun interp(grid:FloatArray,x:Double,y:Double):Double{
+                    val xx=x/p.step;val yy=(y/p.step).coerceIn(0.0,p.rows-1.001)
+                    val ix=floor(xx).toInt();val iy=floor(yy).toInt();val a=xx-ix;val b=yy-iy
+                    val l=(ix+p.cols)%p.cols;val r=(l+1)%p.cols
+                    return (grid[iy*p.cols+l]*(1-a)+grid[iy*p.cols+r]*a)*(1-b)+(grid[(iy+1)*p.cols+l]*(1-a)+grid[(iy+1)*p.cols+r]*a)*b
+                }
+                return IntArray(dw*dh){i->
+                    val x=i%dw;val y=i/dw
+                    val xx=(x+2*interp(p.mx,x/2.0,y/2.0)).roundToInt()
+                    val yy=(y+2*interp(p.my,x/2.0,y/2.0)).roundToInt()
+                    if(yy !in 0 until dh)0 else dense[index][yy*dw+(xx%dw+dw)%dw]
+                }
+            }
+            val registered=mutableMapOf<Int,IntArray>()
+            for(i in files.indices.filter{layers[it]==0}){plans[i].mx.fill(0f);plans[i].my.fill(0f);registered[i]=dense[i]}
+            for(index in files.indices.sortedBy{abs(layers[it])}){
+                if(layers[index]==0)continue
+                progress("Dense cross-row alignment ${index+1}/${files.size}")
+                val p=plans[index];p.mx.fill(0f);p.my.fill(0f)
+                val src=dense[index]
+                val sx=DoubleArray(p.mx.size);val sy=DoubleArray(p.mx.size);val sw=DoubleArray(p.mx.size)
+                for((other,ref) in registered){
+                    if(abs(layers[other]-layers[index])!=1 || abs(layers[other])>=abs(layers[index]))continue
+                    val overlap=src.indices.count{src[it] ushr 24>35 && ref[it] ushr 24>35}
+                    if(overlap<1500)continue
+                    // Circular padding keeps the longitude seam continuous.
+                    val pad=48;val stride=dw+2*pad
+                    fun gray(im:IntArray):org.opencv.core.Mat{
+                        val m=org.opencv.core.Mat(dh,stride,org.opencv.core.CvType.CV_8UC1)
+                        m.put(0,0,ByteArray(dh*stride){i->lum(im[i/stride*dw+(i%stride-pad+dw)%dw]).toByte()})
+                        return m
+                    }
+                    val a=gray(ref);val b=gray(src);val forward=org.opencv.core.Mat();val backward=org.opencv.core.Mat()
+                    try{
+                        org.opencv.video.Video.calcOpticalFlowFarneback(a,b,forward,0.5,4,25,4,7,1.5,0)
+                        org.opencv.video.Video.calcOpticalFlowFarneback(b,a,backward,0.5,4,25,4,7,1.5,0)
+                        val ff=FloatArray(dh*stride*2);val bb=FloatArray(ff.size);forward.get(0,0,ff);backward.get(0,0,bb)
+                        var count=0
+                        for(y in 8 until dh-8 step 4)for(x in 0 until dw step 4){
+                            val i=y*dw+x;if(ref[i] ushr 24<40||src[i] ushr 24<25)continue
+                            val j=(y*stride+x+pad)*2;val dx=ff[j];val dy=ff[j+1]
+                            if(!dx.isFinite()||!dy.isFinite()||hypot(dx.toDouble(),dy.toDouble())>40)continue
+                            val xx=(x+dx).roundToInt();val yy=(y+dy).roundToInt()
+                            if(yy !in 2 until dh-2)continue
+                            val k=yy*dw+(xx+dw)%dw;if(src[k] ushr 24<40)continue
+                            val z=(yy*stride+xx+pad)*2
+                            if(hypot((dx+bb[z]).toDouble(),(dy+bb[z+1]).toDouble())>1.5)continue
+                            val ir=y*dw+(x+1)%dw;val kr=yy*dw+(xx+1+dw)%dw
+                            if(ref[ir] ushr 24<30||src[kr] ushr 24<30||ref[i+dw] ushr 24<30||src[k+dw] ushr 24<30)continue
+                            val gx=lum(ref[ir])-lum(ref[i]);val gy=lum(ref[i+dw])-lum(ref[i])
+                            if(abs(gx)+abs(gy)<12)continue
+                            val before=abs(gx-(lum(src[ir])-lum(src[i])))+abs(gy-(lum(src[i+dw])-lum(src[i])))
+                            val after=abs(gx-(lum(src[kr])-lum(src[k])))+abs(gy-(lum(src[k+dw])-lum(src[k])))
+                            if(after>before+3)continue
+                            val cx=x/(2.0*p.step);val cy=y/(2.0*p.step)
+                            val ix=floor(cx).toInt();val iy=floor(cy).toInt()
+                            for(oy in 0..1)for(ox in 0..1){
+                                val row=iy+oy;if(row>=p.rows)continue
+                                val node=row*p.cols+(ix+ox)%p.cols
+                                val w=(1-abs(cx-ix-ox))*(1-abs(cy-iy-oy))
+                                sx[node]+=w*dx/2;sy[node]+=w*dy/2;sw[node]+=w
+                            }
+                            count++
+                        }
+                        if(count>=20){flowPairs[index]++;flowSamples[index]+=count}
+                    }finally{a.release();b.release();forward.release();backward.release()}
+                }
+                for(k in p.mx.indices)if(sw[k]>=3){p.mx[k]=(sx[k]/sw[k]).toFloat();p.my[k]=(sy[k]/sw[k]).toFloat();flowNodes[index]++}
+                // Bound local derivatives to avoid folded or excessively stretched meshes.
+                repeat(8){
+                    for(y in 0 until p.rows)for(x in 0 until p.cols){
+                        val k=y*p.cols+x
+                        val ns=intArrayOf(y*p.cols+(x+1)%p.cols, min(y+1,p.rows-1)*p.cols+x)
+                        for(n in ns){
+                            val dx=p.mx[n]-p.mx[k];val dy=p.my[n]-p.my[k];val d=hypot(dx.toDouble(),dy.toDouble())
+                            if(d>p.step*0.4){val w=((d-p.step*0.4)/d/2).toFloat();p.mx[k]+=dx*w;p.mx[n]-=dx*w;p.my[k]+=dy*w;p.my[n]-=dy*w}
+                        }
+                    }
+                }
+                accepted[index]=flowNodes[index]>0
+                registered[index]=warp(index)
+            }
+        }
         val geometryMs=android.os.SystemClock.elapsedRealtime()-geometryStarted
         fun displacement(p:RenderPlan,grid:FloatArray,x:Double,y:Double):Double {
             val xx=x/p.step;val yy=(y/p.step).coerceIn(0.0,p.rows-1.001)
@@ -745,7 +842,7 @@ object SphereStitcher {
         }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
-        val report=JSONObject().put("layerCounts",org.json.JSONArray(layerCounts)).put("withinRowPairs",edges.count{layers[it.a]==layers[it.b]}).put("crossRowPairs",edges.count{layers[it.a]!=layers[it.b]}).put("acceptedCorrections",accepted.count{it}).put("featurePairs",featurePairs.size).put("featureComponents",org.json.JSONArray(featureComponents.map{org.json.JSONArray(it)})).put("localComponents",org.json.JSONArray(localComponents.map{org.json.JSONArray(it)})).put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name).put("layer",layers[i]).put("verticalSlope",verticalSlope[i]).put("verticalSupport",verticalSupport[i]).put("acceptedCorrection",accepted[i]).put("alignmentErrorBefore",errorBefore[i]).put("alignmentErrorAfter",errorAfter[i]).put("meanCorrection",plans[i].mx.indices.map{k->hypot(plans[i].mx[k].toDouble(),plans[i].my[k].toDouble())}.average()).put("originalCoveragePixels",projections[i].count{it ushr 24>0}).put("correctedCoveragePixels",correctedViews[i].count{it ushr 24>0}).put("ownedPixels",owners.count{it==i}).put("featureMatches",pairSupport[i].sum()).put("featureNeighbors",pairSupport[i].count{it>0}).put("localNeighbors",edges.count{it.a==i||it.b==i}).put("translation",reconstruction?.centers?.get(i)?.norm() ?: 0.0)})).put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
+        val report=JSONObject().put("layerCounts",org.json.JSONArray(layerCounts)).put("withinRowPairs",edges.count{layers[it.a]==layers[it.b]}).put("crossRowPairs",edges.count{layers[it.a]!=layers[it.b]}).put("acceptedCorrections",accepted.count{it}).put("featurePairs",featurePairs.size).put("featureComponents",org.json.JSONArray(featureComponents.map{org.json.JSONArray(it)})).put("localComponents",org.json.JSONArray(localComponents.map{org.json.JSONArray(it)})).put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name).put("layer",layers[i]).put("densePairs",flowPairs[i]).put("denseSamples",flowSamples[i]).put("denseNodes",flowNodes[i]).put("verticalSlope",verticalSlope[i]).put("verticalSupport",verticalSupport[i]).put("acceptedCorrection",accepted[i]).put("alignmentErrorBefore",errorBefore[i]).put("alignmentErrorAfter",errorAfter[i]).put("meanCorrection",plans[i].mx.indices.map{k->hypot(plans[i].mx[k].toDouble(),plans[i].my[k].toDouble())}.average()).put("originalCoveragePixels",projections[i].count{it ushr 24>0}).put("correctedCoveragePixels",correctedViews[i].count{it ushr 24>0}).put("ownedPixels",owners.count{it==i}).put("featureMatches",pairSupport[i].sum()).put("featureNeighbors",pairSupport[i].count{it>0}).put("localNeighbors",edges.count{it.a==i||it.b==i}).put("translation",reconstruction?.centers?.get(i)?.norm() ?: 0.0)})).put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
         android.util.Log.i("UltraToneSphere",report.toString())
         if(options.diagnostics)File(File(dir,"sphere-diagnostics"),"report.json").writeText(report.toString(2))
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)

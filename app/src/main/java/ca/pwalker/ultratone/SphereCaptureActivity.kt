@@ -22,9 +22,9 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting","Joint region selection","Protect depth boundaries","Export diagnostic views","Row-aware geometry","Sensor projection only")
-        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam,options.regionSelection,options.preserveDepth,options.diagnostics,options.rowAware,options.sensorOnly)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4],regionSelection=checked[5],preserveDepth=checked[6],diagnostics=checked[7],rowAware=checked[8],sensorOnly=checked[9])}.setNegativeButton("Cancel",null).show()
+        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting","Joint region selection","Protect depth boundaries","Export diagnostic views","Row-aware geometry","Sensor projection only","Dense cross-row optical flow")
+        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam,options.regionSelection,options.preserveDepth,options.diagnostics,options.rowAware,options.sensorOnly,options.denseFlow)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4],regionSelection=checked[5],preserveDepth=checked[6],diagnostics=checked[7],rowAware=checked[8],sensorOnly=checked[9],denseFlow=checked[10])}.setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File
