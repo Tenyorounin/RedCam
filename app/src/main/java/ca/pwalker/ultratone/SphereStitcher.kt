@@ -209,9 +209,24 @@ object SphereStitcher {
                 solved
             }finally{features.forEach{it.descriptors.release()};recovery.values.forEach{it.descriptors.release()};orb.clear();matcher.clear();sift.clear();l2.clear()}
         }.getOrElse{depthEstimator?.close();throw IllegalStateException("3D reconstruction failed: "+it.message,it)} else null
+        // Classify by recorded target elevation, not capture order.
+        val layers=IntArray(files.size){i->
+            val j=JSONObject(files[i].resolveSibling(files[i].nameWithoutExtension+".json").readText())
+            val target=j.optJSONArray("targetDirection")
+            val z=target?.optDouble(1,Double.NaN) ?: Double.NaN
+            val elevation=if(z.isFinite())asin(z.coerceIn(-1.0,1.0))*180/PI else {
+                val m=j.getJSONArray("rotationMatrix");asin((-m.getDouble(8)).coerceIn(-1.0,1.0))*180/PI
+            }
+            (elevation/45).roundToInt().coerceIn(-2,2)
+        }
+        val hierarchical=options.rowAware && options.geometry3d
+        val layerCounts=(-2..2).map{layer->layers.count{it==layer}}
+        if(files.size==28)require(layerCounts==listOf(1,8,10,8,1)){"Unexpected capture layers: $layerCounts"}
+        progress("Capture layers: "+layerCounts.joinToString("/"))
         data class Edge(val a:Int,val b:Int,val dx:Double,val dy:Double,val weight:Double)
         val edges=mutableListOf<Edge>()
-        for(a in projections.indices)for(b in a+1 until projections.size){
+        val orderedPairs=projections.indices.flatMap{a->(a+1 until projections.size).map{b->a to b}}.sortedBy{(a,b)->abs(layers[a]-layers[b])}
+        for((a,b) in orderedPairs){
             val p=projections[a];val q=projections[b]
             val candidates=ArrayList<Int>()
             for(y in 8 until lowH-8 step 4)for(x in 0 until lowW step 4){
@@ -274,7 +289,8 @@ object SphereStitcher {
                     }
                 }
             }
-            if(zero.isFinite() && best.isFinite() && (bx==0&&by==0 || best<zero*0.90)){
+            if(zero.isFinite() && best.isFinite() && (bx==0&&by==0 || best<zero*0.90 || (layers[a]==layers[b] && zero<12 && support>=60))){
+                if(layers[a]==layers[b] && zero<12 && best>zero*0.90){bx=0;by=0}
                 edges.add(Edge(a,b,bx.toDouble(),by.toDouble(),(support/60.0).coerceIn(0.5,5.0)))
             }
         }
@@ -290,6 +306,8 @@ object SphereStitcher {
         progress("3D: ${featurePairs.size} pairs, ${connected}/${files.size} connected")
         // Structural line constraints in the common spherical projection. Local line
         // segments are compared only inside shared coverage, with orientation and length gates.
+        val verticalSlope=DoubleArray(files.size)
+        val verticalSupport=IntArray(files.size)
         if(options.geometry3d && options.matching){
             val detector=org.opencv.imgproc.Imgproc.createLineSegmentDetector()
             data class Segment(val x:Double,val y:Double,val angle:Double,val length:Double)
@@ -309,6 +327,15 @@ object SphereStitcher {
                     }.sortedByDescending{it.length}.take(100)
                 }finally{gray.release();output.release()}
             }
+            for(i in lines.indices){
+                val candidates=lines[i].filter{it.length>=18 && abs(cos(it.angle))<0.17 && it.y in 35.0..220.0}
+                val slopes=candidates.map{cos(it.angle)/sin(it.angle)}.sorted()
+                if(slopes.size>=3){
+                    val median=slopes[slopes.size/2]
+                    val consistent=slopes.filter{abs(it-median)<0.035}
+                    if(consistent.size>=3 && consistent.size*2>=slopes.size){verticalSlope[i]=median.coerceIn(-0.06,0.06);verticalSupport[i]=consistent.size}
+                }
+            }
             detector.clear()
             for(a in lines.indices)for(b in a+1 until lines.size){
                 if(edges.any{it.a==a&&it.b==b})continue
@@ -325,17 +352,6 @@ object SphereStitcher {
         }
         val localComponents=network(edges.map{it.a to it.b})
         // Robust joint graph relaxation with a sensor prior on every node.
-        // Classify by recorded target elevation, not capture order.
-        val layers=IntArray(files.size){i->
-            val j=JSONObject(files[i].resolveSibling(files[i].nameWithoutExtension+".json").readText())
-            val target=j.optJSONArray("targetDirection")
-            val z=target?.optDouble(2,Double.NaN) ?: Double.NaN
-            val elevation=if(z.isFinite())asin(z.coerceIn(-1.0,1.0))*180/PI else {
-                val m=j.getJSONArray("rotationMatrix");asin((-m.getDouble(8)).coerceIn(-1.0,1.0))*180/PI
-            }
-            (elevation/45).roundToInt().coerceIn(-2,2)
-        }
-        val hierarchical=options.rowAware && options.geometry3d
         val gx=DoubleArray(files.size);val gy=DoubleArray(files.size)
         repeat(if(options.joint && options.matching) 60 else 0){
             val nx=DoubleArray(files.size);val ny=DoubleArray(files.size);val nw=DoubleArray(files.size){i->if(hierarchical && layers[i]==0)12.0 else 1.5}
@@ -358,6 +374,8 @@ object SphereStitcher {
         }
         data class RenderPlan(val file:File,val mx:FloatArray,val my:FloatArray,val cols:Int,val rows:Int,val step:Int,val gains:DoubleArray,val mask:FloatArray)
         val plans=mutableListOf<RenderPlan>()
+        val accepted=BooleanArray(files.size)
+        val errorBefore=DoubleArray(files.size){-1.0};val errorAfter=DoubleArray(files.size){-1.0}
         val geometryStarted=android.os.SystemClock.elapsedRealtime()
         try { for((index,file) in files.withIndex()){
             progress("Geometry ${index+1}/${files.size} • 3D ${featurePairs.size} / local ${edges.size} pairs")
@@ -488,6 +506,34 @@ object SphereStitcher {
                 val l=(ix+cols)%cols;val r=(l+1)%cols
                 return (grid[iy*cols+l]*(1-a)+grid[iy*cols+r]*a)*(1-b)+(grid[(iy+1)*cols+l]*(1-a)+grid[(iy+1)*cols+r]*a)*b
             }
+            // Compare candidate correction against unchanged sensor projection on
+            // identical valid samples; reject unsupported or coverage-losing warps.
+            if(hierarchical || options.sensorOnly){
+                if(anchor || options.sensorOnly){mx.fill(0f);my.fill(0f)}
+                else {
+                    // Conservative longitude shear from consensus of near-vertical lines.
+                    // The correction must also pass independent overlap validation.
+                    if(verticalSupport[index]>=3){
+                        val centerY=projected.indices.filter{projected[it] ushr 24>50}.map{it/lowW}.average()
+                        if(centerY.isFinite())for(k in mx.indices)mx[k]+=(verticalSlope[index]*(k/cols*step-centerY)).coerceIn(-3.0,3.0).toFloat()
+                    }
+                    var before=0.0;var after=0.0;var n=0;var lost=0;var original=0
+                    for(y in 2 until lowH-2 step 2)for(x in 0 until lowW step 2){
+                        val i=y*lowW+x
+                        if(projected[i] ushr 24>20)original++
+                        val yy=y+shift(my,x.toDouble(),y.toDouble()).roundToInt()
+                        val xx=(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW
+                        if(yy !in 0 until lowH-1 || projected[yy*lowW+xx] ushr 24<=20){if(projected[i] ushr 24>20)lost++;continue}
+                        val j=yy*lowW+xx
+                        if(weights[i]<30||weights[i+lowW]<30||projected[i] ushr 24<30||projected[i+lowW] ushr 24<30||projected[j+lowW] ushr 24<30)continue
+                        val a=lum(reference[i])-lum(reference[i+lowW])
+                        before+=abs(a-(lum(projected[i])-lum(projected[i+lowW])))
+                        after+=abs(a-(lum(projected[j])-lum(projected[j+lowW])));n++
+                    }
+                    if(n>0){errorBefore[index]=before/n;errorAfter[index]=after/n}
+                    if(n<40 || after>=before*0.95 || lost>original*0.08){mx.fill(0f);my.fill(0f)}else accepted[index]=true
+                }
+            }
             var sumA=0.0;var sumB=0.0;var count=0
             val ca=DoubleArray(3);val cbSum=DoubleArray(3)
             for(y in 12 until lowH-12)for(x in 0 until lowW){
@@ -537,27 +583,6 @@ object SphereStitcher {
                         r+=c shr 16 and 255;g+=c shr 8 and 255;b+=c and 255;n++
                     }
                     if(n>0)lowColor[y*lowW+x]=0xff000000.toInt() or ((r/n) shl 16) or ((g/n) shl 8) or (b/n)
-                }
-            }
-            // Compare candidate correction against unchanged sensor projection on
-            // identical valid samples; reject unsupported or coverage-losing warps.
-            if(hierarchical || options.sensorOnly){
-                if(anchor || options.sensorOnly){mx.fill(0f);my.fill(0f)}
-                else {
-                    var before=0.0;var after=0.0;var n=0;var lost=0;var original=0
-                    for(y in 2 until lowH-2 step 2)for(x in 0 until lowW step 2){
-                        val i=y*lowW+x
-                        if(projected[i] ushr 24>20)original++
-                        val yy=y+shift(my,x.toDouble(),y.toDouble()).roundToInt()
-                        val xx=(x+shift(mx,x.toDouble(),y.toDouble()).roundToInt()+lowW)%lowW
-                        if(yy !in 0 until lowH-1 || projected[yy*lowW+xx] ushr 24<=20){if(projected[i] ushr 24>20)lost++;continue}
-                        val j=yy*lowW+xx
-                        if(weights[i]<30||weights[i+lowW]<30||projected[i] ushr 24<30||projected[i+lowW] ushr 24<30||projected[j+lowW] ushr 24<30)continue
-                        val a=lum(reference[i])-lum(reference[i+lowW])
-                        before+=abs(a-(lum(projected[i])-lum(projected[i+lowW])))
-                        after+=abs(a-(lum(projected[j])-lum(projected[j+lowW])));n++
-                    }
-                    if(n<40 || after>=before*0.95 || lost>original*0.08){mx.fill(0f);my.fill(0f)}
                 }
             }
             plans.add(RenderPlan(file,mx.copyOf(),my.copyOf(),cols,rows,step,gains.copyOf(),mask.copyOf()))
@@ -720,7 +745,7 @@ object SphereStitcher {
         }
         val pixels=IntArray(width*height){i->val w=total[i];if(w==0f)0xff000000.toInt() else (0xff000000.toInt() or ((red[i]/w).toInt().coerceIn(0,255) shl 16) or ((green[i]/w).toInt().coerceIn(0,255) shl 8) or (blue[i]/w).toInt().coerceIn(0,255))}
         progress("Coverage: "+(100.0*total.count{it>0f}/total.size)+"%")
-        val report=JSONObject().put("featurePairs",featurePairs.size).put("featureComponents",org.json.JSONArray(featureComponents.map{org.json.JSONArray(it)})).put("localComponents",org.json.JSONArray(localComponents.map{org.json.JSONArray(it)})).put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name).put("layer",layers[i]).put("meanCorrection",plans[i].mx.indices.map{k->hypot(plans[i].mx[k].toDouble(),plans[i].my[k].toDouble())}.average()).put("originalCoveragePixels",projections[i].count{it ushr 24>0}).put("correctedCoveragePixels",correctedViews[i].count{it ushr 24>0}).put("ownedPixels",owners.count{it==i}).put("featureMatches",pairSupport[i].sum()).put("featureNeighbors",pairSupport[i].count{it>0}).put("localNeighbors",edges.count{it.a==i||it.b==i}).put("translation",reconstruction?.centers?.get(i)?.norm() ?: 0.0)})).put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
+        val report=JSONObject().put("layerCounts",org.json.JSONArray(layerCounts)).put("withinRowPairs",edges.count{layers[it.a]==layers[it.b]}).put("crossRowPairs",edges.count{layers[it.a]!=layers[it.b]}).put("acceptedCorrections",accepted.count{it}).put("featurePairs",featurePairs.size).put("featureComponents",org.json.JSONArray(featureComponents.map{org.json.JSONArray(it)})).put("localComponents",org.json.JSONArray(localComponents.map{org.json.JSONArray(it)})).put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name).put("layer",layers[i]).put("verticalSlope",verticalSlope[i]).put("verticalSupport",verticalSupport[i]).put("acceptedCorrection",accepted[i]).put("alignmentErrorBefore",errorBefore[i]).put("alignmentErrorAfter",errorAfter[i]).put("meanCorrection",plans[i].mx.indices.map{k->hypot(plans[i].mx[k].toDouble(),plans[i].my[k].toDouble())}.average()).put("originalCoveragePixels",projections[i].count{it ushr 24>0}).put("correctedCoveragePixels",correctedViews[i].count{it ushr 24>0}).put("ownedPixels",owners.count{it==i}).put("featureMatches",pairSupport[i].sum()).put("featureNeighbors",pairSupport[i].count{it>0}).put("localNeighbors",edges.count{it.a==i||it.b==i}).put("translation",reconstruction?.centers?.get(i)?.norm() ?: 0.0)})).put("geometryMs",geometryMs).put("seamMs",seamMs).put("renderMs",renderMs).put("engine",if(options.geometry3d)"3D staged" else "legacy").put("frames",files.size).put("overlapEdges",edges.size).put("coverage",100.0*total.count{it>0f}/total.size).put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started).put("options",options.toString()).put("depthModelAvailable",depthEstimator!=null)
         android.util.Log.i("UltraToneSphere",report.toString())
         if(options.diagnostics)File(File(dir,"sphere-diagnostics"),"report.json").writeText(report.toString(2))
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
