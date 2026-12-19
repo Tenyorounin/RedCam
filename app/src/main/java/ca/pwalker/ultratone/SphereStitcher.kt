@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -54,6 +54,10 @@ object SphereStitcher {
         val files=dir.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
         require(files.isNotEmpty())
         val width=if(options.fastPreview)2048 else 4096;val height=width/2
+        if(options.openCvOnly){
+            stitchOpenCv(files,dir,out,width,height,options,progress)
+            return
+        }
         val scale=width/512
         val lowW=512;val lowH=256
         val reference=IntArray(lowW*lowH)
@@ -848,7 +852,43 @@ object SphereStitcher {
         val bitmap=Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888)
         out.outputStream().use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,it))}
         bitmap.recycle()
-        val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" GPano:CaptureSoftware="UltraTone" GPano:StitchingSoftware="UltraTone" GPano:SourcePhotosCount="${files.size}" GPano:InitialViewPitchDegrees="0" GPano:InitialViewRollDegrees="0" GPano:InitialHorizontalFOVDegrees="75" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
+        writeSphereMetadata(out,width,height,files.size)
+    }
+    private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,progress:(String)->Unit){
+        val diagnostics=File(dir,"sphere-diagnostics").apply{mkdirs()}
+        val nativeReport=File(diagnostics,"opencv-native.json")
+        nativeReport.delete()
+        val report=JSONObject().put("engine","OpenCV-only").put("customCorrectionsEnabled",false)
+            .put("frames",files.size).put("outputWidth",width).put("outputHeight",height)
+        val started=android.os.SystemClock.elapsedRealtime()
+        try{
+            require(files.size>=2){"OpenCV needs at least two frames"}
+            progress("OpenCV: matching and stitching ${files.size} original frames")
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath)
+            val native=JSONObject(nativeReport.readText())
+            val used=native.getJSONArray("included")
+            writeSphereMetadata(out,width,height,used.length())
+            report.put("status","success")
+            progress("OpenCV used ${used.length()}/${files.size} frames")
+        }catch(t:Throwable){
+            report.put("status","failed").put("error",t.message ?: t.javaClass.simpleName)
+            throw IllegalStateException("OpenCV stitch failed: "+(t.message ?: t.javaClass.simpleName),t)
+        }finally{
+            val native=runCatching{JSONObject(nativeReport.readText())}.getOrNull()
+            val used=native?.optJSONArray("included")
+            val selected=if(used==null)emptySet<Int>() else (0 until used.length()).map{used.getInt(it)}.toSet()
+            if(native!=null)report.put("native",native)
+            report.put("connectedFrames",selected.size)
+            report.put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name)
+                .put("status",if(used==null)"not solved" else if(i in selected)"included in OpenCV component" else "excluded by OpenCV")}))
+            report.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
+            android.util.Log.i("UltraToneSphere",report.toString())
+            if(options.diagnostics)File(diagnostics,"report.json").writeText(report.toString(2))
+            else {nativeReport.delete();diagnostics.delete()}
+        }
+    }
+    private fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int){
+        val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" GPano:CaptureSoftware="UltraTone" GPano:StitchingSoftware="UltraTone" GPano:SourcePhotosCount="$count" GPano:InitialViewPitchDegrees="0" GPano:InitialViewRollDegrees="0" GPano:InitialHorizontalFOVDegrees="75" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
         val header="http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
         val payload=header+xmp.toByteArray(Charsets.UTF_8)
         require(payload.size+2<=65535)

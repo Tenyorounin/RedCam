@@ -22,9 +22,17 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting","Joint region selection","Protect depth boundaries","Export diagnostic views","Row-aware geometry","Sensor projection only","Dense cross-row optical flow")
-        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam,options.regionSelection,options.preserveDepth,options.diagnostics,options.rowAware,options.sensorOnly,options.denseFlow)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4],regionSelection=checked[5],preserveDepth=checked[6],diagnostics=checked[7],rowAware=checked[8],sensorOnly=checked[9],denseFlow=checked[10])}.setNegativeButton("Cancel",null).show()
+        if(options.openCvOnly){
+            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics")
+            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics)
+            android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV • OpenCV only").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
+                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2])}
+                .setNegativeButton("Cancel",null).show()
+            return
+        }
+        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting","Joint region selection","Protect depth boundaries","Export diagnostic views","Row-aware geometry","Sensor projection only","Dense cross-row optical flow","Switch back to OpenCV only")
+        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam,options.regionSelection,options.preserveDepth,options.diagnostics,options.rowAware,options.sensorOnly,options.denseFlow,false)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4],regionSelection=checked[5],preserveDepth=checked[6],diagnostics=checked[7],rowAware=checked[8],sensorOnly=checked[9],denseFlow=checked[10],openCvOnly=checked[11])}.setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File
@@ -83,7 +91,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     }
                 }
                 val frames=work.listFiles()?.filter{it.extension=="jpg"} ?: emptyList()
-                require(frames.isNotEmpty() && frames.all{File(work,it.nameWithoutExtension+".json").isFile}){"Missing source frames or poses"}
+                require(frames.isNotEmpty() && (options.openCvOnly || frames.all{File(work,it.nameWithoutExtension+".json").isFile})){"Missing source frames or poses"}
                 val output=File(work,"result.tmp")
                 SphereStitcher.stitch(work,output,options,applicationContext){msg->runOnUiThread{status.text=msg}}
                 val values=android.content.ContentValues().apply{
@@ -97,10 +105,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     contentResolver.openOutputStream(dest)?.use{out->output.inputStream().use{it.copyTo(out)}} ?: error("Cannot write image")
                     values.clear();values.put(android.provider.MediaStore.Images.Media.IS_PENDING,0);contentResolver.update(dest,values,null,null)
                 }catch(e:Exception){contentResolver.delete(dest,null,null);throw e}
-                runCatching{exportSphereDiagnostics(work)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
-                runOnUiThread{status.text="Reprocessed ${frames.size} images • saved to Pictures/UltraTone"}
+                val summary=openCvFrameSummary(work) ?: "Reprocessed ${frames.size} images"
+                runOnUiThread{status.text="$summary • saved to Pictures/UltraTone"}
             }catch(e:Exception){runOnUiThread{status.text="Reprocess failed: "+e.message}}
-            finally{work.deleteRecursively();runOnUiThread{processing=false}}
+            finally{runCatching{exportSphereDiagnostics(work)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)};work.deleteRecursively();runOnUiThread{processing=false}}
         }.start()
     }
     private var lastAnalysis=0L
@@ -355,6 +363,8 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     } catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
                 } catch(e:Exception){stitchError=e.message ?: "Unknown stitching error"}
                 finally { output.delete() }
+                runCatching{exportSphereDiagnostics(directory)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
+                val summary=openCvFrameSummary(directory)
                 if(lastPublicUri!=null && datasetError==null) directory.deleteRecursively()
                 runOnUiThread {
                     if(isFinishing || isDestroyed) return@runOnUiThread
@@ -364,11 +374,15 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); tileRotations.clear(); done.clear(); targets.clear()
                     origin=null; previous=null; stableSince=0L; processing=false
                     guide.invalidate()
-                    status.text=listOfNotNull(if(stitchError==null) "Sphere saved" else "Stitch failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately; tap Folder or Share: $datasetError").joinToString(" • ")
+                    status.text=listOfNotNull(if(stitchError==null) (summary?.let{"Sphere saved • $it"} ?: "Sphere saved") else "Stitch failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately; tap Folder or Share: $datasetError").joinToString(" • ")
                 }
             } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
         }.start()
     }
+    private fun openCvFrameSummary(work:File):String? = runCatching{
+        val data=org.json.JSONObject(File(work,"sphere-diagnostics/report.json").readText())
+        if(data.optString("engine")!="OpenCV-only")null else "OpenCV connected ${data.getInt("connectedFrames")}/${data.getInt("frames")} frames"
+    }.getOrNull()
     private fun exportSphereDiagnostics(work:File){
         val folder=File(work,"sphere-diagnostics");if(!folder.isDirectory)return
         val zip=File(work,"sphere-diagnostics-"+System.currentTimeMillis()+".zip")

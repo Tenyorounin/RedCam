@@ -37,3 +37,88 @@ try{
  std::vector<uchar> bytes; if(!imencode(".jpg",finalImage,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed"); std::ofstream stream(str(env,output),std::ios::binary);stream.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());if(!stream)throw std::runtime_error("JPEG write failed");
 }catch(const std::exception& e){jclass c=env->FindClass("java/lang/IllegalStateException");env->ThrowNew(c,e.what());}
 }
+
+#include <opencv2/stitching.hpp>
+#include <opencv2/stitching/detail/warpers.hpp>
+#include <opencv2/stitching/detail/util.hpp>
+#include <algorithm>
+#include <cmath>
+
+extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath) {
+    try {
+        const int n=env->GetArrayLength(paths);
+        if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
+        const auto report=str(env,reportPath);
+        std::vector<Mat> images;
+        for(int i=0;i<n;++i) {
+            auto path=(jstring)env->GetObjectArrayElement(paths,i);
+            auto name=str(env,path);
+            env->DeleteLocalRef(path);
+            Mat image=imread(name,IMREAD_COLOR | IMREAD_REDUCED_COLOR_2);
+            if(image.empty()) throw std::runtime_error("Cannot decode frame "+std::to_string(i));
+            // Bound memory, without projecting, correcting or supplying capture pose.
+            double scale=std::min(1.0,1200.0/std::max(image.cols,image.rows));
+            if(scale<1.0)resize(image,image,Size(),scale,scale,INTER_AREA);
+            images.push_back(image);
+        }
+        auto stitcher=Stitcher::create(Stitcher::PANORAMA);
+        // Only standard OpenCV features, matching, bundle adjustment, wave correction,
+        // spherical warping, exposure compensation, seams and blending.
+        stitcher->setFeaturesFinder(SIFT::create(2000));
+        stitcher->setRegistrationResol(-1);
+        stitcher->setCompositingResol(-1);
+        stitcher->setWarper(makePtr<cv::SphericalWarper>());
+        const auto status=stitcher->estimateTransform(images);
+        const auto included=stitcher->component();
+        auto saveReport=[&](int stage,int code,int panoWidth,int panoHeight){
+            std::ofstream f(report);
+            f<<"{\"opencvVersion\":\""<<CV_VERSION<<"\",\"stage\":"<<stage
+             <<",\"statusCode\":"<<code<<",\"included\":[";
+            for(size_t i=0;i<included.size();++i){if(i)f<<",";f<<included[i];}
+            f<<"],\"nativeWidth\":"<<panoWidth<<",\"nativeHeight\":"<<panoHeight<<"}";
+        };
+        saveReport(1,static_cast<int>(status),0,0);
+        if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status));
+        if(included.size()<2)throw std::runtime_error("No connected panorama component");
+        const auto cameras=stitcher->cameras();
+        if(cameras.size()!=included.size())throw std::runtime_error("OpenCV camera/component mismatch");
+        // OpenCV composes a cropped spherical projection. Recover its angular origin
+        // using the same scale and warper, so the 2:1 container does not stretch it.
+        std::vector<double> focals;
+        for(const auto& camera:cameras) focals.push_back(camera.focal);
+        std::sort(focals.begin(),focals.end());
+        size_t mid=focals.size()/2;
+        float focal=static_cast<float>(focals.size()%2?focals[mid]:(focals[mid-1]+focals[mid])*0.5);
+        if(!std::isfinite(focal)||focal<=0||focal>10000)throw std::runtime_error("Invalid solved spherical scale");
+        cv::detail::SphericalWarper warper(focal);
+        std::vector<Point> corners;
+        std::vector<Size> sizes;
+        for(size_t i=0;i<cameras.size();++i) {
+            Mat K;
+            cameras[i].K().convertTo(K,CV_32F);
+            auto roi=warper.warpRoi(images.at(included[i]).size(),K,cameras[i].R);
+            corners.push_back(roi.tl());sizes.push_back(roi.size());
+        }
+        const Rect roi=resultRoi(corners,sizes);
+        if(roi.width<=0||roi.height<=0||static_cast<int64_t>(roi.width)*roi.height>32000000)
+            throw std::runtime_error("OpenCV estimated an excessive panorama extent");
+        Mat pano;
+        const auto composed=stitcher->composePanorama(pano);
+        saveReport(2,static_cast<int>(composed),pano.cols,pano.rows);
+        if(composed!=Stitcher::OK||pano.empty())throw std::runtime_error("OpenCV compose status "+std::to_string(composed));
+        if(pano.size()!=roi.size())throw std::runtime_error("OpenCV spherical ROI mismatch");
+        const double ratio=width/(2.0*CV_PI*focal);
+        Mat transform=(Mat_<double>(2,3)<<ratio,0,ratio*roi.x+width/2.0,0,ratio,ratio*roi.y);
+        Mat canvas;
+        warpAffine(pano,canvas,transform,Size(width,width/2),INTER_LINEAR,BORDER_CONSTANT,Scalar::all(0));
+        std::vector<uchar> bytes;
+        if(!imencode(".jpg",canvas,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed");
+        std::ofstream stream(str(env,output),std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+        if(!stream)throw std::runtime_error("JPEG write failed");
+    }catch(const std::exception& e){
+        jclass c=env->FindClass("java/lang/IllegalStateException");
+        env->ThrowNew(c,e.what());
+    }
+}
