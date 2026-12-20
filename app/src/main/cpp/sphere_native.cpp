@@ -44,15 +44,67 @@ try{
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <functional>
+
+
+// These wrappers only report stages while preserving OpenCV's native algorithms.
+using StageReporter = std::function<void(const std::string&)>;
+class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
+    StageReporter report_;
+public:
+    explicit ReportingMatcher(const StageReporter& report):BestOf2NearestMatcher(false),report_(report){}
+protected:
+    void match(const std::vector<cv::detail::ImageFeatures>& features,
+               std::vector<cv::detail::MatchesInfo>& pairs,
+               const cv::UMat& mask) override {
+        report_("OpenCV: matching candidate image pairs");
+        cv::detail::FeaturesMatcher::match(features,pairs,mask);
+        report_("OpenCV: estimating camera rotations");
+    }
+};
+class ReportingBundleAdjuster : public cv::detail::BundleAdjusterRay {
+    StageReporter report_;
+public:
+    ReportingBundleAdjuster(const StageReporter& report,int maxIterations):report_(report){
+        if(maxIterations>0) setTermCriteria(cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,maxIterations,1e-6));
+    }
+protected:
+    bool estimate(const std::vector<cv::detail::ImageFeatures>& features,
+                  const std::vector<cv::detail::MatchesInfo>& pairs,
+                  std::vector<cv::detail::CameraParams>& cameras) override {
+        report_("OpenCV: optimizing camera alignment ("+std::to_string(cameras.size())+" cameras)");
+        const bool ok=cv::detail::BundleAdjusterBase::estimate(features,pairs,cameras);
+        report_("OpenCV: camera optimization complete");
+        return ok;
+    }
+};
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jint maxIterations,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
         const auto report=str(env,reportPath);
+        const auto stagePath=report.substr(0,report.find_last_of('/'))+"/opencv-stages.txt";
+        const auto started=std::chrono::steady_clock::now();
+        std::ofstream stages(stagePath,std::ios::trunc);
+        jclass reporterClass=env->GetObjectClass(stageReporter);
+        jmethodID update=env->GetMethodID(reporterClass,"update","(Ljava/lang/String;)V");
+        env->DeleteLocalRef(reporterClass);
+        if(env->ExceptionCheck()||!update)return;
+        StageReporter reportStage=[&](const std::string& message){
+            auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count();
+            stages<<elapsed<<" ms: "<<message<<std::endl;
+            if(env->ExceptionCheck())throw std::runtime_error("Progress callback failed");
+            jstring text=env->NewStringUTF(message.c_str());
+            if(!text)throw std::runtime_error("Progress allocation failed");
+            env->CallVoidMethod(stageReporter,update,text);
+            env->DeleteLocalRef(text);
+            if(env->ExceptionCheck())throw std::runtime_error("Progress callback failed");
+        };
         std::vector<Mat> images;
         for(int i=0;i<n;++i) {
+            reportStage("OpenCV: loading "+std::to_string(i+1)+"/"+std::to_string(n)+" frames");
             auto path=(jstring)env->GetObjectArrayElement(paths,i);
             auto name=str(env,path);
             env->DeleteLocalRef(path);
@@ -67,6 +119,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         // Only standard OpenCV features, matching, bundle adjustment, wave correction,
         // spherical warping, exposure compensation, seams and blending.
         stitcher->setFeaturesFinder(SIFT::create(2000));
+        stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage));
+        stitcher->setBundleAdjuster(makePtr<ReportingBundleAdjuster>(reportStage,maxIterations));
         stitcher->setRegistrationResol(-1);
         stitcher->setCompositingResol(-1);
         stitcher->setWarper(makePtr<cv::SphericalWarper>());
@@ -81,6 +135,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             mask.copyTo(candidateMask);
             stitcher->setMatchingMask(candidateMask);
         }
+        reportStage("OpenCV: detecting image features");
         const auto estimateStart=std::chrono::steady_clock::now();
         const auto status=stitcher->estimateTransform(images);
         const auto estimateMs=std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -96,6 +151,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         saveReport(1,static_cast<int>(status),0,0);
         if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status));
         if(included.size()<2)throw std::runtime_error("No connected panorama component");
+        reportStage("OpenCV: calculating spherical image layout");
         const auto cameras=stitcher->cameras();
         if(cameras.size()!=included.size())throw std::runtime_error("OpenCV camera/component mismatch");
         // OpenCV composes a cropped spherical projection. Recover its angular origin
@@ -119,10 +175,12 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         if(roi.width<=0||roi.height<=0||static_cast<int64_t>(roi.width)*roi.height>32000000)
             throw std::runtime_error("OpenCV estimated an excessive panorama extent");
         Mat pano;
+        reportStage("OpenCV: warping, finding seams and blending");
         const auto composed=stitcher->composePanorama(pano);
         saveReport(2,static_cast<int>(composed),pano.cols,pano.rows);
         if(composed!=Stitcher::OK||pano.empty())throw std::runtime_error("OpenCV compose status "+std::to_string(composed));
         if(pano.size()!=roi.size())throw std::runtime_error("OpenCV spherical ROI mismatch");
+        reportStage("OpenCV: writing the photo sphere");
         const double ratio=width/(2.0*CV_PI*focal);
         Mat transform=(Mat_<double>(2,3)<<ratio,0,ratio*roi.x+width/2.0,0,ratio,ratio*roi.y);
         Mat canvas;
@@ -132,7 +190,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::ofstream stream(str(env,output),std::ios::binary);
         stream.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
         if(!stream)throw std::runtime_error("JPEG write failed");
+        reportStage("OpenCV: finished");
     }catch(const std::exception& e){
+        if(env->ExceptionCheck())return;
         jclass c=env->FindClass("java/lang/IllegalStateException");
         env->ThrowNew(c,e.what());
     }

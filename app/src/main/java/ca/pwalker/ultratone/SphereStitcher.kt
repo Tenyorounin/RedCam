@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=true,val boundedOpenCvSolve:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -894,7 +894,12 @@ object SphereStitcher {
                 .put("candidatePairs",maskedPairs).put("unrestrictedPairs",allPairs)
                 .put("matchingMaskReason",if(mask.isNotEmpty())"fixed 28-target overlap lookup" else if(!options.targetMatchingMask)"disabled in DEV" else "unrecognized or incomplete target layout")
             progress("OpenCV: matching ${files.size} frames ($maskedPairs candidate pairs)")
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask)
+            // Preserve the successful partial-set behavior; test a bounded OpenCV
+            // optimizer on the full set. DEV can restore OpenCV's stock criteria.
+            val maxIterations=if(options.boundedOpenCvSolve && files.size>=28)100 else 0
+            report.put("bundleAdjustmentMaxIterations",if(maxIterations>0)maxIterations else 1000)
+            report.put("bundleAdjustmentBounded",maxIterations>0)
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,maxIterations,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             writeSphereMetadata(out,width,height,used.length())
@@ -914,7 +919,7 @@ object SphereStitcher {
             report.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
             android.util.Log.i("UltraToneSphere",report.toString())
             if(options.diagnostics)File(diagnostics,"report.json").writeText(report.toString(2))
-            else {nativeReport.delete();diagnostics.delete()}
+            else {nativeReport.delete();File(diagnostics,"opencv-stages.txt").delete();diagnostics.delete()}
         }
     }
     private fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int){

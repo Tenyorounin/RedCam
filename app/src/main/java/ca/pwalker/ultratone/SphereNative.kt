@@ -1,6 +1,7 @@
 package ca.pwalker.ultratone
 internal object SphereNative {
     init { System.loadLibrary("sphere_native") }
-    external fun stitchPanorama(paths:Array<String>,width:Int,output:String,report:String,matchingMask:ByteArray)
+    fun interface StageReporter { fun update(message:String) }
+    external fun stitchPanorama(paths:Array<String>,width:Int,output:String,report:String,matchingMask:ByteArray,maxIterations:Int,stageReporter:StageReporter)
     external fun blend(directory:String,count:Int,width:Int,height:Int,output:String,exposure:Boolean,seams:Boolean)
 }
