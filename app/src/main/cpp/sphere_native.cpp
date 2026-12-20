@@ -43,9 +43,10 @@ try{
 #include <opencv2/stitching/detail/util.hpp>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -69,14 +70,28 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         stitcher->setRegistrationResol(-1);
         stitcher->setCompositingResol(-1);
         stitcher->setWarper(makePtr<cv::SphericalWarper>());
+        // Limit candidate image pairs only. OpenCV still performs the feature
+        // matching, camera solve and composition exactly as in the baseline.
+        if(matchingMask!=nullptr && env->GetArrayLength(matchingMask)>0) {
+            if(env->GetArrayLength(matchingMask)!=n*n)throw std::runtime_error("Invalid matching mask size");
+            Mat mask(n,n,CV_8U);
+            env->GetByteArrayRegion(matchingMask,0,n*n,reinterpret_cast<jbyte*>(mask.ptr<uchar>()));
+            if(env->ExceptionCheck())return;
+            UMat candidateMask;
+            mask.copyTo(candidateMask);
+            stitcher->setMatchingMask(candidateMask);
+        }
+        const auto estimateStart=std::chrono::steady_clock::now();
         const auto status=stitcher->estimateTransform(images);
+        const auto estimateMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-estimateStart).count();
         const auto included=stitcher->component();
         auto saveReport=[&](int stage,int code,int panoWidth,int panoHeight){
             std::ofstream f(report);
             f<<"{\"opencvVersion\":\""<<CV_VERSION<<"\",\"stage\":"<<stage
              <<",\"statusCode\":"<<code<<",\"included\":[";
             for(size_t i=0;i<included.size();++i){if(i)f<<",";f<<included[i];}
-            f<<"],\"nativeWidth\":"<<panoWidth<<",\"nativeHeight\":"<<panoHeight<<"}";
+            f<<"],\"nativeWidth\":"<<panoWidth<<",\"nativeHeight\":"<<panoHeight<<",\"estimateTransformMs\":"<<estimateMs<<"}";
         };
         saveReport(1,static_cast<int>(status),0,0);
         if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status));
