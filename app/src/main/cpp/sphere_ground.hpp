@@ -40,6 +40,7 @@ struct Edge {
 };
 struct Placement {
     bool active=false;int edges=0,points=0;double error=-1,scale=0,angle=0,translation=0;
+    int poleCheckedEdges=0,poleCorroboratedEdges=0;double poleCheckError=-1;bool poleAdjusted=false;
     Matx33d sourceToWorld=Matx33d::eye();
 };
 struct Model {
@@ -183,7 +184,7 @@ struct Model {
         std::ofstream f(path);f<<"{\"method\":\"sensor-rectified line and point ground graph\",\"calibrationAvailable\":"<<(ready?"true":"false")
             <<",\"rotationalEdgesRejected\":"<<rotationRejected<<",\"rectifiedAcceptedEdges\":"<<rectifiedEdges<<",\"sourceAcceptedEdges\":"<<rawEdges<<",\"conflictingSourceEdges\":"<<conflictingEdges<<",\"frames\":[";
         for(size_t i=0;i<frames.size();++i){if(i)f<<",";const auto& a=frames[i];f<<"{\"inputIndex\":"<<i<<",\"targetId\":"<<(ids.size()==frames.size()?ids[i]:-1)<<",\"sourceLines\":"<<a.originalLines<<",\"rectifiedLines\":"<<a.lines.size();
-            if(i<placed.size()){const auto& p=placed[i];f<<",\"planeApplied\":"<<(p.active?"true":"false")<<",\"supportEdges\":"<<p.edges<<",\"supportPoints\":"<<p.points<<",\"medianGroundError\":"<<p.error<<",\"scale\":"<<p.scale<<",\"rotationDeg\":"<<p.angle<<",\"translation\":"<<p.translation;}f<<"}";}
+            if(i<placed.size()){const auto& p=placed[i];f<<",\"planeApplied\":"<<(p.active?"true":"false")<<",\"supportEdges\":"<<p.edges<<",\"supportPoints\":"<<p.points<<",\"medianGroundError\":"<<p.error<<",\"scale\":"<<p.scale<<",\"rotationDeg\":"<<p.angle<<",\"translation\":"<<p.translation<<",\"poleCheckedEdges\":"<<p.poleCheckedEdges<<",\"poleCorroboratedEdges\":"<<p.poleCorroboratedEdges<<",\"poleCheckError\":"<<p.poleCheckError<<",\"poleAdjusted\":"<<(p.poleAdjusted?"true":"false");}f<<"}";}
         f<<"],\"edges\":[";
         for(size_t i=0;i<edges.size();++i){if(i)f<<",";const auto& e=edges[i];f<<"{\"a\":"<<e.a<<",\"b\":"<<e.b<<",\"method\":\""<<e.method<<"\",\"accepted\":"<<(e.accepted?"true":"false")<<",\"used\":"<<(e.used?"true":"false")<<",\"reason\":\""<<e.reason<<"\",\"candidatePoints\":"<<e.points<<",\"inliers\":"<<e.pa.size()<<",\"linePairsUsedAsConstraints\":"<<e.linePairs.size()<<",\"lineSupports\":"<<e.lines<<",\"lineOverlapPx\":"<<e.lineLength<<",\"relativeScale\":"<<e.scale<<",\"angleDeg\":"<<e.angle<<",\"translation\":"<<e.translation<<",\"medianRectifiedErrorPx\":"<<e.error<<"}";}
         f<<"]}";
@@ -298,8 +299,65 @@ struct Model {
             if(p.points<12||p.error<0||p.error>.085||p.scale<.25||p.scale>2.5||std::abs(p.angle)>30||p.translation>1.0)continue;
             p.sourceToWorld=Matx33d(a,-b,tx,b,a,ty,0,0,1)*orient*Dinv*frames[i].H;p.active=true;++accepted;
         }
+        // A pole with only one accepted edge is unusually vulnerable to a
+        // repeated tile pattern. Check other verified source matches in the
+        // already-fixed world plane, then permit a SMALL floor-only correction
+        // only if a second, independent ring neighbour corroborates it.
+        for(int floor=0;floor<n;++floor)if(ids[floor]==0&&placed[floor].active){
+            auto& p=placed[floor];
+            struct Check{int neighbor;bool used;std::vector<Point2f> a,b;double before;};
+            std::vector<Check> checks;
+            std::vector<double> heldOut;
+            for(const auto& e:edges){
+                if(e.a!=floor&&e.b!=floor)continue;
+                if(e.method!="verified_source_points"&&!e.used)continue;
+                const int other=e.a==floor?e.b:e.a;
+                if(ids[other]<1||ids[other]>8||!placed[other].active)continue;
+                if(!e.used&&(e.reason!="insufficient_line_support"||e.pa.size()<12||e.ratio<.72||e.error>2.5))continue;
+                Check check{other,e.used,{},{},-1};std::vector<double> error;
+                for(size_t j=0;j<e.pa.size();++j){
+                    Point2d x,y;const auto a=e.a==floor?e.pa[j]:e.pb[j],b=e.a==floor?e.pb[j]:e.pa[j];
+                    if(!project(p.sourceToWorld,a,x)||!project(placed[other].sourceToWorld,b,y))continue;
+                    if(norm(x)>3.||norm(y)>3.)continue;
+                    check.a.emplace_back(x);check.b.emplace_back(y);error.push_back(norm(x-y));
+                }
+                if(error.size()<12)continue;
+                check.before=median(error);
+                if(!e.used){++p.poleCheckedEdges;heldOut.push_back(check.before);}
+                if(check.before>.085)continue;
+                if(!e.used)++p.poleCorroboratedEdges;
+                checks.push_back(std::move(check));
+            }
+            p.poleCheckError=median(heldOut);
+            std::vector<int> neighbors;std::vector<Point2f> a,b;
+            for(auto& k:checks){
+                if(std::find(neighbors.begin(),neighbors.end(),k.neighbor)==neighbors.end())neighbors.push_back(k.neighbor);
+                a.insert(a.end(),k.a.begin(),k.a.end());b.insert(b.end(),k.b.begin(),k.b.end());
+            }
+            if(neighbors.size()<2)continue;
+            Mat inliers,aff;
+            try{aff=estimateAffinePartial2D(a,b,inliers,RANSAC,.045,1500,.995,10);}catch(const cv::Exception&){continue;}
+            if(aff.empty())continue;
+            Mat m;aff.convertTo(m,CV_64F);
+            Matx33d T(m.at<double>(0,0),m.at<double>(0,1),m.at<double>(0,2),m.at<double>(1,0),m.at<double>(1,1),m.at<double>(1,2),0,0,1);
+            const double sc=std::hypot(T(0,0),T(1,0)),rot=std::atan2(T(1,0),T(0,0))*180/CV_PI;
+            if(sc<.85||sc>1.15||std::abs(rot)>8||std::hypot(T(0,2),T(1,2))>.12)continue;
+            double before=0,after=0;bool valid=true;
+            for(const auto& k:checks){
+                std::vector<double> errors;int good=0;
+                for(size_t j=0;j<k.a.size();++j){Point2d q;if(project(T,k.a[j],q)){double e=norm(q-Point2d(k.b[j]));errors.push_back(e);if(e<.055)++good;}}
+                double v=median(errors);before+=k.before;after+=v;
+                if(good<6||v<0||v>k.before+.009||v>.055){valid=false;break;}
+            }
+            if(valid&&after+.003<before){
+                p.sourceToWorld=T*p.sourceToWorld;p.poleAdjusted=true;
+                p.angle+=rot;p.scale*=sc;
+                report("OpenCV: floor pole placement refined against independent neighboring images");
+            }
+        }
         report("OpenCV: joint line-supported ground placement verified for "+std::to_string(accepted)+"/9 lower/pole photographs");
         return placed;
     }
 };
 } // namespace ground
+
