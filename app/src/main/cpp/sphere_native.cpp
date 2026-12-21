@@ -349,9 +349,9 @@ class GroupedEstimator : public cv::detail::Estimator {
     }
 public:
     GroupedEstimator(const StageReporter& report,std::vector<int> targetIds,float confidence,int maxIterations,
-                     bool& used,bool& fallback,int& completed)
+                     bool* used,bool* fallback,int* completed)
         :report_(report),targetIds_(std::move(targetIds)),confidence_(confidence),
-         localIterations_(maxIterations>0?std::min(25,maxIterations):25),used_(used),fallback_(fallback),completed_(completed){}
+         localIterations_(maxIterations>0?std::min(25,maxIterations):25),used_(*used),fallback_(*fallback),completed_(*completed){}
 protected:
     bool estimate(const Features& features,const Matches& pairs,Cameras& cameras) override {
         try{
@@ -491,7 +491,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             // original OpenCV initialization on retry instead of repeating it.
             if(!groupIds.empty() && !(retryUsed && groupedEverUsed)){
                 stitcher->setEstimator(makePtr<GroupedEstimator>(reportStage,groupIds,componentConfidence,maxIterations,
-                                                               groupedUsed,groupedFallback,groupedCompleted));
+                                                               &groupedUsed,&groupedFallback,&groupedCompleted));
             }else if(!groupIds.empty()){
                 groupedFallback=true;
                 reportStage("OpenCV: retrying with standard full-image camera initialization");
