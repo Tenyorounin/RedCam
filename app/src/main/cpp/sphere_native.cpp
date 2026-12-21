@@ -3,6 +3,7 @@
 #include <opencv2/stitching/detail/exposure_compensate.hpp>
 #include <opencv2/stitching/detail/seam_finders.hpp>
 #include <opencv2/stitching/detail/blenders.hpp>
+#include <opencv2/video/tracking.hpp>
 #include <stdexcept>
 #include <fstream>
 using namespace cv;
@@ -899,7 +900,7 @@ static std::vector<GeometricLink> extendLocalEvidence(const std::vector<Geometri
             erode(valid,valid,getStructuringElement(MORPH_RECT,Size(11,11)));
             bitwise_and(area,valid,area);
             std::vector<Point2f> corners,tracked,back;
-            goodFeaturesToTrack(a,corners,80,0.015,16.0,area);
+            goodFeaturesToTrack(a,corners,std::min(80,static_cast<int>(group.size())),0.015,16.0,area);
             if(corners.size()<6)continue;
             std::vector<uchar> st1,st2;std::vector<float> er1,er2;
             tracked=corners;
@@ -954,7 +955,8 @@ static RefinementResult refineLowerGeometry(const std::vector<CameraParams>& cam
                 const Vec3d original=cameraDirection(cameras[i]);
                 const double angle=std::acos(std::max(-1.0,std::min(1.0,original.dot(wanted))));
                 if(!std::isfinite(angle)||angle>35*CV_PI/180)continue;
-                Mat(minimalTurn(original,wanted)*base[i].R).convertTo(result.guided[i].R,CV_32F);
+                Mat guidedRotation;Mat(minimalTurn(original,wanted)*base[i].R).convertTo(guidedRotation,CV_32F);
+                result.guided[i].R=guidedRotation; // do not mutate OpenCV's shared Mat storage
                 result.guideAvailable[i]=1;
             }
         }
