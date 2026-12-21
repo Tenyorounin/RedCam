@@ -140,6 +140,7 @@ struct GeometricLink {
     cv::Point2f p,q;
     float weight;
 };
+#include "sphere_ground.hpp"
 struct VerifiedMatchCache {
     std::vector<GeometricLink> geometry;
     std::vector<cv::detail::ImageFeatures> baseline;
@@ -156,6 +157,8 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     cv::Mat expectedOverlap_;
     bool recover_;
     VerifiedMatchCache* cache_;
+    ground::Model* ground_;
+    std::string groundReport_;
     std::mutex failuresMutex_;
     std::vector<std::pair<int,int>> rejectedKnnPairs_;
     struct PairLog {
@@ -344,10 +347,10 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
 public:
     ReportingMatcher(const StageReporter& report,const std::string& featureReport,
                      const cv::Ptr<AdaptiveSift>& detector,float matchConfidence,float normalConfidence,
-                     float componentConfidence,const cv::Mat& expectedOverlap,bool recover,VerifiedMatchCache* cache)
+                     float componentConfidence,const cv::Mat& expectedOverlap,bool recover,VerifiedMatchCache* cache,ground::Model* ground,const std::string& groundReport)
         :BestOf2NearestMatcher(false,matchConfidence),report_(report),featureReport_(featureReport),
          detector_(detector),normalConfidence_(normalConfidence),componentConfidence_(componentConfidence),
-         expectedOverlap_(expectedOverlap),recover_(recover),cache_(cache){}
+         expectedOverlap_(expectedOverlap),recover_(recover),cache_(cache),ground_(ground),groundReport_(groundReport){}
 protected:
     void match(const cv::detail::ImageFeatures& a,const cv::detail::ImageFeatures& b,
                cv::detail::MatchesInfo& info) override {
@@ -478,6 +481,22 @@ protected:
                                                 static_cast<float>(std::min(1.5,link.confidence))});
                 }
             }
+        }
+        if(ground_&&cache_&&ground_->ready){
+            ground_->addVerified(cache_->geometry);
+            for(const auto& edge:ground_->edges)if(edge.reason=="conflicts_with_independent_line_match"){
+                int i=edge.a,j=edge.b;auto ab=pairs[i*count+j],ba=pairs[j*count+i];
+                pairs[i*count+j]=MatchesInfo();pairs[j*count+i]=MatchesInfo();
+                if(component(features,pairs,componentConfidence_).size()!=features.size()){
+                    pairs[i*count+j]=ab;pairs[j*count+i]=ba;
+                }else{
+                    ++ground_->rotationRejected;
+                    for(auto& log:pairLogs)if(log.i==i&&log.j==j){log.accepted=false;log.reason="rejected_by_independent_ground_lines";}
+                    for(auto& log:recoveryLogs)if(log.i==i&&log.j==j){log.accepted=false;log.reason="rejected_by_independent_ground_lines";}
+                }
+            }
+            ground_->save(groundReport_);saveFeatures(true);
+            report_("OpenCV: checked verified camera matches against independent ground lines");
         }
         report_("OpenCV: all images connected; estimating camera rotations");
     }
@@ -738,7 +757,8 @@ struct LocalMesh {
     static constexpr double lo=-0.4,hi=1.4;
     std::vector<Point2d> delta=std::vector<Point2d>(N,Point2d(0,0));
     Matx33d rinv=Matx33d::eye();
-    bool active=false;
+    bool active=false,projective=false;
+    Matx33d planeH=Matx33d::eye();Rect2d planeBounds=Rect2d(0,0,1,1);
     int evidence=0,groundPlaneSupports=0,groundDifferentials=0;
     double before=-1,after=-1,maxShift=0,groundScaleBefore=-1,groundScaleAfter=-1;
     void weights(Point2d p,int* ix,double* w)const{
@@ -753,7 +773,10 @@ struct LocalMesh {
         int ix[4];double w[4];weights(p,ix,w);
         Point2d d(0,0);for(int k=0;k<4;++k)d+=delta[ix[k]]*w[k];return d;
     }
-    Point2d source(Point2d q)const{return active?q+displacement(q):q;}
+    Point2d source(Point2d q)const{
+        if(active&&projective){Point2d p;if(ground::project(planeH,q,p))return p;return Point2d(-100,-100);}
+        return active?q+displacement(q):q;
+    }
     bool forward(Point2d p,Point2d& q)const{
         q=p;if(!active)return true;
         // Invert the small smooth displacement, rather than rewarping a
@@ -782,6 +805,7 @@ struct LocalMesh {
     // Conservative projected bounds: q=p-d(q). Include every possible
     // source sample, then let the warped source mask decide real coverage.
     Rect2d bounds()const{
+        if(active&&projective)return planeBounds;
         double minx=0,maxx=0,miny=0,maxy=0;
         if(active)for(const auto& d:delta){
             minx=std::min(minx,d.x);maxx=std::max(maxx,d.x);
@@ -1138,8 +1162,12 @@ public:
                 for(int x=0;x<mx.cols;++x){
                     if(px[x]==-1.f&&py[x]==-1.f)continue;
                     const double u=px[x]/w,v=py[x]/h;
-                    if(!std::isfinite(u)||!std::isfinite(v)||u<LocalMesh::lo||u>LocalMesh::hi||
-                       v<LocalMesh::lo||v>LocalMesh::hi){px[x]=py[x]=-1.f;continue;}
+                    if(!std::isfinite(u)||!std::isfinite(v)||
+                       (m->projective?(u<m->planeBounds.x-.01||u>m->planeBounds.x+m->planeBounds.width+.01||
+                                      v<m->planeBounds.y-.01||v>m->planeBounds.y+m->planeBounds.height+.01):
+                                      (u<LocalMesh::lo||u>LocalMesh::hi||v<LocalMesh::lo||v>LocalMesh::hi))){
+                        px[x]=py[x]=-1.f;continue;
+                    }
                     const auto p=m->source(Point2d(u,v));
                     px[x]=static_cast<float>(p.x*w);py[x]=static_cast<float>(p.y*h);
                 }
@@ -1225,7 +1253,7 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jint maxIterations,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -1310,6 +1338,16 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }
             cv::imwrite(report.substr(0,report.find_last_of('/'))+"/source-contact.jpg",contact,{IMWRITE_JPEG_QUALITY,88});
         }
+        const std::string groundReport=report.substr(0,report.find_last_of('/'))+"/opencv-ground-lines.json";
+        ground::Model groundModel;std::vector<float> calibration;
+        if(groundCalibration!=nullptr&&env->GetArrayLength(groundCalibration)==n*10){
+            calibration.resize(n*10);env->GetFloatArrayRegion(groundCalibration,0,n*10,calibration.data());
+            if(env->ExceptionCheck())return;
+        }
+        reportStage("OpenCV: detecting straight lines in source photographs");
+        try{groundModel.prepare(images,targetIds,calibration,expectedOverlap,reportStage);}
+        catch(const cv::Exception&){groundModel.ready=false;reportStage("OpenCV: ground line preparation unavailable; preserving full-image stitching");}
+        groundModel.save(groundReport);
         const std::vector<int> groupIds=groupedRequested?targetIds:std::vector<int>();
         Ptr<Stitcher> stitcher;
         Stitcher::Status status=Stitcher::ERR_NEED_MORE_IMGS;
@@ -1368,7 +1406,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             auto detector=makePtr<AdaptiveSift>(reportStage,boosted);
             stitcher->setFeaturesFinder(detector);
             stitcher->setPanoConfidenceThresh(componentConfidence);
-            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,fullLayout||retryUsed,&verifiedCache));
+            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,fullLayout||retryUsed,&verifiedCache,&groundModel,groundReport));
             groupedUsed=false;groupedFallback=false;groupedCompleted=0;
             // If a grouped seed already failed global optimization, use the
             // original OpenCV initialization on retry instead of repeating it.
@@ -1416,8 +1454,39 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         for(const auto& c:cameras)originalDirections.push_back(cameraDirection(c));
         cv::Vec3d down;bool oriented=false;
         orientSphere(cameras,included,targetIds,down,oriented);
-        reportStage("OpenCV: refining local lower-ring geometry using verified matches");
-        auto refinement=refineLowerGeometry(cameras,images,included,targetIds,sensor,verifiedCache.geometry,reportStage);
+        reportStage("OpenCV: solving shared ground plane from verified lines and points");
+        std::vector<ground::Placement> placements(images.size());
+        try{placements=groundModel.solve(cameras,included,sensor,reportStage);}
+        catch(const cv::Exception&){reportStage("OpenCV: ground solve unavailable; retaining original projections");}
+        // A single projective mapping for each sufficiently supported lower
+        // photograph. No free-form mesh, sensor fallback patch, or image pre-warp.
+        RefinementResult refinement;refinement.meshes.resize(cameras.size());refinement.guided=cameras;
+        refinement.guideAvailable.assign(cameras.size(),0);
+        for(size_t i=0;i<cameras.size();++i){
+            const int index=included[i];auto& placement=placements[index];auto& m=refinement.meshes[i];
+            if(!placement.active)continue;
+            const auto sz=images[index].size();const double w=sz.width-1,h=sz.height-1;
+            const Matx33d R=matrix33(cameras[i].R),K=matrix33(cameras[i].K());
+            const Matx33d pixel(w,0,0,0,h,0,0,0,1);
+            const Matx33d world=Matx33d(1,0,0,0,0,1,0,1,0)*R*K.inv()*pixel;
+            const Matx33d H=pixel.inv()*placement.sourceToWorld.inv()*world,inv=H.inv();
+            double minx=1e10,miny=1e10,maxx=-1e10,maxy=-1e10,sign=0;
+            bool valid=true;
+            for(Point2d corner:{Point2d(0,0),Point2d(0,1),Point2d(1,0),Point2d(1,1)}){
+                const Vec3d v=inv*Vec3d(corner.x,corner.y,1);
+                if(!std::isfinite(v[2])||std::abs(v[2])<1e-8||(sign!=0&&sign*v[2]<0)){valid=false;break;}
+                sign=v[2];const Point2d q(v[0]/v[2],v[1]/v[2]);
+                if(!std::isfinite(q.x)||!std::isfinite(q.y)||q.x<-1.5||q.x>2.5||q.y<-1.5||q.y>2.5){valid=false;break;}
+                minx=std::min(minx,q.x);maxx=std::max(maxx,q.x);miny=std::min(miny,q.y);maxy=std::max(maxy,q.y);
+            }
+            // Never project through infinity or turn a near-ground frame into
+            // a vast image covering unrelated scene content.
+            if(!valid||maxx-minx>3.2||maxy-miny>3.2){placement.active=false;continue;}
+            m.active=m.projective=true;m.planeH=H;m.rinv=R.t();
+            m.planeBounds=Rect2d(minx,miny,maxx-minx,maxy-miny);m.evidence=placement.points;m.groundPlaneSupports=placement.edges;
+            ++refinement.accepted;
+        }
+        groundModel.save(groundReport,placements);
         verifiedCache.geometry.clear();
         const auto diagnosticRoot=report.substr(0,report.find_last_of('/'));
         constexpr int diagnosticWidth=1024;
@@ -1440,34 +1509,27 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         cv::imwrite(diagnosticRoot+"/coverage-before-refinement.png",originalCoverage);
         const int originalCoveragePixels=cv::countNonZero(originalCoverage);
         int meshCoveragePixels=originalCoveragePixels;
-        // A small raw-coverage loss need not veto valid perspective alignment
-        // when the existing source-only ground recovery can fill those pixels.
-        Mat guidedCoverage=Mat::zeros(originalCoverage.size(),CV_8U),withGuided;
-        for(size_t i=0;i<cameras.size();++i)if(refinement.guideAvailable[i])
-            cv::bitwise_or(guidedCoverage,coverage(i,nullptr,refinement.guided[i]),guidedCoverage);
-        cv::bitwise_or(originalCoverage,guidedCoverage,withGuided);
-        const int originalRecoverablePixels=cv::countNonZero(withGuided);
-        int meshRecoverablePixels=originalRecoverablePixels;
+        const int originalRecoverablePixels=originalCoveragePixels;
+        int meshRecoverablePixels=originalCoveragePixels;
         int rejectedCoverageMeshes=0;
-        for(size_t i=0;i<cameras.size();++i)if(refinement.meshes[i].active){
-            Mat candidate=coverage(i,&refinement.meshes,cameras[i]),combined=Mat::zeros(originalCoverage.size(),CV_8U);
-            for(size_t j=0;j<cameras.size();++j)cv::bitwise_or(combined,j==i?candidate:coverageFrames[j],combined);
-            const int pixels=cv::countNonZero(combined);
-            cv::bitwise_or(combined,guidedCoverage,withGuided);
-            const int recoverable=cv::countNonZero(withGuided);
-            // Preserve actual coverage and permit at most a quarter-percent
-            // net raw loss, only if guided source photos can cover it.
-            const bool acceptable=pixels+64>=meshCoveragePixels ||
-                (refinement.meshes[i].groundPlaneSupports>0&&
-                 pixels+diagnosticWidth*diagnosticWidth/800>=originalCoveragePixels&&
-                 recoverable+64>=meshRecoverablePixels&&recoverable+64>=originalRecoverablePixels);
-            if(!acceptable){
-                refinement.meshes[i].active=false;++rejectedCoverageMeshes;
-            }else{coverageFrames[i]=candidate;meshCoveragePixels=pixels;meshRecoverablePixels=recoverable;}
+        Mat combined=Mat::zeros(originalCoverage.size(),CV_8U);
+        for(size_t i=0;i<cameras.size();++i){
+            Mat candidate=refinement.meshes[i].active?coverage(i,&refinement.meshes,cameras[i]):coverageFrames[i];
+            cv::bitwise_or(combined,candidate,combined);
         }
-        refinement.accepted=0;for(const auto& m:refinement.meshes)if(m.active)++refinement.accepted;
-        coverageFrames.clear();originalCoverage.release();guidedCoverage.release();withGuided.release();
-        reportStage("OpenCV: using "+std::to_string(refinement.accepted)+" validated local meshes");
+        meshCoveragePixels=cv::countNonZero(combined);
+        // Treat the jointly solved plane as one placement, not independent
+        // meshes. Allow small honest gaps rather than inserting wrong pavers.
+        // Prevent a catastrophic coverage loss (>5% of sphere).
+        if(meshCoveragePixels+diagnosticWidth*diagnosticWidth/40<originalCoveragePixels){
+            for(size_t i=0;i<cameras.size();++i)if(refinement.meshes[i].active){
+                refinement.meshes[i].active=false;placements[included[i]].active=false;++rejectedCoverageMeshes;
+            }
+            refinement.accepted=0;meshCoveragePixels=originalCoveragePixels;
+        }
+        meshRecoverablePixels=meshCoveragePixels;groundModel.save(groundReport,placements);
+        coverageFrames.clear();originalCoverage.release();combined.release();
+        reportStage("OpenCV: using "+std::to_string(refinement.accepted)+" joint projective ground placements; free-form mesh disabled");
         // setTransform reuses the solved intrinsics and rotations without
         // running feature matching or bundle adjustment again.
         if(stitcher->setTransform(images,cameras,included)!=Stitcher::OK)
@@ -1504,9 +1566,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
              <<",\"orientationMethod\":\"middle-ring plane with upper/lower sign\",\"relativeCameraGeometryChanged\":false"
-             <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
+             <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":false,\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
              <<",\"sensorDirectionGuidanceAvailable\":"<<(refinement.sensorGuided?"true":"false")
-             <<",\"acceptedLocalMeshes\":"<<refinement.accepted<<",\"rejectedCoverageMeshes\":"<<rejectedCoverageMeshes
+             <<",\"acceptedLocalMeshes\":0,\"freeFormMeshDisabled\":true,\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoverageMeshes\":"<<rejectedCoverageMeshes
              <<",\"verifiedSupplementalFlowPoints\":"<<refinement.flowLinks
              <<",\"gradientAwareSeams\":"<<(refinement.accepted>0?"true":"false")
              <<",\"originalCoveragePixels\":"<<originalCoveragePixels<<",\"meshCoveragePixels\":"<<meshCoveragePixels
@@ -1529,7 +1591,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<",\"originalYawDeg\":"<<yaw(originalDirections[i])<<",\"originalPitchDeg\":"<<pitch(originalDirections[i])
                  <<",\"yawDeg\":"<<yaw(d)<<",\"pitchDeg\":"<<pitch(d)<<",\"focal\":"<<cameras[i].focal
                  <<",\"containsSkyPole\":"<<(north?"true":"false")<<",\"containsFloorPole\":"<<(south?"true":"false")
-                 <<",\"localMeshApplied\":"<<(refinement.meshes[i].active?"true":"false")
+                 <<",\"localMeshApplied\":false,\"groundPlaneApplied\":"<<(refinement.meshes[i].active?"true":"false")
                  <<",\"localMeshObservations\":"<<refinement.meshes[i].evidence
                  <<",\"groundPlaneSupports\":"<<refinement.meshes[i].groundPlaneSupports
                  <<",\"groundPerspectiveConstraints\":"<<refinement.meshes[i].groundDifferentials
@@ -1666,3 +1728,4 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         env->ThrowNew(c,e.what());
     }
 }
+

@@ -898,6 +898,26 @@ object SphereStitcher {
         }
         return directions
     }
+    // The original sensor attitude and EXIF focal calibration are used only
+    // for ground-plane matching. OpenCV keeps its own unrestricted intrinsics.
+    private fun recordedGroundCalibration(files:List<File>):FloatArray {
+        val data=FloatArray(files.size*10)
+        for(i in files.indices){
+            val pose=runCatching{JSONObject(File(files[i].parentFile,files[i].nameWithoutExtension+".json").readText())}.getOrNull() ?: return FloatArray(0)
+            // The stored portrait camera axes are known for display rotation 0.
+            // For an unrecognized coordinate convention, use full OpenCV only.
+            if(pose.optInt("displayRotation",0)!=0)return FloatArray(0)
+            val r=pose.optJSONArray("rotationMatrix") ?: return FloatArray(0)
+            if(r.length()!=9)return FloatArray(0)
+            for(j in 0..8){val v=r.optDouble(j,Double.NaN);if(!v.isFinite()||abs(v)>1.01)return FloatArray(0);data[i*10+j]=v.toFloat()}
+            val sensor=max(pose.optDouble("sensorWidthMm",0.0),pose.optDouble("sensorHeightMm",0.0))
+            val focal=runCatching{ExifInterface(files[i].path).getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH,0.0)}.getOrDefault(0.0)
+            val ratio=focal/sensor
+            if(!ratio.isFinite()||ratio !in 0.35..2.0)return FloatArray(0)
+            data[i*10+9]=ratio.toFloat()
+        }
+        return data
+    }
     private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,progress:(String)->Unit){
         val diagnostics=File(dir,"sphere-diagnostics").apply{deleteRecursively();mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
@@ -915,7 +935,9 @@ object SphereStitcher {
             val mask=ByteArray(0) // All possible pairs are considered from the first pass.
             val targetLabels=completeTargetIds(files)
             val measuredDirections=if(targetLabels.isNotEmpty())recordedDirections(files) else FloatArray(0)
-            report.put("postSolveLocalRefinementRequested",targetLabels.isNotEmpty()).put("recordedDirectionsAvailable",measuredDirections.isNotEmpty())
+            val groundCalibration=if(targetLabels.isNotEmpty())recordedGroundCalibration(files) else FloatArray(0)
+            report.put("postSolveLocalRefinementRequested",false).put("groundLineAlignmentRequested",true)
+                .put("groundCalibrationAvailable",groundCalibration.isNotEmpty()).put("recordedDirectionsAvailable",measuredDirections.isNotEmpty())
             val groupTargets=if(options.groupedOpenCv)targetLabels else IntArray(0)
             report.put("groupedRequested",options.groupedOpenCv)
                 .put("groupedEligible",groupTargets.isNotEmpty())
@@ -932,7 +954,7 @@ object SphereStitcher {
             val maxIterations=if(options.boundedOpenCvSolve && files.size>=28)100 else 0
             report.put("bundleAdjustmentMaxIterations",if(maxIterations>0)maxIterations else 1000)
             report.put("bundleAdjustmentBounded",maxIterations>0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,maxIterations,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
@@ -991,3 +1013,4 @@ object SphereStitcher {
         } finally { temp.delete() }
     }
 }
+
