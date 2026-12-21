@@ -881,6 +881,8 @@ object SphereStitcher {
         val diagnostics=File(dir,"sphere-diagnostics").apply{mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
         nativeReport.delete()
+        val featureReport=File(diagnostics,"opencv-features.json")
+        featureReport.delete()
         val report=JSONObject().put("engine","OpenCV-only").put("customCorrectionsEnabled",false)
             .put("frames",files.size).put("outputWidth",width).put("outputHeight",height)
         val started=android.os.SystemClock.elapsedRealtime()
@@ -913,13 +915,21 @@ object SphereStitcher {
             val used=native?.optJSONArray("included")
             val selected=if(used==null)emptySet<Int>() else (0 until used.length()).map{used.getInt(it)}.toSet()
             if(native!=null)report.put("native",native)
+            val featureData=runCatching{JSONObject(featureReport.readText())}.getOrNull()
+            if(featureData!=null)report.put("featureMatching",featureData)
+            val frameFeatures=featureData?.optJSONArray("frames")
             report.put("connectedFrames",selected.size)
-            report.put("perFrame",org.json.JSONArray(files.indices.map{i->JSONObject().put("file",files[i].name)
-                .put("status",if(used==null)"not solved" else if(i in selected)"included in OpenCV component" else "excluded by OpenCV")}))
+            report.put("perFrame",org.json.JSONArray(files.indices.map{i->
+                val feature=frameFeatures?.optJSONObject(i)
+                val insufficient=feature?.optBoolean("insufficientFeatures",false)==true
+                JSONObject().put("file",files[i].name)
+                    .put("status",if(insufficient)"insufficient features for OpenCV matching" else if(used==null)"not solved" else if(i in selected)"included in OpenCV component" else "excluded by OpenCV")
+                    .apply{if(feature!=null){put("keypoints",feature.optInt("keypoints"));put("descriptors",feature.optInt("descriptors"))}}
+            }))
             report.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
             android.util.Log.i("UltraToneSphere",report.toString())
             if(options.diagnostics)File(diagnostics,"report.json").writeText(report.toString(2))
-            else {nativeReport.delete();File(diagnostics,"opencv-stages.txt").delete();diagnostics.delete()}
+            else {nativeReport.delete();featureReport.delete();File(diagnostics,"opencv-stages.txt").delete();diagnostics.delete()}
         }
     }
     private fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int){

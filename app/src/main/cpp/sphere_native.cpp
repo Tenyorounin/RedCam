@@ -45,20 +45,83 @@ try{
 #include <cmath>
 #include <chrono>
 #include <functional>
+#include <mutex>
 
 
 // These wrappers only report stages while preserving OpenCV's native algorithms.
 using StageReporter = std::function<void(const std::string&)>;
 class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     StageReporter report_;
+    std::string featureReport_;
+    std::mutex failuresMutex_;
+    std::vector<std::pair<int,int>> rejectedKnnPairs_;
 public:
-    explicit ReportingMatcher(const StageReporter& report):BestOf2NearestMatcher(false),report_(report){}
+    ReportingMatcher(const StageReporter& report,const std::string& featureReport)
+        :BestOf2NearestMatcher(false),report_(report),featureReport_(featureReport){}
 protected:
+    // OpenCV requests two nearest neighbours in both directions.
+    void match(const cv::detail::ImageFeatures& a,const cv::detail::ImageFeatures& b,
+               cv::detail::MatchesInfo& info) override {
+        if(a.descriptors.rows<2 || b.descriptors.rows<2)return;
+        try{
+            cv::detail::BestOf2NearestMatcher::match(a,b,info);
+        }catch(const cv::Exception& e){
+            // Only handle this specific FLANN assertion; other errors must surface.
+            if(e.code!=cv::Error::StsAssert || std::string(e.what()).find("knn <= index_->size()")==std::string::npos)throw;
+            info=cv::detail::MatchesInfo();
+            std::lock_guard<std::mutex> lock(failuresMutex_);
+            rejectedKnnPairs_.emplace_back(a.img_idx,b.img_idx);
+        }
+    }
     void match(const std::vector<cv::detail::ImageFeatures>& features,
                std::vector<cv::detail::MatchesInfo>& pairs,
                const cv::UMat& mask) override {
-        report_("OpenCV: matching candidate image pairs");
-        cv::detail::FeaturesMatcher::match(features,pairs,mask);
+        const int count=static_cast<int>(features.size());
+        Mat safe;
+        if(mask.empty())safe=Mat::ones(count,count,CV_8U);
+        else safe=mask.getMat(ACCESS_READ).clone();
+        int requested=0,eligible=0,weak=0;
+        for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
+            if(safe.at<uchar>(i,j)!=0)++requested;
+        for(int i=0;i<count;++i){
+            if(features[i].descriptors.rows<2 || features[i].keypoints.size()<2){
+                safe.row(i).setTo(Scalar::all(0));
+                safe.col(i).setTo(Scalar::all(0));
+                ++weak;
+            }
+        }
+        for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
+            if(safe.at<uchar>(i,j)!=0)++eligible;
+        rejectedKnnPairs_.clear();
+        auto saveFeatures=[&](bool finished){
+            std::lock_guard<std::mutex> lock(failuresMutex_);
+            std::ofstream f(featureReport_);
+            f<<"{\"candidatePairsBeforeGuard\":"<<requested
+             <<",\"candidatePairsAfterGuard\":"<<eligible
+             <<",\"insufficientFeatureFrames\":"<<weak
+             <<",\"matchingCompleted\":"<<(finished?"true":"false")
+             <<",\"frames\":[";
+            for(int i=0;i<count;++i){
+                if(i)f<<",";
+                const auto& feature=features[i];
+                f<<"{\"index\":"<<i<<",\"keypoints\":"<<feature.keypoints.size()
+                 <<",\"descriptors\":"<<feature.descriptors.rows
+                 <<",\"insufficientFeatures\":"
+                 <<((feature.descriptors.rows<2 || feature.keypoints.size()<2)?"true":"false")<<"}";
+            }
+            f<<"],\"rejectedKnnPairs\":[";
+            for(size_t i=0;i<rejectedKnnPairs_.size();++i){
+                if(i)f<<",";
+                f<<"["<<rejectedKnnPairs_[i].first<<","<<rejectedKnnPairs_[i].second<<"]";
+            }
+            f<<"]}";
+        };
+        saveFeatures(false);
+        report_("OpenCV: matching "+std::to_string(eligible)+" pairs; "+std::to_string(weak)+" low-feature frames");
+        UMat eligibleMask;
+        safe.copyTo(eligibleMask);
+        cv::detail::FeaturesMatcher::match(features,pairs,eligibleMask);
+        saveFeatures(true);
         report_("OpenCV: estimating camera rotations");
     }
 };
@@ -86,6 +149,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
         const auto report=str(env,reportPath);
         const auto stagePath=report.substr(0,report.find_last_of('/'))+"/opencv-stages.txt";
+        const auto featurePath=report.substr(0,report.find_last_of('/'))+"/opencv-features.json";
         const auto started=std::chrono::steady_clock::now();
         std::ofstream stages(stagePath,std::ios::trunc);
         jclass reporterClass=env->GetObjectClass(stageReporter);
@@ -119,7 +183,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         // Only standard OpenCV features, matching, bundle adjustment, wave correction,
         // spherical warping, exposure compensation, seams and blending.
         stitcher->setFeaturesFinder(SIFT::create(2000));
-        stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage));
+        stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath));
         stitcher->setBundleAdjuster(makePtr<ReportingBundleAdjuster>(reportStage,maxIterations));
         stitcher->setRegistrationResol(-1);
         stitcher->setCompositingResol(-1);
