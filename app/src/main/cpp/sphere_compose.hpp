@@ -166,7 +166,8 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
     Sample q=p;q.x*=f.invW*(low.cols-1);q.y*=f.invH*(low.rows-1);
     return color(small,q);
 }
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;};
+#include "sphere_local.hpp"
+struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;int seamMoved=0;};
 static Result compose(const std::vector<Frame>& frames,int width,const std::function<void(const std::string&)>& report){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
@@ -174,6 +175,8 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     Rays rays(width,height);
     report("OpenCV: matching brightness and colour across overlapping original photographs");
     result.gains=exposure(frames);
+    result.local=alignLocal(frames,report);
+    const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -196,16 +199,24 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
                 for(int x=0;x<width;++x){
                     const Vec3f ray=rays.ray(x,y);Sample a,b;candidates.clear();
                     for(int i=0;i<n;++i){
-                        float sx,sy,score;if(!project(frames[i],ray,sx,sy,score))continue;
+                        float sx,sy,score;if(!projectLocal(frames[i],i,result.local,ray,(x+.5f)*localW/width-.5f,(y+.5f)*localH/height-.5f,sx,sy,score))continue;
                         ++supported[i];Sample p{i,sx,sy,score};candidates.push_back(p);
                         if(score>a.score){b=a;a=p;}else if(score>b.score)b=p;
                     }
+                    // Use the content-aware label if it is still supported at
+                    // full resolution; otherwise retain the valid best source.
+                    int preferred=seams.labels.at<short>(std::min(seams.labels.rows-1,y*seams.labels.rows/height),std::min(seams.labels.cols-1,x*seams.labels.cols/width));
+                    if(preferred>=0&&a.index>=0&&preferred!=a.index){
+                        for(const auto& p:candidates)if(p.index==preferred&&a.score-p.score<=.28f){b=a;a=p;break;}
+                    }
                     // Ground placement can leave a hole despite true camera
-                    // coverage. Use the original projection ONLY in such holes,
+                    // coverage. Never render the floor pole twice with conflicting
+                    // projections; keep genuine gaps if its corrected footprint ends.
+                    // Use the original lower-ring projection ONLY in such holes,
                     // never to replace an accepted aligned pixel. Same mapping
                     // for footprint and sampling, no independently rotated clip.
                     if(a.index<0){
-                        for(int i=0;i<n;++i)if(frames[i].ground){
+                        for(int i=0;i<n;++i)if(frames[i].ground&&frames[i].target!=0){
                             float sx,sy,score;if(!project(frames[i],ray,sx,sy,score,true))continue;
                             if(score>a.score)a={i,sx,sy,score};
                         }
@@ -216,10 +227,10 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
                     Vec3f c=color(frames[a.index],a).mul(gain);
                     ++selected[a.index];mask[x]=255;
                     const float band=ray[1]>.30f?.008f:.015f;
-                    if(b.index>=0&&a.score-b.score<band){
+                    if(b.index>=0&&std::abs(a.score-b.score)<band){
                         Vec3f other=color(frames[b.index],b).mul(result.gains[b.index]);
                         const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
-                        const float alpha=.5f*clamp01(1.f-(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
+                        const float alpha=.5f*clamp01(1.f-std::abs(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
                         if(alpha>.01f){c=c*(1.f-alpha)+other*alpha;++selected[b.index];}
                     }
                     // Wider blending of low-frequency colour and light, with
@@ -254,3 +265,4 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     return result;
 }
 } // namespace sphere_render
+
