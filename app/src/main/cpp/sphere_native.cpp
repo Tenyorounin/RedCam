@@ -63,7 +63,7 @@ class AdaptiveSift : public cv::Feature2D {
     std::vector<uchar> boosted_;
     cv::Ptr<cv::SIFT> denseDetector_;
 public:
-    std::vector<int> initialCounts;
+    std::vector<int> initialCounts,baselineCounts,denseCounts;
     std::vector<double> selectedThresholds;
     std::vector<int> selectedCaps;
     explicit AdaptiveSift(const StageReporter& report,const std::vector<uchar>& boosted):report_(report),boosted_(boosted){
@@ -104,13 +104,17 @@ public:
             const bool dense=!denseDetector_.empty() && initialCounts.size()<boosted_.size() && boosted_[initialCounts.size()]!=0;
             int cap=2000;
             double contrast=thresholds_[chosen];
+            baselineCounts.push_back(static_cast<int>(keypoints.size()));
+            int additional=0;
             if(dense){
                 std::vector<cv::KeyPoint> candidate;
                 denseDetector_->detect(image,candidate,mask);
-                if(candidate.size()>keypoints.size()){
-                    keypoints.swap(candidate);cap=6000;contrast=0.01;
-                }
+                additional=static_cast<int>(candidate.size());
+                // Keep baseline indices stable; use dense descriptors only for bridge matching.
+                keypoints.insert(keypoints.end(),candidate.begin(),candidate.end());
+                cap+=6000;
             }
+            denseCounts.push_back(additional);
             initialCounts.push_back(initial);
             selectedThresholds.push_back(contrast);
             selectedCaps.push_back(cap);
@@ -130,6 +134,11 @@ public:
         :std::runtime_error("OpenCV matching graph does not connect every image"),included(std::move(component)){}
 };
 
+struct VerifiedMatchCache {
+    std::vector<cv::detail::ImageFeatures> baseline;
+    std::vector<cv::detail::MatchesInfo> pairs;
+    bool ready=false;
+};
 class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     using Features=std::vector<cv::detail::ImageFeatures>;
     using Matches=std::vector<cv::detail::MatchesInfo>;
@@ -139,6 +148,7 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     float normalConfidence_,componentConfidence_;
     cv::Mat expectedOverlap_;
     bool recover_;
+    VerifiedMatchCache* cache_;
     std::mutex failuresMutex_;
     std::vector<std::pair<int,int>> rejectedKnnPairs_;
     struct PairLog {
@@ -168,9 +178,8 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
         return std::abs(cv::contourArea(hull))/static_cast<double>(size.area());
     }
     bool validate(const Features& features,const cv::detail::MatchesInfo& m,PairLog& p)const{
-        // Lower connection confidence is allowed only for a verified bridge.
-        // Reject small/clustered or inconsistent correspondences; no invented
-        // keypoints, orientations, or inflated confidence values.
+        // Apply the same geometric checks to every edge before camera estimation.
+        // No invented keypoints, orientations, or inflated confidence values.
         p.accepted=false;
         if(!p.homography){p.reason="recovery_no_valid_homography";return false;}
         if(p.inliers<12 || p.ratio<0.20){p.reason="recovery_insufficient_geometric_inliers";return false;}
@@ -223,17 +232,46 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
          <<",\"coverageA\":"<<p.coverageA<<",\"coverageB\":"<<p.coverageB
          <<",\"medianSymmetricError\":"<<p.medianError<<"}";
     }
-    void recoverBridges(const Features& features,const Matches& original,Matches& pairs,
-                        std::vector<int>& connected,std::vector<PairLog>& recoveryLogs) {
-        const int n=static_cast<int>(features.size());
-        // The global solve uses a lower threshold on this retry, but only
-        // verified recovery bridges may use it. Remove other weak transforms.
-        for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
-            if(pairs[i*n+j].confidence<=normalConfidence_ || pairs[i*n+j].H.empty()){
-                pairs[i*n+j]=cv::detail::MatchesInfo();
-                pairs[j*n+i]=cv::detail::MatchesInfo();
+    Features featureView(const Features& features,bool dense,std::vector<int>* offsets=nullptr)const{
+        Features view=features;
+        if(offsets)offsets->assign(features.size(),0);
+        for(size_t i=0;i<features.size();++i){
+            const auto& frame=features[i];
+            const int total=static_cast<int>(frame.keypoints.size());
+            if(frame.descriptors.rows!=total)throw std::runtime_error("SIFT descriptor/keypoint count mismatch");
+            const int baseline=i<detector_->baselineCounts.size()?detector_->baselineCounts[i]:total;
+            if(baseline<0 || baseline>total)throw std::runtime_error("SIFT baseline index range changed");
+            const int begin=dense && total>baseline?baseline:0;
+            const int end=dense && total>baseline?total:baseline;
+            view[i].keypoints.assign(frame.keypoints.begin()+begin,frame.keypoints.begin()+end);
+            if(begin==end)view[i].descriptors.release();
+            else view[i].descriptors=frame.descriptors.rowRange(begin,end);
+            if(offsets)(*offsets)[i]=begin;
+        }
+        return view;
+    }
+    static bool sameBaseline(const Features& a,const Features& b){
+        if(a.size()!=b.size())return false;
+        for(size_t i=0;i<a.size();++i){
+            if(a[i].img_size!=b[i].img_size || a[i].img_idx!=b[i].img_idx ||
+               a[i].keypoints.size()!=b[i].keypoints.size())return false;
+            for(size_t k=0;k<a[i].keypoints.size();++k){
+                const auto& x=a[i].keypoints[k];const auto& y=b[i].keypoints[k];
+                if(x.pt!=y.pt || x.size!=y.size || x.angle!=y.angle || x.octave!=y.octave)return false;
             }
         }
+        return true;
+    }
+    static cv::detail::MatchesInfo remap(cv::detail::MatchesInfo m,int queryOffset,int trainOffset){
+        for(auto& match:m.matches){match.queryIdx+=queryOffset;match.trainIdx+=trainOffset;}
+        return m;
+    }
+    void recoverBridges(const Features& features,Matches& pairs,
+                        std::vector<int>& connected,std::vector<PairLog>& recoveryLogs) {
+        const int n=static_cast<int>(features.size());
+        std::vector<int> offsets;
+        auto dense=featureView(features,true,&offsets);
+        // Never replace a verified baseline edge. Only connect disconnected frames.
         for(int pass=0;pass<n && connected.size()<features.size();++pass){
             report_("OpenCV: recovering "+std::to_string(features.size()-connected.size())+" disconnected frames");
             std::vector<uchar> inCore(n,0);
@@ -241,37 +279,38 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
             Mat candidates=Mat::zeros(n,n,CV_8U);
             int candidateCount=0;
             for(int i=0;i<n;++i)for(int j=i+1;j<n;++j)
-                if(inCore[i]!=inCore[j] && expected(i,j)){
+                if(inCore[i]!=inCore[j] && expected(i,j) &&
+                   dense[i].descriptors.rows>=2 && dense[j].descriptors.rows>=2){
                     candidates.at<uchar>(i,j)=candidates.at<uchar>(j,i)=1;++candidateCount;
                 }
             if(candidateCount==0)break;
-            report_("OpenCV: testing "+std::to_string(candidateCount)+" expected bridge pairs");
             UMat retryMask;candidates.copyTo(retryMask);
-            Matches alternate;
-            try{
-                // A more permissive descriptor ratio and no near-duplicate
-                // suppression, but acceptance still requires geometric checks.
-                cv::detail::BestOf2NearestMatcher retry(false,0.18f,6,6,4.0);
-                retry(features,alternate,retryMask);
-            }catch(const cv::Exception&){
-                report_("OpenCV: bridge re-matching failed; checking existing correspondences");
-                alternate.clear();
-            }
-            struct Bridge {int i,j;bool alternative;double score;size_t log;};
+            struct Bridge {int i,j;double score;size_t log;cv::detail::MatchesInfo forward,reverse;};
             std::vector<Bridge> bridges;
-            for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
-                if(!candidates.at<uchar>(i,j))continue;
-                const auto k=i*n+j;
-                for(int attempt=0;attempt<2;++attempt){
-                    if(attempt && alternate.size()!=original.size())continue;
-                    const auto& m=attempt?alternate[k]:original[k];
-                    auto p=inspect(i,j,m,attempt?"targeted_ratio_0.18":"existing_pair");
+            const float ratios[]={0.35f,0.30f,0.25f};
+            const char* methods[]={"targeted_ratio_0.35","targeted_ratio_0.30","targeted_ratio_0.25"};
+            for(int attempt=0;attempt<3;++attempt){
+                report_("OpenCV: testing "+std::to_string(candidateCount)+" expected bridge pairs ("+methods[attempt]+")");
+                Matches alternate;
+                try{
+                    cv::detail::BestOf2NearestMatcher retry(false,ratios[attempt],6,6,4.0);
+                    retry(dense,alternate,retryMask);
+                }catch(const cv::Exception&){
+                    report_("OpenCV: bridge matching failed at this ratio");
+                    continue;
+                }
+                if(alternate.size()!=pairs.size())continue;
+                for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
+                    if(!candidates.at<uchar>(i,j))continue;
+                    const auto& m=alternate[i*n+j];
+                    auto p=inspect(i,j,m,methods[attempt]);
                     bool valid=false;
-                    try{valid=validate(features,m,p);}
+                    try{valid=validate(dense,m,p);}
                     catch(const cv::Exception&){p.reason="recovery_geometry_exception";p.accepted=false;}
                     if(valid){
                         const double score=p.inliers*p.ratio*std::sqrt(std::min(p.coverageA,p.coverageB));
-                        bridges.push_back({i,j,attempt!=0,score,recoveryLogs.size()});
+                        bridges.push_back({i,j,score,recoveryLogs.size(),
+                            remap(m,offsets[i],offsets[j]),remap(alternate[j*n+i],offsets[j],offsets[i])});
                     }
                     recoveryLogs.push_back(p);
                 }
@@ -282,10 +321,9 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
             for(const auto& bridge:bridges){
                 const int i=bridge.i,j=bridge.j;
                 const int missing=inCore[i]?j:i;
-                if(added[missing]>=2 || used.at<uchar>(i,j)!=0)continue;
-                const auto& chosen=bridge.alternative?alternate:original;
-                pairs[i*n+j]=chosen[i*n+j];
-                pairs[j*n+i]=chosen[j*n+i];
+                if(added[missing]>=2 || used.at<uchar>(i,j)!=0 || !pairs[i*n+j].H.empty())continue;
+                pairs[i*n+j]=bridge.forward;
+                pairs[j*n+i]=bridge.reverse;
                 used.at<uchar>(i,j)=1;++added[missing];
                 recoveryLogs[bridge.log].accepted=true;
                 recoveryLogs[bridge.log].reason="accepted_verified_bridge";
@@ -299,10 +337,10 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
 public:
     ReportingMatcher(const StageReporter& report,const std::string& featureReport,
                      const cv::Ptr<AdaptiveSift>& detector,float matchConfidence,float normalConfidence,
-                     float componentConfidence,const cv::Mat& expectedOverlap,bool recover)
+                     float componentConfidence,const cv::Mat& expectedOverlap,bool recover,VerifiedMatchCache* cache)
         :BestOf2NearestMatcher(false,matchConfidence),report_(report),featureReport_(featureReport),
          detector_(detector),normalConfidence_(normalConfidence),componentConfidence_(componentConfidence),
-         expectedOverlap_(expectedOverlap),recover_(recover){}
+         expectedOverlap_(expectedOverlap),recover_(recover),cache_(cache){}
 protected:
     void match(const cv::detail::ImageFeatures& a,const cv::detail::ImageFeatures& b,
                cv::detail::MatchesInfo& info) override {
@@ -321,14 +359,18 @@ protected:
         Mat safe;
         if(mask.empty())safe=Mat::ones(count,count,CV_8U);
         else safe=mask.getMat(ACCESS_READ).clone();
+        const auto baseline=featureView(features,false);
+        bool cacheReused=cache_ && cache_->ready && sameBaseline(baseline,cache_->baseline);
         int requested=0,eligible=0,weak=0;
         std::vector<int> insufficient,connected,connectedBeforeRecovery;
         std::vector<PairLog> pairLogs,recoveryLogs;
         for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
             if(safe.at<uchar>(i,j)!=0)++requested;
         for(int i=0;i<count;++i){
-            if(features[i].descriptors.rows<2 || features[i].keypoints.size()<2){
+            if(baseline[i].descriptors.rows<2 || baseline[i].keypoints.size()<2){
                 safe.row(i).setTo(Scalar::all(0));safe.col(i).setTo(Scalar::all(0));
+            }
+            if(features[i].descriptors.rows<2 || features[i].keypoints.size()<2){
                 ++weak;insufficient.push_back(i);
             }
         }
@@ -341,6 +383,8 @@ protected:
             f<<"{\"candidatePairsBeforeGuard\":"<<requested
              <<",\"candidatePairsAfterGuard\":"<<eligible
              <<",\"insufficientFeatureFrames\":"<<weak
+             <<",\"baselineCacheReused\":"<<(cacheReused?"true":"false")
+             <<",\"expectedConnectionConfidence\":"<<componentConfidence_
              <<",\"normalConnectionConfidence\":"<<normalConfidence_
              <<",\"finalConnectionConfidence\":"<<componentConfidence_
              <<",\"matchingCompleted\":"<<(finished?"true":"false")
@@ -350,6 +394,9 @@ protected:
                 const auto& feature=features[i];
                 f<<"{\"index\":"<<i<<",\"keypoints\":"<<feature.keypoints.size()
                  <<",\"descriptors\":"<<feature.descriptors.rows
+                 <<",\"baselineKeypoints\":"<<baseline[i].keypoints.size()
+                 <<",\"additionalKeypoints\":"<<(feature.keypoints.size()-baseline[i].keypoints.size())
+                 <<",\"denseContrastThreshold\":"<<(feature.keypoints.size()>baseline[i].keypoints.size()?0.01:0.0)
                  <<",\"initialKeypoints\":"<<(i<static_cast<int>(detector_->initialCounts.size())?detector_->initialCounts[i]:-1)
                  <<",\"siftContrastThreshold\":"<<(i<static_cast<int>(detector_->selectedThresholds.size())?detector_->selectedThresholds[i]:-1)
                  <<",\"siftFeatureCap\":"<<(i<static_cast<int>(detector_->selectedCaps.size())?detector_->selectedCaps[i]:-1)
@@ -369,28 +416,42 @@ protected:
             f<<"]}";
         };
         saveFeatures(false);
-        if(weak>0){
-            // Retry the low-feature images with the denser detector, keeping all
-            // other frames for their existing valid matches.
-            std::vector<int> eligibleFrames;
-            for(int i=0;i<count;++i)if(std::find(insufficient.begin(),insufficient.end(),i)==insufficient.end())eligibleFrames.push_back(i);
-            if(!recover_)throw IncompleteComponent(eligibleFrames);
-            std::string missing;
-            for(int i:insufficient){if(!missing.empty())missing+=", ";missing+=std::to_string(i+1);}
-            throw std::runtime_error("Images with too few features after adaptive SIFT (input positions): "+missing+"; no frames may be omitted");
+        if(cacheReused){
+            report_("OpenCV: retaining verified baseline matches");
+            pairs=cache_->pairs;
+        }else{
+            report_("OpenCV: matching "+std::to_string(eligible)+" baseline candidate pairs");
+            UMat eligibleMask;safe.copyTo(eligibleMask);
+            cv::detail::FeaturesMatcher::match(baseline,pairs,eligibleMask);
         }
-        report_("OpenCV: matching "+std::to_string(eligible)+" candidate pairs");
-        UMat eligibleMask;safe.copyTo(eligibleMask);
-        cv::detail::FeaturesMatcher::match(features,pairs,eligibleMask);
-        for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
-            if(safe.at<uchar>(i,j)!=0)pairLogs.push_back(inspect(i,j,pairs[i*count+j],"normal_matcher"));
-        connectedBeforeRecovery=component(features,pairs,normalConfidence_);
+        report_("OpenCV: validating image match geometry");
+        for(int i=0;i<count;++i)for(int j=i+1;j<count;++j){
+            const int k=i*count+j;
+            if(safe.at<uchar>(i,j)==0 && pairs[k].H.empty())continue;
+            auto p=inspect(i,j,pairs[k],cacheReused?"cached_baseline":"normal_matcher");
+            bool valid=false;
+            try{
+                valid=validate(baseline,pairs[k],p);
+                if(valid && !expected(i,j) && p.confidence<=normalConfidence_){
+                    valid=false;p.reason="unexpected_overlap_below_confidence";
+                }
+            }catch(const cv::Exception&){p.reason="baseline_geometry_exception";p.accepted=false;}
+            if(valid){p.accepted=true;p.reason="accepted_verified_baseline";}
+            else{
+                p.accepted=false;
+                // Estimator can access H irrespective of confidence; remove rejected H entirely.
+                pairs[k]=cv::detail::MatchesInfo();
+                pairs[j*count+i]=cv::detail::MatchesInfo();
+            }
+            pairLogs.push_back(p);
+        }
+        if(cache_ && !cacheReused){
+            cache_->baseline=baseline;cache_->pairs=pairs;cache_->ready=true;
+        }
+        connectedBeforeRecovery=component(features,pairs,componentConfidence_);
         connected=connectedBeforeRecovery;
-        if(recover_){
-            auto original=pairs;
-            recoverBridges(features,original,pairs,connected,recoveryLogs);
-            connected=component(features,pairs,componentConfidence_);
-        }
+        if(recover_ && connected.size()!=features.size())
+            recoverBridges(features,pairs,connected,recoveryLogs);
         saveFeatures(true);
         if(connected.size()!=features.size())throw IncompleteComponent(connected);
         report_("OpenCV: all images connected; estimating camera rotations");
@@ -642,7 +703,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         bool retryUsed=false;
         bool groupedUsed=false,groupedFallback=false,groupedEverUsed=false,groupedEverFallback=false;
         int groupedCompleted=0,groupedBestCompleted=0;
-        float matchConfidence=0.3f,normalConfidence=1.0f,componentConfidence=1.0f;
+        VerifiedMatchCache verifiedCache;
+        float matchConfidence=0.3f,normalConfidence=1.0f,componentConfidence=0.4f;
         const auto estimateStart=std::chrono::steady_clock::now();
         int64_t estimateMs=0;
         auto saveReport=[&](int stage,int code,int panoWidth,int panoHeight){
@@ -667,9 +729,10 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         for(int attempt=0;attempt<2;++attempt){
             ++attemptCount;
             retryUsed=attempt>0;
-            matchConfidence=retryUsed?0.25f:0.3f;
-            normalConfidence=retryUsed?0.7f:1.0f;
-            componentConfidence=retryUsed?0.4f:1.0f;
+            // The baseline settings never change on recovery.
+            matchConfidence=0.3f;
+            normalConfidence=1.0f;
+            componentConfidence=0.4f;
             std::vector<uchar> boosted(n,0);
             if(retryUsed){
                 std::rename(featurePath.c_str(),(report.substr(0,report.find_last_of('/'))+"/opencv-features-attempt1.json").c_str());
@@ -680,13 +743,13 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                             if(expectedOverlap.at<uchar>(i,j)!=0)boosted[j]=1;
                     }
                     reportStage("OpenCV: increasing feature density for disconnected images and their expected neighbors");
-                }else reportStage("OpenCV: retrying all overlaps with relaxed matching settings");
+                }else reportStage("OpenCV: retrying camera initialization with verified matches");
             }
             stitcher=Stitcher::create(Stitcher::PANORAMA);
             auto detector=makePtr<AdaptiveSift>(reportStage,boosted);
             stitcher->setFeaturesFinder(detector);
             stitcher->setPanoConfidenceThresh(componentConfidence);
-            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,retryUsed));
+            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,retryUsed,&verifiedCache));
             groupedUsed=false;groupedFallback=false;groupedCompleted=0;
             // If a grouped seed already failed global optimization, use the
             // original OpenCV initialization on retry instead of repeating it.
@@ -727,6 +790,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             throw std::runtime_error("OpenCV could not connect all "+std::to_string(n)+" images. Disconnected input positions: "+missing+"; no partial sphere saved");
         }
         if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status)+"; no partial sphere saved");
+        verifiedCache.baseline.clear();verifiedCache.pairs.clear();
         reportStage("OpenCV: calculating spherical image layout");
         const auto cameras=stitcher->cameras();
         if(cameras.size()!=included.size())throw std::runtime_error("OpenCV camera/component mismatch");
