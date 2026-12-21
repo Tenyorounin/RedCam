@@ -212,6 +212,162 @@ protected:
         report_("OpenCV: all images connected; estimating camera rotations");
     }
 };
+// Hierarchical initialization uses only OpenCV feature matches and camera
+// estimators. Every original image is retained for the final joint solve.
+class GroupedEstimator : public cv::detail::Estimator {
+    using Features = std::vector<cv::detail::ImageFeatures>;
+    using Matches = std::vector<cv::detail::MatchesInfo>;
+    using Cameras = std::vector<cv::detail::CameraParams>;
+    StageReporter report_;
+    std::vector<int> targetIds_;
+    float confidence_;
+    int localIterations_;
+    bool &used_, &fallback_;
+    int &completed_;
+    bool reliable(const cv::detail::MatchesInfo& m) const {
+        return !m.H.empty() && m.num_inliers>=4 && m.confidence>confidence_;
+    }
+    bool subset(const Features& features,const Matches& pairs,const std::vector<int>& ids,
+                Features& local,Matches& links) const {
+        const size_t total=features.size(),count=ids.size();
+        if(count<2 || pairs.size()!=total*total)return false;
+        local.clear();
+        links.assign(count*count,cv::detail::MatchesInfo());
+        for(size_t i=0;i<count;++i){
+            local.push_back(features[ids[i]]);
+            local.back().img_idx=static_cast<int>(i);
+            for(size_t j=0;j<count;++j){
+                if(i==j)continue;
+                const auto& original=pairs[ids[i]*total+ids[j]];
+                if(!reliable(original))continue;
+                auto& link=links[i*count+j];
+                link=original;
+                link.src_img_idx=static_cast<int>(i);
+                link.dst_img_idx=static_cast<int>(j);
+            }
+        }
+        auto f=local;
+        auto m=links;
+        return cv::detail::leaveBiggestComponent(f,m,confidence_).size()==count;
+    }
+    bool solve(const Features& local,const Matches& links,Cameras& solved) const {
+        cv::detail::HomographyBasedEstimator estimator;
+        if(!estimator(local,links,solved) || solved.size()!=local.size())return false;
+        for(auto& camera:solved)camera.R.convertTo(camera.R,CV_32F);
+        cv::detail::BundleAdjusterRay adjuster;
+        adjuster.setConfThresh(confidence_);
+        adjuster.setTermCriteria(cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,localIterations_,1e-6));
+        if(!adjuster(local,links,solved))return false;
+        for(const auto& camera:solved)
+            if(!std::isfinite(camera.focal) || camera.focal<=0 ||
+               camera.R.rows!=3 || camera.R.cols!=3 || !cv::checkRange(camera.R))return false;
+        return true;
+    }
+    bool attach(const Features& features,const Matches& pairs,const std::vector<int>& fresh,
+                const std::vector<int>& anchors,Cameras& global,const std::string& name) {
+        report_("OpenCV: aligning "+name+" ("+std::to_string(fresh.size())+" new frames)");
+        // Select the strongest shared original photographs. Add more anchors
+        // only if necessary for connectivity; never remove a new frame.
+        const size_t total=features.size();
+        std::vector<std::pair<double,int>> ranked;
+        for(int a:anchors){
+            double strength=0;
+            for(int b:fresh){
+                const auto& link=pairs[a*total+b];
+                if(reliable(link))strength+=link.num_inliers*link.confidence;
+            }
+            if(strength>0)ranked.emplace_back(strength,a);
+        }
+        std::sort(ranked.begin(),ranked.end(),[](const std::pair<double,int>& a,const std::pair<double,int>& b){return a.first>b.first;});
+        if(ranked.empty())return false;
+        std::vector<int> ids=fresh;
+        Features local;
+        Matches links;
+        bool connected=false;
+        for(size_t i=0;i<ranked.size();++i){
+            ids.push_back(ranked[i].second);
+            if(i+1>=std::min<size_t>(3,ranked.size()) && subset(features,pairs,ids,local,links)){
+                connected=true;break;
+            }
+        }
+        if(!connected)return false;
+        Cameras solved;
+        if(!solve(local,links,solved))return false;
+        // Both solutions have arbitrary world coordinate origins. Shared
+        // anchor rotations define the frame change; project their average to
+        // the nearest proper rotation with OpenCV SVD. No sensor pose input.
+        cv::Mat sum=cv::Mat::zeros(3,3,CV_32F);
+        for(size_t i=fresh.size();i<ids.size();++i){
+            cv::Mat alignment=global[ids[i]].R * solved[i].R.t();
+            sum+=alignment;
+        }
+        cv::SVD svd(sum,cv::SVD::FULL_UV);
+        cv::Mat rotation=svd.u*svd.vt;
+        if(cv::determinant(rotation)<0){
+            cv::Mat last=svd.u.col(2);
+            last*=-1;
+            rotation=svd.u*svd.vt;
+        }
+        if(!cv::checkRange(rotation))return false;
+        for(size_t i=0;i<fresh.size();++i){
+            cv::Mat aligned=rotation*solved[i].R;
+            global[fresh[i]]=solved[i];
+            global[fresh[i]].R=aligned;
+        }
+        ++completed_;
+        report_("OpenCV: "+name+" aligned using "+std::to_string(ids.size()-fresh.size())+" shared anchors");
+        return true;
+    }
+    bool grouped(const Features& features,const Matches& pairs,Cameras& cameras) {
+        if(features.size()!=28 || targetIds_.size()!=features.size() || pairs.size()!=features.size()*features.size())return false;
+        std::vector<int> middle,upper,lower,ceiling,floor;
+        for(size_t i=0;i<targetIds_.size();++i){
+            int id=targetIds_[i];
+            if(id==0)floor.push_back(i);
+            else if(id>=1 && id<=8)lower.push_back(i);
+            else if(id>=9 && id<=18)middle.push_back(i);
+            else if(id>=19 && id<=26)upper.push_back(i);
+            else if(id==27)ceiling.push_back(i);
+            else return false;
+        }
+        if(middle.size()!=10 || upper.size()!=8 || lower.size()!=8 || ceiling.size()!=1 || floor.size()!=1)return false;
+        report_("OpenCV: solving middle ring (10 frames)");
+        Features local;
+        Matches links;
+        Cameras solved;
+        if(!subset(features,pairs,middle,local,links) || !solve(local,links,solved))return false;
+        cameras.assign(features.size(),cv::detail::CameraParams());
+        for(size_t i=0;i<middle.size();++i)cameras[middle[i]]=solved[i];
+        ++completed_;
+        report_("OpenCV: middle ring aligned");
+        if(!attach(features,pairs,upper,middle,cameras,"upper ring"))return false;
+        if(!attach(features,pairs,lower,middle,cameras,"lower ring"))return false;
+        if(!attach(features,pairs,ceiling,upper,cameras,"ceiling"))return false;
+        if(!attach(features,pairs,floor,lower,cameras,"floor"))return false;
+        report_("OpenCV: all five sections aligned; refining all 28 original cameras");
+        return true;
+    }
+public:
+    GroupedEstimator(const StageReporter& report,std::vector<int> targetIds,float confidence,int maxIterations,
+                     bool& used,bool& fallback,int& completed)
+        :report_(report),targetIds_(std::move(targetIds)),confidence_(confidence),
+         localIterations_(maxIterations>0?std::min(25,maxIterations):25),used_(used),fallback_(fallback),completed_(completed){}
+protected:
+    bool estimate(const Features& features,const Matches& pairs,Cameras& cameras) override {
+        try{
+            if(grouped(features,pairs,cameras)){used_=true;return true;}
+        }catch(const cv::Exception&){
+            // Failure to initialize one group is not permission to omit it.
+            // Reuse the identical full match graph with the standard estimator.
+        }
+        fallback_=true;
+        report_("OpenCV: grouped initialization incomplete; using full-image camera solve");
+        cameras.clear();
+        cv::detail::HomographyBasedEstimator estimator;
+        return estimator(features,pairs,cameras);
+    }
+};
+
 class ReportingBundleAdjuster : public cv::detail::BundleAdjusterRay {
     StageReporter report_;
 public:
@@ -230,7 +386,7 @@ protected:
 };
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jint maxIterations,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jintArray groupTargets,jint maxIterations,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -266,7 +422,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(scale<1.0)resize(image,image,Size(),scale,scale,INTER_AREA);
             images.push_back(image);
         }
-        // Preserve the normal masked solve first. Retry only if OpenCV cannot
+        // Use the selected matching mode first. Retry only if OpenCV cannot
         // connect every frame, using unrestricted candidates and slightly
         // more permissive native matching parameters.
         UMat candidateMask;
@@ -277,11 +433,24 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(env->ExceptionCheck())return;
             mask.copyTo(candidateMask);
         }
+        std::vector<int> groupIds;
+        if(groupTargets!=nullptr && env->GetArrayLength(groupTargets)>0){
+            if(n!=28 || env->GetArrayLength(groupTargets)!=n)throw std::runtime_error("Invalid grouped target layout");
+            std::vector<jint> ids(n);
+            env->GetIntArrayRegion(groupTargets,0,n,ids.data());
+            if(env->ExceptionCheck())return;
+            groupIds.assign(ids.begin(),ids.end());
+            auto sorted=groupIds;
+            std::sort(sorted.begin(),sorted.end());
+            for(int i=0;i<n;++i)if(sorted[i]!=i)throw std::runtime_error("Invalid grouped target IDs");
+        }
         Ptr<Stitcher> stitcher;
         Stitcher::Status status=Stitcher::ERR_NEED_MORE_IMGS;
         std::vector<int> included;
         int attemptCount=0;
         bool retryUsed=false;
+        bool groupedUsed=false,groupedFallback=false,groupedEverUsed=false,groupedEverFallback=false;
+        int groupedCompleted=0,groupedBestCompleted=0;
         float matchConfidence=0.3f,componentConfidence=1.0f;
         const auto estimateStart=std::chrono::steady_clock::now();
         int64_t estimateMs=0;
@@ -295,7 +464,13 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"retryUsed\":"<<(retryUsed?"true":"false")
              <<",\"finalMatchingMaskApplied\":"<<((!retryUsed&&!candidateMask.empty())?"true":"false")
              <<",\"matchConfidence\":"<<matchConfidence
-             <<",\"componentConfidence\":"<<componentConfidence<<"}";
+             <<",\"componentConfidence\":"<<componentConfidence
+             <<",\"groupedRequested\":"<<(!groupIds.empty()?"true":"false")
+             <<",\"groupedApplied\":"<<(groupedUsed?"true":"false")
+             <<",\"groupedEverApplied\":"<<(groupedEverUsed?"true":"false")
+             <<",\"groupedFallback\":"<<((groupedFallback||groupedEverFallback)?"true":"false")
+             <<",\"groupedSectionsCompleted\":"<<groupedCompleted
+             <<",\"groupedBestSectionsCompleted\":"<<groupedBestCompleted<<"}";
         };
         for(int attempt=0;attempt<2;++attempt){
             ++attemptCount;
@@ -311,6 +486,16 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             stitcher->setFeaturesFinder(detector);
             stitcher->setPanoConfidenceThresh(componentConfidence);
             stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,componentConfidence));
+            groupedUsed=false;groupedFallback=false;groupedCompleted=0;
+            // If a grouped seed already failed global optimization, use the
+            // original OpenCV initialization on retry instead of repeating it.
+            if(!groupIds.empty() && !(retryUsed && groupedEverUsed)){
+                stitcher->setEstimator(makePtr<GroupedEstimator>(reportStage,groupIds,componentConfidence,maxIterations,
+                                                               groupedUsed,groupedFallback,groupedCompleted));
+            }else if(!groupIds.empty()){
+                groupedFallback=true;
+                reportStage("OpenCV: retrying with standard full-image camera initialization");
+            }
             stitcher->setBundleAdjuster(makePtr<ReportingBundleAdjuster>(reportStage,maxIterations));
             stitcher->setRegistrationResol(-1);
             stitcher->setCompositingResol(-1);
@@ -325,6 +510,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 included=e.included;
                 status=Stitcher::ERR_NEED_MORE_IMGS;
             }
+            groupedEverUsed=groupedEverUsed||groupedUsed;
+            groupedEverFallback=groupedEverFallback||groupedFallback;
+            groupedBestCompleted=std::max(groupedBestCompleted,groupedCompleted);
             estimateMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-estimateStart).count();
             saveReport(1,static_cast<int>(status),0,0);
             if(status==Stitcher::OK && included.size()==static_cast<size_t>(n))break;

@@ -23,10 +23,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var options=SphereStitcher.Options()
     private fun devPanel(){
         if(options.openCvOnly){
-            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Use predefined target matching mask","Limit OpenCV camera solve (full sets)")
-            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.targetMatchingMask,options.boundedOpenCvSolve)
+            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit matching to predefined overlapping targets","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)")
+            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.targetMatchingMask,options.boundedOpenCvSolve,options.groupedOpenCv)
             android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV • OpenCV only").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
-                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=checked[3],boundedOpenCvSolve=checked[4])}
+                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=checked[3],boundedOpenCvSolve=checked[4],groupedOpenCv=checked[5])}
                 .setNegativeButton("Cancel",null).show()
             return
         }

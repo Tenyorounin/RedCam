@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=true,val boundedOpenCvSolve:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=false,val boundedOpenCvSolve:Boolean=true,val groupedOpenCv:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -864,14 +864,19 @@ object SphereStitcher {
         0xe340600,0xc681e00,0x8d83c00,0x9b07800,0xb60e000,0xec3c000,0xd8f8000,0xb1f0200, // upper ring: 19–26
         0x7f80000 // ceiling: 27
     )
-    private fun targetMatchingMask(files:List<File>):ByteArray {
+    private fun completeTargetIds(files:List<File>):IntArray {
         val ids=files.map{file->
             val name=file.nameWithoutExtension
-            if(!name.startsWith("frame-"))return ByteArray(0)
-            name.removePrefix("frame-").toIntOrNull() ?: return ByteArray(0)
+            if(!name.startsWith("frame-"))return IntArray(0)
+            name.removePrefix("frame-").toIntOrNull() ?: return IntArray(0)
         }
         // Do not assume older/incomplete datasets have this exact target layout.
-        if(ids.size!=28 || ids.toSet()!=(0..27).toSet())return ByteArray(0)
+        if(ids.size!=28 || ids.toSet()!=(0..27).toSet())return IntArray(0)
+        return ids.toIntArray()
+    }
+    private fun targetMatchingMask(files:List<File>):ByteArray {
+        val ids=completeTargetIds(files)
+        if(ids.isEmpty())return ByteArray(0)
         return ByteArray(ids.size*ids.size){k->
             val a=ids[k/ids.size];val b=ids[k%ids.size]
             if((targetOverlapMasks[a] and (1 shl b))!=0) 1.toByte() else 0.toByte()
@@ -891,19 +896,23 @@ object SphereStitcher {
         try{
             require(files.size>=2){"OpenCV needs at least two frames"}
             val mask=if(options.targetMatchingMask)targetMatchingMask(files) else ByteArray(0)
+            val groupTargets=if(options.groupedOpenCv)completeTargetIds(files) else IntArray(0)
+            report.put("groupedRequested",options.groupedOpenCv)
+                .put("groupedEligible",groupTargets.isNotEmpty())
+                .put("groupedReason",if(groupTargets.isNotEmpty())"complete 28-target layout" else if(!options.groupedOpenCv)"disabled in DEV" else "unrecognized or incomplete target layout")
             val allPairs=files.size*(files.size-1)/2
             val maskedPairs=if(mask.isEmpty())allPairs else mask.count{it.toInt()!=0}/2
             report.put("matchingMaskRequested",options.targetMatchingMask)
                 .put("matchingMaskApplied",mask.isNotEmpty())
                 .put("candidatePairs",maskedPairs).put("unrestrictedPairs",allPairs)
-                .put("matchingMaskReason",if(mask.isNotEmpty())"fixed 28-target overlap lookup" else if(!options.targetMatchingMask)"disabled in DEV" else "unrecognized or incomplete target layout")
+                .put("matchingMaskReason",if(mask.isNotEmpty())"fixed 28-target overlap lookup" else if(!options.targetMatchingMask)"unrestricted matching" else "unrecognized or incomplete target layout")
             progress("OpenCV: matching ${files.size} frames ($maskedPairs candidate pairs)")
             // Preserve the successful partial-set behavior; test a bounded OpenCV
             // optimizer on the full set. DEV can restore OpenCV's stock criteria.
             val maxIterations=if(options.boundedOpenCvSolve && files.size>=28)100 else 0
             report.put("bundleAdjustmentMaxIterations",if(maxIterations>0)maxIterations else 1000)
             report.put("bundleAdjustmentBounded",maxIterations>0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,maxIterations,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,groupTargets,maxIterations,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
