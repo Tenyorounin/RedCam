@@ -716,7 +716,7 @@ protected:
 };
 class PoleSafeWarperCreator : public cv::WarperCreator {
 public:
-    cv::Ptr<cv::detail::RotationWarper> create(float scale) override {
+    cv::Ptr<cv::detail::RotationWarper> create(float scale) const override {
         return cv::makePtr<PoleSafeWarper>(scale);
     }
 };
