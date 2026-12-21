@@ -883,8 +883,10 @@ object SphereStitcher {
         nativeReport.delete()
         val featureReport=File(diagnostics,"opencv-features.json")
         featureReport.delete()
+        val firstAttemptReport=File(diagnostics,"opencv-features-attempt1.json")
+        firstAttemptReport.delete()
         val report=JSONObject().put("engine","OpenCV-only").put("customCorrectionsEnabled",false)
-            .put("frames",files.size).put("outputWidth",width).put("outputHeight",height)
+            .put("frames",files.size).put("outputWidth",width).put("outputHeight",height).put("requireAllFrames",true)
         val started=android.os.SystemClock.elapsedRealtime()
         try{
             require(files.size>=2){"OpenCV needs at least two frames"}
@@ -904,6 +906,7 @@ object SphereStitcher {
             SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,maxIterations,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
+            check(used.length()==files.size){"OpenCV did not connect all captured images"}
             writeSphereMetadata(out,width,height,used.length())
             report.put("status","success")
             progress("OpenCV used ${used.length()}/${files.size} frames")
@@ -929,7 +932,7 @@ object SphereStitcher {
             report.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
             android.util.Log.i("UltraToneSphere",report.toString())
             if(options.diagnostics)File(diagnostics,"report.json").writeText(report.toString(2))
-            else {nativeReport.delete();featureReport.delete();File(diagnostics,"opencv-stages.txt").delete();diagnostics.delete()}
+            else {nativeReport.delete();featureReport.delete();firstAttemptReport.delete();File(diagnostics,"opencv-stages.txt").delete();diagnostics.delete()}
         }
     }
     private fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int){

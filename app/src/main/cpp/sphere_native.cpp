@@ -46,18 +46,87 @@ try{
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <cstdio>
+#include <utility>
+#include <opencv2/stitching/detail/motion_estimators.hpp>
 
 
 // These wrappers only report stages while preserving OpenCV's native algorithms.
 using StageReporter = std::function<void(const std::string&)>;
+
+// Use the same OpenCV SIFT descriptors; only increase detector sensitivity on
+// low-feature images. No pose input, image correction or invented features.
+class AdaptiveSift : public cv::Feature2D {
+    StageReporter report_;
+    std::vector<cv::Ptr<cv::SIFT>> detectors_;
+    std::vector<double> thresholds_{0.04,0.01,0.003,0.0005};
+public:
+    std::vector<int> initialCounts;
+    std::vector<double> selectedThresholds;
+    explicit AdaptiveSift(const StageReporter& report):report_(report){
+        for(double threshold:thresholds_)
+            detectors_.push_back(cv::SIFT::create(2000,3,threshold,10.0,1.6));
+    }
+    int descriptorSize() const override{return detectors_[0]->descriptorSize();}
+    int descriptorType() const override{return detectors_[0]->descriptorType();}
+    int defaultNorm() const override{return detectors_[0]->defaultNorm();}
+    bool empty() const override{return false;}
+    void detectAndCompute(cv::InputArray image,cv::InputArray mask,
+                          std::vector<cv::KeyPoint>& keypoints,cv::OutputArray descriptors,
+                          bool useProvidedKeypoints=false) override {
+        if(image.empty()){
+            keypoints.clear();
+            if(descriptors.needed())descriptors.release();
+            return;
+        }
+        if(!useProvidedKeypoints){
+            detectors_[0]->detect(image,keypoints,mask);
+            const int initial=static_cast<int>(keypoints.size());
+            size_t chosen=0;
+            // A few points are insufficient for reliable homographies. Stop
+            // at the first adequate sensitivity; keep the largest valid set.
+            constexpr size_t targetFeatures=120;
+            if(keypoints.size()<targetFeatures){
+                for(size_t i=1;i<detectors_.size();++i){
+                    std::vector<cv::KeyPoint> candidate;
+                    detectors_[i]->detect(image,candidate,mask);
+                    if(candidate.size()>keypoints.size()){
+                        keypoints.swap(candidate);
+                        chosen=i;
+                    }
+                    if(keypoints.size()>=targetFeatures)break;
+                }
+            }
+            initialCounts.push_back(initial);
+            selectedThresholds.push_back(thresholds_[chosen]);
+            if(chosen>0)report_("OpenCV: recovering features in image "+std::to_string(initialCounts.size())+
+                                " ("+std::to_string(initial)+" to "+std::to_string(keypoints.size())+")");
+        }
+        if(descriptors.needed()){
+            if(keypoints.empty())descriptors.release();
+            else detectors_[0]->compute(image,keypoints,descriptors);
+        }
+    }
+};
+class IncompleteComponent : public std::runtime_error {
+public:
+    std::vector<int> included;
+    explicit IncompleteComponent(std::vector<int> component)
+        :std::runtime_error("OpenCV matching graph does not connect every image"),included(std::move(component)){}
+};
+
 class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     StageReporter report_;
     std::string featureReport_;
+    cv::Ptr<AdaptiveSift> detector_;
+    float componentConfidence_;
     std::mutex failuresMutex_;
     std::vector<std::pair<int,int>> rejectedKnnPairs_;
 public:
-    ReportingMatcher(const StageReporter& report,const std::string& featureReport)
-        :BestOf2NearestMatcher(false),report_(report),featureReport_(featureReport){}
+    ReportingMatcher(const StageReporter& report,const std::string& featureReport,
+                     const cv::Ptr<AdaptiveSift>& detector,float matchConfidence,float componentConfidence)
+        :BestOf2NearestMatcher(false,matchConfidence),report_(report),featureReport_(featureReport),
+         detector_(detector),componentConfidence_(componentConfidence){}
 protected:
     // OpenCV requests two nearest neighbours in both directions.
     void match(const cv::detail::ImageFeatures& a,const cv::detail::ImageFeatures& b,
@@ -81,6 +150,8 @@ protected:
         if(mask.empty())safe=Mat::ones(count,count,CV_8U);
         else safe=mask.getMat(ACCESS_READ).clone();
         int requested=0,eligible=0,weak=0;
+        std::vector<int> insufficient;
+        std::vector<int> connected;
         for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
             if(safe.at<uchar>(i,j)!=0)++requested;
         for(int i=0;i<count;++i){
@@ -88,6 +159,7 @@ protected:
                 safe.row(i).setTo(Scalar::all(0));
                 safe.col(i).setTo(Scalar::all(0));
                 ++weak;
+                insufficient.push_back(i);
             }
         }
         for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
@@ -106,9 +178,13 @@ protected:
                 const auto& feature=features[i];
                 f<<"{\"index\":"<<i<<",\"keypoints\":"<<feature.keypoints.size()
                  <<",\"descriptors\":"<<feature.descriptors.rows
+                 <<",\"initialKeypoints\":"<<(i<static_cast<int>(detector_->initialCounts.size())?detector_->initialCounts[i]:-1)
+                 <<",\"siftContrastThreshold\":"<<(i<static_cast<int>(detector_->selectedThresholds.size())?detector_->selectedThresholds[i]:-1)
                  <<",\"insufficientFeatures\":"
                  <<((feature.descriptors.rows<2 || feature.keypoints.size()<2)?"true":"false")<<"}";
             }
+            f<<"],\"connectedBeforeOptimization\":[";
+            for(size_t i=0;i<connected.size();++i){if(i)f<<",";f<<connected[i];}
             f<<"],\"rejectedKnnPairs\":[";
             for(size_t i=0;i<rejectedKnnPairs_.size();++i){
                 if(i)f<<",";
@@ -117,12 +193,23 @@ protected:
             f<<"]}";
         };
         saveFeatures(false);
-        report_("OpenCV: matching "+std::to_string(eligible)+" pairs; "+std::to_string(weak)+" low-feature frames");
+        if(weak>0){
+            std::string missing;
+            for(int i:insufficient){if(!missing.empty())missing+=", ";missing+=std::to_string(i+1);}
+            throw std::runtime_error("Images with too few features after adaptive SIFT (input positions): "+missing+"; no frames may be omitted");
+        }
+        report_("OpenCV: matching "+std::to_string(eligible)+" candidate pairs");
         UMat eligibleMask;
         safe.copyTo(eligibleMask);
         cv::detail::FeaturesMatcher::match(features,pairs,eligibleMask);
+        // Ask OpenCV whether every input belongs to the same match graph.
+        // Copies preserve the actual features and matches used by the stitcher.
+        auto featureCopy=features;
+        auto pairCopy=pairs;
+        connected=cv::detail::leaveBiggestComponent(featureCopy,pairCopy,componentConfidence_);
         saveFeatures(true);
-        report_("OpenCV: estimating camera rotations");
+        if(connected.size()!=features.size())throw IncompleteComponent(connected);
+        report_("OpenCV: all images connected; estimating camera rotations");
     }
 };
 class ReportingBundleAdjuster : public cv::detail::BundleAdjusterRay {
@@ -179,42 +266,78 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(scale<1.0)resize(image,image,Size(),scale,scale,INTER_AREA);
             images.push_back(image);
         }
-        auto stitcher=Stitcher::create(Stitcher::PANORAMA);
-        // Only standard OpenCV features, matching, bundle adjustment, wave correction,
-        // spherical warping, exposure compensation, seams and blending.
-        stitcher->setFeaturesFinder(SIFT::create(2000));
-        stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath));
-        stitcher->setBundleAdjuster(makePtr<ReportingBundleAdjuster>(reportStage,maxIterations));
-        stitcher->setRegistrationResol(-1);
-        stitcher->setCompositingResol(-1);
-        stitcher->setWarper(makePtr<cv::SphericalWarper>());
-        // Limit candidate image pairs only. OpenCV still performs the feature
-        // matching, camera solve and composition exactly as in the baseline.
+        // Preserve the normal masked solve first. Retry only if OpenCV cannot
+        // connect every frame, using unrestricted candidates and slightly
+        // more permissive native matching parameters.
+        UMat candidateMask;
         if(matchingMask!=nullptr && env->GetArrayLength(matchingMask)>0) {
             if(env->GetArrayLength(matchingMask)!=n*n)throw std::runtime_error("Invalid matching mask size");
             Mat mask(n,n,CV_8U);
             env->GetByteArrayRegion(matchingMask,0,n*n,reinterpret_cast<jbyte*>(mask.ptr<uchar>()));
             if(env->ExceptionCheck())return;
-            UMat candidateMask;
             mask.copyTo(candidateMask);
-            stitcher->setMatchingMask(candidateMask);
         }
-        reportStage("OpenCV: detecting image features");
+        Ptr<Stitcher> stitcher;
+        Stitcher::Status status=Stitcher::ERR_NEED_MORE_IMGS;
+        std::vector<int> included;
+        int attemptCount=0;
+        bool retryUsed=false;
+        float matchConfidence=0.3f,componentConfidence=1.0f;
         const auto estimateStart=std::chrono::steady_clock::now();
-        const auto status=stitcher->estimateTransform(images);
-        const auto estimateMs=std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now()-estimateStart).count();
-        const auto included=stitcher->component();
+        int64_t estimateMs=0;
         auto saveReport=[&](int stage,int code,int panoWidth,int panoHeight){
             std::ofstream f(report);
             f<<"{\"opencvVersion\":\""<<CV_VERSION<<"\",\"stage\":"<<stage
              <<",\"statusCode\":"<<code<<",\"included\":[";
             for(size_t i=0;i<included.size();++i){if(i)f<<",";f<<included[i];}
-            f<<"],\"nativeWidth\":"<<panoWidth<<",\"nativeHeight\":"<<panoHeight<<",\"estimateTransformMs\":"<<estimateMs<<"}";
+            f<<"],\"nativeWidth\":"<<panoWidth<<",\"nativeHeight\":"<<panoHeight
+             <<",\"estimateTransformMs\":"<<estimateMs<<",\"attemptCount\":"<<attemptCount
+             <<",\"retryUsed\":"<<(retryUsed?"true":"false")
+             <<",\"finalMatchingMaskApplied\":"<<((!retryUsed&&!candidateMask.empty())?"true":"false")
+             <<",\"matchConfidence\":"<<matchConfidence
+             <<",\"componentConfidence\":"<<componentConfidence<<"}";
         };
-        saveReport(1,static_cast<int>(status),0,0);
-        if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status));
-        if(included.size()<2)throw std::runtime_error("No connected panorama component");
+        for(int attempt=0;attempt<2;++attempt){
+            ++attemptCount;
+            retryUsed=attempt>0;
+            matchConfidence=retryUsed?0.25f:0.3f;
+            componentConfidence=retryUsed?0.7f:1.0f;
+            if(retryUsed){
+                std::rename(featurePath.c_str(),(report.substr(0,report.find_last_of('/'))+"/opencv-features-attempt1.json").c_str());
+                reportStage("OpenCV: retrying all overlaps with relaxed matching settings");
+            }
+            stitcher=Stitcher::create(Stitcher::PANORAMA);
+            auto detector=makePtr<AdaptiveSift>(reportStage);
+            stitcher->setFeaturesFinder(detector);
+            stitcher->setPanoConfidenceThresh(componentConfidence);
+            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,componentConfidence));
+            stitcher->setBundleAdjuster(makePtr<ReportingBundleAdjuster>(reportStage,maxIterations));
+            stitcher->setRegistrationResol(-1);
+            stitcher->setCompositingResol(-1);
+            stitcher->setWarper(makePtr<cv::SphericalWarper>());
+            if(!retryUsed && !candidateMask.empty())stitcher->setMatchingMask(candidateMask);
+            reportStage("OpenCV: detecting image features (attempt "+std::to_string(attemptCount)+")");
+            included.clear();
+            try{
+                status=stitcher->estimateTransform(images);
+                included=stitcher->component();
+            }catch(const IncompleteComponent& e){
+                included=e.included;
+                status=Stitcher::ERR_NEED_MORE_IMGS;
+            }
+            estimateMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-estimateStart).count();
+            saveReport(1,static_cast<int>(status),0,0);
+            if(status==Stitcher::OK && included.size()==static_cast<size_t>(n))break;
+        }
+        if(included.size()!=static_cast<size_t>(n)){
+            std::string missing;
+            for(int i=0;i<n;++i)if(std::find(included.begin(),included.end(),i)==included.end()){
+                if(!missing.empty())missing+=", ";
+                missing+=std::to_string(i+1);
+            }
+            throw std::runtime_error("OpenCV could not connect all "+std::to_string(n)+" images. Disconnected input positions: "+missing+"; no partial sphere saved");
+        }
+        if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status)+"; no partial sphere saved");
         reportStage("OpenCV: calculating spherical image layout");
         const auto cameras=stitcher->cameras();
         if(cameras.size()!=included.size())throw std::runtime_error("OpenCV camera/component mismatch");
