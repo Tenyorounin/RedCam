@@ -1,0 +1,171 @@
+// Bounded spherical compositor. Render exactly one output-sized canvas,
+// directly from calibrated original source pixels. No pairwise graph-cut
+// graphs, full-width warped frame stacks, or native-resolution pyramids.
+#pragma once
+namespace sphere_render {
+using namespace cv;
+struct Frame {
+    const Mat* image=nullptr;
+    Matx33f projection=Matx33f::eye();
+    float invW=0,invH=0;
+    bool ground=false;
+};
+static std::vector<Frame> makeFrames(const std::vector<Mat>& images,
+        const std::vector<detail::CameraParams>& cameras,const std::vector<int>& included,
+        const std::vector<ground::Placement>& placement,bool applyGround){
+    std::vector<Frame> frames;frames.reserve(cameras.size());
+    for(size_t i=0;i<cameras.size();++i){
+        const int source=included[i];Frame f;f.image=&images[source];
+        f.invW=1.f/std::max(1,f.image->cols-1);f.invH=1.f/std::max(1,f.image->rows-1);
+        Matx33d P;
+        f.ground=applyGround&&placement[source].active;
+        if(f.ground){
+            // A point on the common ground plane is [X/Y,Z/Y,1].
+            // Recover source pixels directly from its projective placement.
+            P=placement[source].sourceToWorld.inv()*Matx33d(1,0,0,0,0,1,0,1,0);
+        }else P=ground::mat33(cameras[i].K())*ground::mat33(cameras[i].R).t();
+        for(int j=0;j<9;++j)f.projection.val[j]=static_cast<float>(P.val[j]);
+        frames.push_back(f);
+    }
+    return frames;
+}
+struct Rays {
+    std::vector<float> sinX,cosX,sinY,cosY;
+    Rays(int width,int height):sinX(width),cosX(width),sinY(height),cosY(height){
+        for(int x=0;x<width;++x){
+            double u=(x+.5)*2.*CV_PI/width-CV_PI;
+            sinX[x]=static_cast<float>(std::sin(u));cosX[x]=static_cast<float>(std::cos(u));
+        }
+        for(int y=0;y<height;++y){
+            double v=(y+.5)*CV_PI/height;
+            sinY[y]=static_cast<float>(std::sin(v));cosY[y]=static_cast<float>(-std::cos(v));
+        }
+    }
+    Vec3f ray(int x,int y)const{return Vec3f(sinX[x]*sinY[y],cosY[y],cosX[x]*sinY[y]);}
+};
+struct Sample {int index=-1;float x=0,y=0,score=-1;};
+inline bool project(const Frame& f,const Vec3f& ray,float& x,float& y,float& score){
+    if(f.ground&&ray[1]<=1e-5f)return false;
+    const auto h=f.projection*ray;
+    if(h[2]<=1e-7f||!std::isfinite(h[2]))return false;
+    // Test homogeneous coordinates before division for rays outside the lens.
+    if(h[0]<0||h[1]<0||h[0]>h[2]*(f.image->cols-1)||h[1]>h[2]*(f.image->rows-1))return false;
+    const float z=1.f/h[2];x=h[0]*z;y=h[1]*z;
+    if(!std::isfinite(x)||!std::isfinite(y))return false;
+    const float u=x*f.invW,v=y*f.invH;
+    score=std::min(std::min(u,1.f-u),std::min(v,1.f-v));
+    // In the steep ground region, prefer an independently verified,
+    // perspective-correct source over an equally usable rotation-only one.
+    if(f.ground)score+=.025f*std::max(0.f,std::min(1.f,(ray[1]-.35f)*3.f));
+    return true;
+}
+inline void bestTwo(const std::vector<Frame>& frames,const Vec3f& ray,Sample& first,Sample& second,int* counts=nullptr){
+    first=Sample();second=Sample();
+    for(int i=0;i<static_cast<int>(frames.size());++i){
+        float x,y,score;if(!project(frames[i],ray,x,y,score))continue;
+        if(counts)++counts[i];
+        if(score>first.score){second=first;first={i,x,y,score};}
+        else if(score>second.score)second={i,x,y,score};
+    }
+}
+inline Vec3f color(const Frame& frame,const Sample& p){
+    const Mat& img=*frame.image;
+    const int x=std::max(0,std::min(img.cols-1,static_cast<int>(p.x)));
+    const int y=std::max(0,std::min(img.rows-1,static_cast<int>(p.y)));
+    const int nx=std::min(img.cols-1,x+1),ny=std::min(img.rows-1,y+1);
+    const float fx=std::max(0.f,std::min(1.f,p.x-x)),fy=std::max(0.f,std::min(1.f,p.y-y));
+    const auto a=img.ptr<Vec3b>(y),b=img.ptr<Vec3b>(ny);
+    Vec3f out;
+    for(int c=0;c<3;++c)out[c]=(1-fy)*((1-fx)*a[x][c]+fx*a[nx][c])+fy*((1-fx)*b[x][c]+fx*b[nx][c]);
+    return out;
+}
+inline float luminance(const Vec3f& x){return .114f*x[0]+.587f*x[1]+.299f*x[2];}
+static Mat coverage(const std::vector<Frame>& frames,int width){
+    Mat mask(width/2,width,CV_8U,Scalar(0));Rays rays(width,mask.rows);
+    parallel_for_(Range(0,mask.rows),[&](const Range& r){
+        for(int y=r.start;y<r.end;++y){auto* out=mask.ptr<uchar>(y);
+            for(int x=0;x<width;++x){
+                const auto v=rays.ray(x,y);float a,b,score;
+                for(const auto& f:frames)if(project(f,v,a,b,score)){out[x]=255;break;}
+            }
+        }
+    });return mask;
+}
+static std::vector<float> exposure(const std::vector<Frame>& frames){
+    // Small, fixed spherical sample grid. Estimate robust relative brightness
+    // only from genuine overlapping midtone pixels. Ignore major disagreement
+    // (people, shadows, parallax). One scalar per original photograph.
+    const int n=static_cast<int>(frames.size()),w=256,h=128;
+    Rays rays(w,h);std::vector<std::vector<float>> differences(n*n);
+    std::vector<Sample> samples(n);
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        Vec3f ray=rays.ray(x,y);int count=0;std::vector<float> values(n,0);
+        for(int i=0;i<n;++i){
+            float sx,sy,score;if(!project(frames[i],ray,sx,sy,score)||score<.04f)continue;
+            Sample v{i,sx,sy,score};float l=luminance(color(frames[i],v));
+            if(l>=28.f&&l<=228.f){samples[count++]=v;values[i]=l;}
+        }
+        for(int a=0;a<count;++a)for(int b=a+1;b<count;++b){
+            int i=samples[a].index,j=samples[b].index;
+            float u=std::log(values[j]/values[i]);if(std::abs(u)<.35f)differences[i*n+j].push_back(u);
+        }
+    }
+    Mat A=Mat::eye(n,n,CV_64F)*.20,B=Mat::zeros(n,1,CV_64F);
+    for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
+        auto& v=differences[i*n+j];if(v.size()<20)continue;
+        auto m=v.begin()+v.size()/2;std::nth_element(v.begin(),m,v.end());
+        const double weight=std::min(4.,v.size()/100.);
+        A.at<double>(i,i)+=weight;A.at<double>(j,j)+=weight;
+        A.at<double>(i,j)-=weight;A.at<double>(j,i)-=weight;
+        B.at<double>(i)+=weight*(*m);B.at<double>(j)-=weight*(*m);
+    }
+    std::vector<float> gains(n,1.f);Mat solution;
+    if(cv::solve(A,B,solution,DECOMP_CHOLESKY))for(int i=0;i<n;++i)
+        gains[i]=static_cast<float>(std::max(.78,std::min(1.28,std::exp(solution.at<double>(i)))));
+    return gains;
+}
+struct Result {Mat image,mask;std::vector<int> supported,selected;std::vector<float> gains;};
+static Result compose(const std::vector<Frame>& frames,int width,const std::function<void(const std::string&)>& report){
+    const int height=width/2,n=static_cast<int>(frames.size());Result result;
+    result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
+    result.supported.assign(n,0);result.selected.assign(n,0);
+    Rays rays(width,height);
+    report("OpenCV: estimating exposure from a fixed overlap sample grid");
+    result.gains=exposure(frames);
+    // Limit simultaneous work to 64 rows. The full output only needs one
+    // BGR canvas and a support mask. Every image is considered for every ray.
+    constexpr int strip=64;
+    std::vector<std::vector<int>> supportRows(height,std::vector<int>(n,0)),selectedRows(height,std::vector<int>(n,0));
+    for(int start=0;start<height;start+=strip){
+        const int stop=std::min(height,start+strip);
+        report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(height));
+        parallel_for_(Range(start,stop),[&](const Range& range){
+            for(int y=range.start;y<range.end;++y){
+                auto* out=result.image.ptr<Vec3b>(y);auto* mask=result.mask.ptr<uchar>(y);
+                auto& supported=supportRows[y];auto& selected=selectedRows[y];
+                for(int x=0;x<width;++x){
+                    const Vec3f ray=rays.ray(x,y);Sample a,b;bestTwo(frames,ray,a,b,supported.data());
+                    if(a.index<0)continue;
+                    Vec3f c=color(frames[a.index],a)*result.gains[a.index];
+                    ++selected[a.index];mask[x]=255;
+                    // Small, contrast-aware two-source feather: if structural
+                    // edges disagree, select one source rather than double
+                    // the line or blur it across a broad overlapping region.
+                    const float band=ray[1]>.30f?.008f:.015f;
+                    if(b.index>=0&&a.score-b.score<band){
+                        Vec3f other=color(frames[b.index],b)*result.gains[b.index];
+                        const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
+                        float alpha=.5f*std::max(0.f,1.f-(a.score-b.score)/band)*std::max(0.f,1.f-disagreement/32.f);
+                        if(alpha>.01f){c=c*(1.f-alpha)+other*alpha;++selected[b.index];}
+                    }
+                    out[x]=Vec3b(saturate_cast<uchar>(c[0]),saturate_cast<uchar>(c[1]),saturate_cast<uchar>(c[2]));
+                }
+            }
+        });
+    }
+    for(int y=0;y<height;++y)for(int i=0;i<n;++i){
+        result.supported[i]+=supportRows[y][i];result.selected[i]+=selectedRows[y][i];
+    }
+    return result;
+}
+} // namespace sphere_render

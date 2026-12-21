@@ -141,6 +141,7 @@ struct GeometricLink {
     float weight;
 };
 #include "sphere_ground.hpp"
+#include "sphere_compose.hpp"
 struct VerifiedMatchCache {
     std::vector<GeometricLink> geometry;
     std::vector<cv::detail::ImageFeatures> baseline;
@@ -1489,233 +1490,94 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         groundModel.save(groundReport,placements);
         verifiedCache.geometry.clear();
         const auto diagnosticRoot=report.substr(0,report.find_last_of('/'));
+        // Camera estimation is complete. Release the Stitcher and all its
+        // retained image/feature/warp state before allocating the output.
+        stitcher.release();
         constexpr int diagnosticWidth=1024;
-        const float coverageFocal=static_cast<float>(diagnosticWidth/(2.0*CV_PI));
-        // Compare source coverage before and after refinement at the same
-        // angular resolution, rejecting any material coverage regression.
-        auto coverage=[&](size_t i,const std::vector<LocalMesh>* meshes,const CameraParams& camera){
-            PoleSafeWarper w(coverageFocal,meshes);
-            Mat k;camera.K().convertTo(k,CV_32F);
-            Mat mask(images.at(included[i]).size(),CV_8U,Scalar(255)),warped;
-            const Point corner=w.warp(mask,k,camera.R,INTER_NEAREST,BORDER_CONSTANT,warped);
-            return fullSphereCanvas(warped,Rect(corner,warped.size()),coverageFocal,diagnosticWidth,INTER_NEAREST);
-        };
-        std::vector<Mat> coverageFrames;
-        Mat originalCoverage=Mat::zeros(diagnosticWidth/2,diagnosticWidth,CV_8U);
-        for(size_t i=0;i<cameras.size();++i){
-            coverageFrames.push_back(coverage(i,nullptr,cameras[i]));
-            cv::bitwise_or(originalCoverage,coverageFrames.back(),originalCoverage);
-        }
-        cv::imwrite(diagnosticRoot+"/coverage-before-refinement.png",originalCoverage);
-        const int originalCoveragePixels=cv::countNonZero(originalCoverage);
-        int meshCoveragePixels=originalCoveragePixels;
-        const int originalRecoverablePixels=originalCoveragePixels;
-        int meshRecoverablePixels=originalCoveragePixels;
-        int rejectedCoverageMeshes=0;
-        Mat combined=Mat::zeros(originalCoverage.size(),CV_8U);
-        for(size_t i=0;i<cameras.size();++i){
-            Mat candidate=refinement.meshes[i].active?coverage(i,&refinement.meshes,cameras[i]):coverageFrames[i];
-            cv::bitwise_or(combined,candidate,combined);
-        }
-        meshCoveragePixels=cv::countNonZero(combined);
-        // Treat the jointly solved plane as one placement, not independent
-        // meshes. Allow small honest gaps rather than inserting wrong pavers.
-        // Prevent a catastrophic coverage loss (>5% of sphere).
-        if(meshCoveragePixels+diagnosticWidth*diagnosticWidth/40<originalCoveragePixels){
-            for(size_t i=0;i<cameras.size();++i)if(refinement.meshes[i].active){
-                refinement.meshes[i].active=false;placements[included[i]].active=false;++rejectedCoverageMeshes;
+        const int oldThreadCount=cv::getNumThreads();
+        struct RestoreThreads {int count;~RestoreThreads(){cv::setNumThreads(count);}} restoreThreads{oldThreadCount};
+        cv::setNumThreads(std::max(1,std::min(6,cv::getNumberOfCPUs())));
+        reportStage("OpenCV: checking exact source footprints on the virtual sphere");
+        auto renderFrames=sphere_render::makeFrames(images,cameras,included,placements,true);
+        auto baseFrames=sphere_render::makeFrames(images,cameras,included,placements,false);
+        Mat before=sphere_render::coverage(baseFrames,diagnosticWidth);
+        Mat after=sphere_render::coverage(renderFrames,diagnosticWidth);
+        const int originalCoveragePixels=cv::countNonZero(before);
+        int planeCoveragePixels=cv::countNonZero(after),rejectedCoveragePlacements=0;
+        cv::imwrite(diagnosticRoot+"/coverage-before-refinement.png",before);
+        // Same whole-plane quality guard as the previous build; use the
+        // exact new output mapping for the coverage comparison.
+        if(planeCoveragePixels+diagnosticWidth*diagnosticWidth/40<originalCoveragePixels){
+            for(size_t i=0;i<cameras.size();++i)if(placements[included[i]].active){
+                placements[included[i]].active=false;refinement.meshes[i].active=false;++rejectedCoveragePlacements;
             }
-            refinement.accepted=0;meshCoveragePixels=originalCoveragePixels;
+            refinement.accepted=0;renderFrames=baseFrames;planeCoveragePixels=originalCoveragePixels;after=before.clone();
         }
-        meshRecoverablePixels=meshCoveragePixels;groundModel.save(groundReport,placements);
-        coverageFrames.clear();originalCoverage.release();combined.release();
-        reportStage("OpenCV: using "+std::to_string(refinement.accepted)+" joint projective ground placements; free-form mesh disabled");
-        // setTransform reuses the solved intrinsics and rotations without
-        // running feature matching or bundle adjustment again.
-        if(stitcher->setTransform(images,cameras,included)!=Stitcher::OK)
-            throw std::runtime_error("OpenCV could not restore oriented cameras");
-        stitcher->setWarper(makePtr<PoleSafeWarperCreator>(&refinement.meshes));
-        auto diagnosticSeams=makePtr<DiagnosticSeamFinder>(refinement.accepted>0?cv::Ptr<cv::detail::SeamFinder>(makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR_GRAD)):stitcher->seamFinder());
-        stitcher->setSeamFinder(diagnosticSeams);
+        groundModel.save(groundReport,placements);
+        cv::imwrite(diagnosticRoot+"/coverage-before-blend.png",after);
+        baseFrames.clear();before.release();after.release();
+        reportStage("OpenCV: using "+std::to_string(refinement.accepted)+" line-supported ground placements; bounded composition");
         std::vector<double> focals;
-        for(const auto& camera:cameras)focals.push_back(camera.focal);
+        for(const auto& c:cameras)focals.push_back(c.focal);
         std::sort(focals.begin(),focals.end());
-        size_t mid=focals.size()/2;
-        const float focal=static_cast<float>(focals.size()%2?focals[mid]:(focals[mid-1]+focals[mid])*0.5);
-        if(!std::isfinite(focal)||focal<=0||focal>10000)throw std::runtime_error("Invalid solved spherical scale");
-        PoleSafeWarper warper(focal,&refinement.meshes);
-        std::vector<Point> corners;
-        std::vector<Size> sizes;
-        std::vector<Mat> intrinsics;
-        for(size_t i=0;i<cameras.size();++i){
-            Mat K;cameras[i].K().convertTo(K,CV_32F);
-            intrinsics.push_back(K);
-            auto r=warper.warpRoi(images.at(included[i]).size(),K,cameras[i].R);
-            corners.push_back(r.tl());sizes.push_back(r.size());
-        }
-        const Rect roi=resultRoi(corners,sizes);
-        if(roi.width<=0||roi.height<=0||static_cast<int64_t>(roi.width)*roi.height>32000000)
-            throw std::runtime_error("OpenCV estimated an excessive panorama extent");
+        const size_t mid=focals.size()/2;
+        const double focal=focals.size()%2?focals[mid]:(focals[mid-1]+focals[mid])*.5;
         auto angle=[](double radians){return radians*180.0/CV_PI;};
         auto pitch=[&](const cv::Vec3d& d){return angle(std::asin(std::max(-1.0,std::min(1.0,-d[1]))));};
         auto yaw=[&](const cv::Vec3d& d){return angle(std::atan2(d[0],d[2]));};
-        std::vector<int> frameCoverage(cameras.size(),0);
-        int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=-1;
-        int guidedRecoveredPixels=-1;
+        std::vector<int> frameCoverage(cameras.size(),0),frameSelected(cameras.size(),0);
+        std::vector<float> gains(cameras.size(),1.f);
+        int prePixels=-1,postPixels=-1,finalPixels=-1;
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
              <<",\"orientationMethod\":\"middle-ring plane with upper/lower sign\",\"relativeCameraGeometryChanged\":false"
              <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":false,\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
-             <<",\"sensorDirectionGuidanceAvailable\":"<<(refinement.sensorGuided?"true":"false")
-             <<",\"acceptedLocalMeshes\":0,\"freeFormMeshDisabled\":true,\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoverageMeshes\":"<<rejectedCoverageMeshes
-             <<",\"verifiedSupplementalFlowPoints\":"<<refinement.flowLinks
-             <<",\"gradientAwareSeams\":"<<(refinement.accepted>0?"true":"false")
-             <<",\"originalCoveragePixels\":"<<originalCoveragePixels<<",\"meshCoveragePixels\":"<<meshCoveragePixels
-             <<",\"originalRecoverableCoveragePixels\":"<<originalRecoverablePixels
-             <<",\"meshRecoverableCoveragePixels\":"<<meshRecoverablePixels
-             <<",\"guidedRecoveredPixels\":"<<guidedRecoveredPixels
+             <<",\"sensorDirectionGuidanceAvailable\":false,\"acceptedLocalMeshes\":0,\"freeFormMeshDisabled\":true"
+             <<",\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoveragePlacements\":"<<rejectedCoveragePlacements
+             <<",\"compositor\":\"direct_output_strip_composition\",\"graphCutDisabled\":true,\"multibandDisabled\":true,\"contrastAwareNarrowFeather\":true"
+             <<",\"compositionStripRows\":64,\"compositionThreads\":"<<cv::getNumThreads()
+             <<",\"outputWidth\":"<<width<<",\"outputHeight\":"<<width/2
+             <<",\"originalCoveragePixels\":"<<originalCoveragePixels<<",\"planeCoveragePixels\":"<<planeCoveragePixels
+             <<",\"originalRecoverableCoveragePixels\":"<<originalCoveragePixels<<",\"meshRecoverableCoveragePixels\":"<<planeCoveragePixels
+             <<",\"guidedRecoveredPixels\":0,\"verifiedSupplementalFlowPoints\":0,\"gradientAwareSeams\":false"
              <<",\"estimatedOriginalDown\":["<<down[0]<<","<<down[1]<<","<<down[2]<<"]"
-             <<",\"nativeFocal\":"<<focal<<",\"nativeRoi\":["<<roi.x<<","<<roi.y<<","<<roi.width<<","<<roi.height<<"]"
-             <<",\"periodicPadding\":true,\"coverageMapWidth\":"<<diagnosticWidth<<",\"coverageMapHeight\":"<<diagnosticWidth/2
+             <<",\"nativeFocal\":"<<focal<<",\"renderFocal\":"<<width/(2.0*CV_PI)
+             <<",\"nativeRoi\":[0,0,"<<width<<","<<width/2<<"]"
+             <<",\"periodicPadding\":false,\"directPeriodicLongitude\":true,\"coverageMapWidth\":"<<diagnosticWidth<<",\"coverageMapHeight\":"<<diagnosticWidth/2
              <<",\"preBlendCoveredPixels\":"<<prePixels<<",\"postBlendCoveredPixels\":"<<postPixels
-             <<",\"finalCoveredPixels\":"<<finalPixels<<",\"recoveredCoveredPixels\":"<<recoveredPixels
-             <<",\"frames\":[";
+             <<",\"finalCoveredPixels\":"<<finalPixels<<",\"recoveredCoveredPixels\":0,\"frames\":[";
             for(size_t i=0;i<cameras.size();++i){
-                if(i)f<<",";
-                const auto d=cameraDirection(cameras[i]);
-                const auto sz=images.at(included[i]).size();
-                const bool north=inImage(warper.warpPointBackward(Point2f(0,0),intrinsics[i],cameras[i].R),sz);
-                const bool south=inImage(warper.warpPointBackward(Point2f(0,static_cast<float>(CV_PI)*focal),intrinsics[i],cameras[i].R),sz);
-                f<<"{\"inputIndex\":"<<included[i]<<",\"targetId\":"<<(targetIds.empty()?-1:targetIds.at(included[i]))
+                if(i)f<<",";const auto d=cameraDirection(cameras[i]);
+                const int id=included[i];float x,y,score;
+                const bool north=sphere_render::project(renderFrames[i],Vec3f(0,-1,0),x,y,score);
+                const bool south=sphere_render::project(renderFrames[i],Vec3f(0,1,0),x,y,score);
+                f<<"{\"inputIndex\":"<<id<<",\"targetId\":"<<(targetIds.empty()?-1:targetIds.at(id))
                  <<",\"originalYawDeg\":"<<yaw(originalDirections[i])<<",\"originalPitchDeg\":"<<pitch(originalDirections[i])
                  <<",\"yawDeg\":"<<yaw(d)<<",\"pitchDeg\":"<<pitch(d)<<",\"focal\":"<<cameras[i].focal
                  <<",\"containsSkyPole\":"<<(north?"true":"false")<<",\"containsFloorPole\":"<<(south?"true":"false")
-                 <<",\"localMeshApplied\":false,\"groundPlaneApplied\":"<<(refinement.meshes[i].active?"true":"false")
-                 <<",\"localMeshObservations\":"<<refinement.meshes[i].evidence
-                 <<",\"groundPlaneSupports\":"<<refinement.meshes[i].groundPlaneSupports
-                 <<",\"groundPerspectiveConstraints\":"<<refinement.meshes[i].groundDifferentials
-                 <<",\"groundScaleErrorBefore\":"<<refinement.meshes[i].groundScaleBefore
-                 <<",\"groundScaleErrorAfter\":"<<refinement.meshes[i].groundScaleAfter
-                 <<",\"localMedianBeforeNormalized\":"<<refinement.meshes[i].before
-                 <<",\"localMedianAfterNormalized\":"<<refinement.meshes[i].after
-                 <<",\"localMaxNormalizedDisplacement\":"<<refinement.meshes[i].maxShift
-                 <<",\"recordedDirectionAvailable\":"<<(refinement.guideAvailable[i]?"true":"false")
-                 <<",\"guidedPitchDeg\":"<<pitch(cameraDirection(refinement.guided[i]))
-                 <<",\"rawNativeCoveragePixels\":"<<frameCoverage[i]
-                 <<",\"seamInputPixels\":"<<(i<diagnosticSeams->before.size()?diagnosticSeams->before[i]:-1)
-                 <<",\"seamSelectedPixels\":"<<(i<diagnosticSeams->after.size()?diagnosticSeams->after[i]:-1)
-                 <<",\"warpedRoi\":["<<corners[i].x<<","<<corners[i].y<<","<<sizes[i].width<<","<<sizes[i].height<<"]}";
+                 <<",\"localMeshApplied\":false,\"groundPlaneApplied\":"<<(placements[id].active?"true":"false")
+                 <<",\"groundPlaneSupports\":"<<placements[id].edges<<",\"groundMedianError\":"<<placements[id].error
+                 <<",\"groundPlaneScale\":"<<placements[id].scale
+                 <<",\"sourceSupportedOutputPixels\":"<<frameCoverage[i]<<",\"sourceSelectedOutputPixels\":"<<frameSelected[i]
+                 <<",\"exposureGain\":"<<gains[i]<<"}";
             }
             f<<"]}";
         };
         saveProjection("oriented");
-        Mat pano;
-        reportStage("OpenCV: warping, finding seams and blending");
-        const auto composed=stitcher->composePanorama(pano);
-        saveReport(2,static_cast<int>(composed),pano.cols,pano.rows);
-        if(composed!=Stitcher::OK||pano.empty())throw std::runtime_error("OpenCV compose status "+std::to_string(composed));
-        if(pano.size()!=roi.size())throw std::runtime_error("OpenCV spherical ROI mismatch");
-        Mat post=stitcher->resultMask().getMat(ACCESS_READ).clone();
-        cv::threshold(post,post,0,255,THRESH_BINARY);
-        if(post.size()!=pano.size()||post.type()!=CV_8U)throw std::runtime_error("OpenCV blend mask mismatch");
-        Mat raw=Mat::zeros(pano.size(),CV_8U),finalMask=post.clone(),bestDistance;
-        Mat missing;cv::bitwise_not(post,missing);
-        const Rect canonical(-static_cast<int>(std::floor(CV_PI*focal)),0,
-                             2*static_cast<int>(std::floor(CV_PI*focal))+1,static_cast<int>(std::ceil(CV_PI*focal))+1);
-        reportStage("OpenCV: checking source coverage and recovering pixels lost in blending");
-        auto exposure=stitcher->exposureCompensator();
-        for(size_t i=0;i<cameras.size();++i){
-            const Mat& image=images.at(included[i]);
-            Mat sourceMask(image.size(),CV_8U,Scalar(255)),warpedMask;
-            const Point corner=warper.warp(sourceMask,intrinsics[i],cameras[i].R,INTER_NEAREST,BORDER_CONSTANT,warpedMask);
-            const Rect frameRect(corner,warpedMask.size());
-            const Rect shared=frameRect & roi;
-            if(shared.empty())continue;
-            const Rect local(shared.tl()-frameRect.tl(),shared.size());
-            const Rect dest(shared.tl()-roi.tl(),shared.size());
-            const Rect central=frameRect & canonical;
-            if(!central.empty())frameCoverage[i]=cv::countNonZero(warpedMask(Rect(central.tl()-frameRect.tl(),central.size())));
-            cv::bitwise_or(raw(dest),warpedMask(local),raw(dest));
-            Mat repair;cv::bitwise_and(missing(dest),warpedMask(local),repair);
-            if(cv::countNonZero(repair)==0)continue;
-            // Recover only pixels with genuine source support. Select the
-            // source farthest from its edge; never invent missing pole content.
-            if(bestDistance.empty())bestDistance=Mat::zeros(pano.size(),CV_32F);
-            Mat imageWarped,distance,better;
-            warper.warp(image,intrinsics[i],cameras[i].R,INTER_LINEAR,BORDER_REFLECT,imageWarped);
-            exposure->apply(static_cast<int>(i),corner,imageWarped,warpedMask);
-            cv::distanceTransform(warpedMask,distance,DIST_L2,3);
-            cv::compare(distance(local),bestDistance(dest),better,CMP_GT);
-            cv::bitwise_and(better,repair,better);
-            imageWarped(local).copyTo(pano(dest),better);
-            distance(local).copyTo(bestDistance(dest),better);
-            finalMask(dest).setTo(Scalar(255),better);
-        }
-        bestDistance.release();missing.release();
-        // A second, independently projected source may recover real coverage
-        // where the optimized geometry still leaves a hole. It must never
-        // overwrite a pixel already supported by the primary composition.
-        Mat priorToGuided=finalMask.clone();
-        cv::bitwise_not(finalMask,missing);
-        // Limit secondary recovery to the real sphere; the padded longitude
-        // bands are only a seam-composition workspace.
-        Rect centralArea=canonical & roi;
-        if(!centralArea.empty()){
-            Rect c(centralArea.tl()-roi.tl(),centralArea.size());
-            Mat clipped=Mat::zeros(missing.size(),CV_8U);missing(c).copyTo(clipped(c));missing=clipped;
-        }
-        const Rect guideRegion=cv::boundingRect(missing);
-        const int missingNative=cv::countNonZero(missing);
-        if(missingNative>0&&refinement.sensorGuided){
-            reportStage("OpenCV: recovering remaining gaps from recorded capture directions");
-            PoleSafeWarper guidedWarper(focal);
-            for(size_t i=0;i<cameras.size();++i)if(refinement.guideAvailable[i]){
-                const Mat& image=images.at(included[i]);
-                Mat sourceMask(image.size(),CV_8U,Scalar(255)),warpedMask;
-                const Point corner=guidedWarper.warp(sourceMask,intrinsics[i],refinement.guided[i].R,INTER_NEAREST,BORDER_CONSTANT,warpedMask);
-                const Rect frameRect(corner,warpedMask.size());
-                const Rect region(guideRegion.tl()+roi.tl(),guideRegion.size());
-                const Rect shared=frameRect & roi & region;
-                if(shared.empty())continue;
-                const Rect local(shared.tl()-frameRect.tl(),shared.size()),dest(shared.tl()-roi.tl(),shared.size());
-                const Rect scoreDest(dest.tl()-guideRegion.tl(),dest.size());
-                Mat repair;cv::bitwise_and(missing(dest),warpedMask(local),repair);
-                if(cv::countNonZero(repair)==0)continue;
-                if(bestDistance.empty())bestDistance=Mat::zeros(guideRegion.size(),CV_32F);
-                Mat imageWarped,distance,better;
-                guidedWarper.warp(image,intrinsics[i],refinement.guided[i].R,INTER_LINEAR,BORDER_REFLECT,imageWarped);
-                exposure->apply(static_cast<int>(i),corner,imageWarped,warpedMask);
-                cv::distanceTransform(warpedMask,distance,DIST_L2,3);
-                cv::compare(distance(local),bestDistance(scoreDest),better,CMP_GT);
-                cv::bitwise_and(better,repair,better);
-                imageWarped(local).copyTo(pano(dest),better);
-                distance(local).copyTo(bestDistance(scoreDest),better);
-                finalMask(dest).setTo(Scalar(255),better);
-            }
-        }
-        bestDistance.release();missing.release();
-        Mat guideMask;cv::bitwise_not(priorToGuided,guideMask);cv::bitwise_and(finalMask,guideMask,guideMask);
-        priorToGuided.release();
-        Mat guideMap=fullSphereCanvas(guideMask,roi,focal,diagnosticWidth,INTER_NEAREST);
-        guideMask.release();guidedRecoveredPixels=cv::countNonZero(guideMap);
-        cv::imwrite(diagnosticRoot+"/coverage-direction-recovered.png",guideMap);
-        Mat beforeMap=fullSphereCanvas(raw,roi,focal,diagnosticWidth,INTER_NEAREST);
-        Mat afterMap=fullSphereCanvas(post,roi,focal,diagnosticWidth,INTER_NEAREST);
-        Mat finalMap=fullSphereCanvas(finalMask,roi,focal,diagnosticWidth,INTER_NEAREST);
-        Mat recoveredMap;cv::bitwise_not(afterMap,recoveredMap);cv::bitwise_and(finalMap,recoveredMap,recoveredMap);
-        prePixels=cv::countNonZero(beforeMap);postPixels=cv::countNonZero(afterMap);
-        finalPixels=cv::countNonZero(finalMap);recoveredPixels=cv::countNonZero(recoveredMap);
-        cv::imwrite(diagnosticRoot+"/coverage-before-blend.png",beforeMap);
-        cv::imwrite(diagnosticRoot+"/coverage-after-blend.png",afterMap);
+        auto composed=sphere_render::compose(renderFrames,width,reportStage);
+        frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;
+        Mat finalMap;cv::resize(composed.mask,finalMap,Size(diagnosticWidth,diagnosticWidth/2),0,0,INTER_NEAREST);
+        prePixels=postPixels=finalPixels=cv::countNonZero(finalMap);
+        cv::imwrite(diagnosticRoot+"/coverage-after-blend.png",finalMap);
         cv::imwrite(diagnosticRoot+"/coverage-final.png",finalMap);
-        cv::imwrite(diagnosticRoot+"/coverage-recovered.png",recoveredMap);
+        Mat empty=Mat::zeros(finalMap.size(),CV_8U);
+        cv::imwrite(diagnosticRoot+"/coverage-recovered.png",empty);
+        cv::imwrite(diagnosticRoot+"/coverage-direction-recovered.png",empty);
+        saveReport(2,static_cast<int>(Stitcher::OK),composed.image.cols,composed.image.rows);
         saveProjection("composed");
-        reportStage("OpenCV: writing upright 2:1 photo sphere");
-        Mat canvas=fullSphereCanvas(pano,roi,focal,width,INTER_LINEAR);
-        Mat canvasMask=fullSphereCanvas(finalMask,roi,focal,width,INTER_NEAREST);
-        // Do not bleed into genuinely uncovered areas during final interpolation.
-        canvas.setTo(Scalar::all(0),canvasMask==0);
+        reportStage("OpenCV: encoding upright 2:1 photo sphere");
+        Mat canvas=composed.image;
         std::vector<uchar> bytes;
         if(!imencode(".jpg",canvas,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed");
         std::ofstream stream(str(env,output),std::ios::binary);
@@ -1728,4 +1590,5 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         env->ThrowNew(c,e.what());
     }
 }
+
 
