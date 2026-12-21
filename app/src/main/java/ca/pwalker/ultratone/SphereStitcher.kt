@@ -883,7 +883,7 @@ object SphereStitcher {
         }
     }
     private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,progress:(String)->Unit){
-        val diagnostics=File(dir,"sphere-diagnostics").apply{mkdirs()}
+        val diagnostics=File(dir,"sphere-diagnostics").apply{deleteRecursively();mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
         nativeReport.delete()
         val featureReport=File(diagnostics,"opencv-features.json")
@@ -897,7 +897,8 @@ object SphereStitcher {
             require(files.size>=2){"OpenCV needs at least two frames"}
             val expectedMask=targetMatchingMask(files)
             val mask=if(options.targetMatchingMask)expectedMask else ByteArray(0)
-            val groupTargets=if(options.groupedOpenCv)completeTargetIds(files) else IntArray(0)
+            val targetLabels=completeTargetIds(files)
+            val groupTargets=if(options.groupedOpenCv)targetLabels else IntArray(0)
             report.put("groupedRequested",options.groupedOpenCv)
                 .put("groupedEligible",groupTargets.isNotEmpty())
                 .put("groupedReason",if(groupTargets.isNotEmpty())"complete 28-target layout" else if(!options.groupedOpenCv)"disabled in DEV" else "unrecognized or incomplete target layout")
@@ -913,11 +914,12 @@ object SphereStitcher {
             val maxIterations=if(options.boundedOpenCvSolve && files.size>=28)100 else 0
             report.put("bundleAdjustmentMaxIterations",if(maxIterations>0)maxIterations else 1000)
             report.put("bundleAdjustmentBounded",maxIterations>0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,groupTargets,maxIterations,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,maxIterations,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
             writeSphereMetadata(out,width,height,used.length())
+            if(options.diagnostics)out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)
             report.put("status","success")
             progress("OpenCV used ${used.length()}/${files.size} frames")
         }catch(t:Throwable){
@@ -928,6 +930,8 @@ object SphereStitcher {
             val used=native?.optJSONArray("included")
             val selected=if(used==null)emptySet<Int>() else (0 until used.length()).map{used.getInt(it)}.toSet()
             if(native!=null)report.put("native",native)
+            val projection=runCatching{JSONObject(File(diagnostics,"opencv-projection.json").readText())}.getOrNull()
+            if(projection!=null)report.put("projection",projection)
             val featureData=runCatching{JSONObject(featureReport.readText())}.getOrNull()
             if(featureData!=null)report.put("featureMatching",featureData)
             val frameFeatures=featureData?.optJSONArray("frames")
@@ -943,7 +947,7 @@ object SphereStitcher {
             report.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
             android.util.Log.i("UltraToneSphere",report.toString())
             if(options.diagnostics)File(diagnostics,"report.json").writeText(report.toString(2))
-            else {nativeReport.delete();featureReport.delete();firstAttemptReport.delete();File(diagnostics,"opencv-stages.txt").delete();diagnostics.delete()}
+            else diagnostics.deleteRecursively()
         }
     }
     private fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int){

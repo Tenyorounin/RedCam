@@ -108,7 +108,17 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val summary=openCvFrameSummary(work) ?: "Reprocessed ${frames.size} images"
                 runOnUiThread{status.text="$summary • saved to Pictures/UltraTone"}
             }catch(e:Exception){runOnUiThread{status.text="Reprocess failed: "+e.message}}
-            finally{runCatching{exportSphereDiagnostics(work)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)};work.deleteRecursively();runOnUiThread{processing=false}}
+            finally{
+                val diagnostic=runCatching{exportSphereDiagnostics(work)}
+                diagnostic.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
+                work.deleteRecursively()
+                runOnUiThread{
+                    processing=false
+                    val name=diagnostic.getOrNull()
+                    if(name!=null)status.append(" • Diagnostics ZIP saved: "+name)
+                    else if(diagnostic.isFailure)status.append(" • Diagnostics export failed")
+                }
+            }
         }.start()
     }
     private var lastAnalysis=0L
@@ -363,7 +373,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     } catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
                 } catch(e:Exception){stitchError=e.message ?: "Unknown stitching error"}
                 finally { output.delete() }
-                runCatching{exportSphereDiagnostics(directory)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
+                val diagnostic=runCatching{exportSphereDiagnostics(directory)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
                 val summary=openCvFrameSummary(directory)
                 if(lastPublicUri!=null && datasetError==null) directory.deleteRecursively()
                 runOnUiThread {
@@ -374,7 +384,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); tileRotations.clear(); done.clear(); targets.clear()
                     origin=null; previous=null; stableSince=0L; processing=false
                     guide.invalidate()
-                    status.text=listOfNotNull(if(stitchError==null) (summary?.let{"Sphere saved • $it"} ?: "Sphere saved") else "Stitch failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately; tap Folder or Share: $datasetError").joinToString(" • ")
+                    status.text=listOfNotNull(if(stitchError==null) (summary?.let{"Sphere saved • $it"} ?: "Sphere saved") else "Stitch failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately; tap Folder or Share: $datasetError",diagnostic.getOrNull()?.let{"Diagnostics ZIP saved: $it"} ?: if(diagnostic.isFailure)"Diagnostics export failed" else null).joinToString(" • ")
                 }
             } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
         }.start()
@@ -383,13 +393,14 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val data=org.json.JSONObject(File(work,"sphere-diagnostics/report.json").readText())
         if(data.optString("engine")!="OpenCV-only")null else "OpenCV connected ${data.getInt("connectedFrames")}/${data.getInt("frames")} frames"
     }.getOrNull()
-    private fun exportSphereDiagnostics(work:File){
-        val folder=File(work,"sphere-diagnostics");if(!folder.isDirectory)return
+    private fun exportSphereDiagnostics(work:File):String?{
+        val folder=File(work,"sphere-diagnostics");if(!folder.isDirectory)return null
         val zip=File(work,"sphere-diagnostics-"+System.currentTimeMillis()+".zip")
         java.util.zip.ZipOutputStream(zip.outputStream()).use{out->
-            folder.listFiles()?.filter{it.isFile}?.forEach{f->out.putNextEntry(java.util.zip.ZipEntry(f.name));f.inputStream().use{it.copyTo(out)};out.closeEntry()}
+            folder.listFiles()?.filter{it.isFile}?.sortedBy{it.name}?.forEach{f->out.putNextEntry(java.util.zip.ZipEntry(f.name));f.inputStream().use{it.copyTo(out)};out.closeEntry()}
         }
         saveDataset(zip)
+        return zip.name
     }
     private fun saveDataset(zip:File):android.net.Uri {
         val tree=documentTree
