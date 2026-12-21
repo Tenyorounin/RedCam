@@ -8,14 +8,38 @@ struct LocalMatch {
 struct LocalPair {
     int a,b,raw=0,accepted=0;float medianShift=0;
 };
+// One coherent foreground band, evaluated analytically rather than as
+// independently moving mesh vertices. x taper stays outside the supported
+// structure and falls to zero before other already registered boundaries.
+struct EdgeBand {
+    int a=-1,b=-1;
+    float x=0,top=0,bottom=0,dy=0,slope=0,split=.5f;
+    float leftA=0,rightA=0,leftB=0,rightB=0;
+    float improvement=0;
+    int supports=0,validatedBands=0;
+    float vertical(float y) const {
+        const float v=std::max(top,std::min(bottom,y))-(top+bottom)*.5f;
+        return (dy+slope*v)*smooth((y-(top-47.f))/43.f)*smooth(((bottom+52.f)-y)/38.f);
+    }
+    float shift(int id,float u,float v) const {
+        if(id!=a&&id!=b)return 0.f;
+        float dx=u-x;while(dx>localW/2)dx-=localW;while(dx<-localW/2)dx+=localW;
+        float left=id==a?leftA:leftB,right=id==a?rightA:rightB;
+        float edge=dx<0?left+dx:right-dx;
+        // Constant horizontal displacement inside the entire structure.
+        float wx=smooth(edge/40.f);
+        return vertical(v)*wx*(id==a?-split:1.f-split);
+    }
+};
 struct LocalAlignment {
     std::vector<Mat> field;
     std::vector<int> accepted;
     std::vector<LocalPair> pairs;
     std::vector<LocalMatch> measurements,edgeMeasurements;
     std::vector<LocalPair> edgePairs;
+    std::vector<EdgeBand> bands;
     int count=0;
-    Vec2f offset(int id,float x,float y) const {
+    Vec2f baseOffset(int id,float x,float y) const {
         if(id<0||id>=static_cast<int>(field.size())||field[id].empty())return Vec2f(0,0);
         const auto& m=field[id];
         float gx=x/localStep,gy=std::max(0.f,std::min(float(m.rows-1),y/localStep));
@@ -24,6 +48,11 @@ struct LocalAlignment {
         ix=(ix%m.cols+m.cols)%m.cols;int jx=(ix+1)%m.cols,jy=std::min(m.rows-1,iy+1);
         return (m.at<Vec2f>(iy,ix)*(1-fx)+m.at<Vec2f>(iy,jx)*fx)*(1-fy)
              +(m.at<Vec2f>(jy,ix)*(1-fx)+m.at<Vec2f>(jy,jx)*fx)*fy;
+    }
+    Vec2f offset(int id,float x,float y) const {
+        float dy=0.f;
+        for(const auto& band:bands)dy+=band.shift(id,x,y);
+        return Vec2f(0,dy)+baseOffset(id,x,y+dy);
     }
 };
 inline Vec3f localRay(float x,float y){
@@ -244,103 +273,180 @@ static bool profileMatch(const ProjectedPatch& a,const ProjectedPatch& b,Point p
     if(peak-second<.15)return false;
     quality=static_cast<float>(peak);return true;
 }
+// Compare entire held-out strips, not the individual patch centres that
+// proposed an offset. This provides a check for wrong repeated stair edges
+// and for degradation of a previously aligned part of the image.
+static bool highSample(const ProjectedPatch& p,float x,float y,float& value){
+    float u=x+localPad-p.roi.x,v=y-p.roi.y;
+    int ix=int(std::floor(u)),iy=int(std::floor(v));
+    if(ix<0||iy<0||ix+1>=p.high.cols||iy+1>=p.high.rows)return false;
+    if(!p.valid.at<uchar>(iy,ix)||!p.valid.at<uchar>(iy+1,ix+1))return false;
+    float fx=u-ix,fy=v-iy;
+    value=(1-fy)*((1-fx)*p.high.at<float>(iy,ix)+fx*p.high.at<float>(iy,ix+1))
+         +fy*((1-fx)*p.high.at<float>(iy+1,ix)+fx*p.high.at<float>(iy+1,ix+1));
+    return true;
+}
+struct BandCorrelation {
+    double a=0,b=0,aa=0,bb=0,ab=0;int n=0;
+    void add(float x,float y){a+=x;b+=y;aa+=x*x;bb+=y*y;ab+=x*y;++n;}
+    double correlation() const {
+        if(n<24)return -2.;
+        double va=aa-a*a/n,vb=bb-b*b/n;
+        if(va<4*n||vb<4*n)return -2.;
+        return (ab-a*b/n)/std::sqrt(va*vb);
+    }
+};
+static bool checkBand(const ProjectedPatch& a,const ProjectedPatch& b,EdgeBand& model,float xmin,float xmax){
+    double total=0.;int tested=0,improved=0,damaged=0;
+    // x samples are deliberately offset from the 8-pixel detection grid.
+    // Separate 12-row windows observe different step levels.
+    int start=std::max(45,int(std::floor(model.top-47)));
+    int stop=std::min(localH-45,int(std::ceil(model.bottom+16)));
+    for(int y0=start;y0+12<=stop;y0+=12){
+        BandCorrelation before,after;
+        for(int y=y0+1;y<y0+12;y+=2)for(float x=xmin+2;x<=xmax-1;x+=3){
+            if(x<0||x>=localW)continue;
+            float va,vb,wa,wb;
+            if(!highSample(a,x,y,va)||!highSample(b,x,y,vb)||
+               !highSample(a,x,y-model.split*model.vertical(y),wa)||
+               !highSample(b,x,y+(1.f-model.split)*model.vertical(y),wb))continue;
+            before.add(va,vb);after.add(wa,wb);
+        }
+        double r0=before.correlation(),r1=after.correlation();
+        if(r0<-1||r1<-1)continue;
+        ++tested;total+=r1-r0;
+        if(r1-r0>.15&&r1>.40)++improved;
+        if(r0>.55&&r1<r0-.15)++damaged;
+    }
+    model.validatedBands=improved;model.improvement=tested?float(total/tested):0.f;
+    return tested>=4&&improved>=3&&damaged==0&&model.improvement>.18f;
+}
 static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& out,const std::function<void(const std::string&)>& report){
     const int n=static_cast<int>(frames.size());
-    report("OpenCV: verifying residual alignment across continuous structural edges");
-    // Start from the already-corrected point alignment. Only measure remaining
-    // displacement, so a good distant building cannot pull a near step back.
-    std::vector<ProjectedPatch> patches(n);
-    std::vector<char> needed(n,0);
-    for(auto p:out.pairs){
-        if(frames[p.a].target==0||frames[p.b].target==0||frames[p.a].target==27||frames[p.b].target==27)continue;
-        needed[p.a]=needed[p.b]=1;
-    }
+    report("OpenCV: checking complete foreground edge sequences");
+    // A rotation-only camera solution is already good far away. More
+    // isolated offsets there tended to bend architecture. Restrict this
+    // model to actual adjacent middle-ring foreground overlaps.
+    auto eligible=[&](int i,int j){
+        int a=frames[i].target,b=frames[j].target;
+        return a>=9&&a<=18&&b>=9&&b<=18&&(std::abs(a-b)==1||std::abs(a-b)==9);
+    };
+    std::vector<ProjectedPatch> patches(n);std::vector<char> needed(n,0),used(n,0);
+    for(const auto& p:out.pairs)if(eligible(p.a,p.b))needed[p.a]=needed[p.b]=1;
     for(int i=0;i<n;++i)if(needed[i])patches[i]=projectedPatch(frames[i],&out,i);
-    struct Vote {LocalMatch m;bool horizontal;};
-    std::vector<Vote> accepted;
     for(const auto& pair:out.pairs){
-        int i=pair.a,j=pair.b;if(!needed[i]||!needed[j])continue;
-        if(frames[i].target==0||frames[j].target==0||frames[i].target==27||frames[j].target==27)continue;
+        int i=pair.a,j=pair.b;if(!eligible(i,j))continue;
         const auto& a=patches[i];const auto& b=patches[j];
-        Rect overlap=a.roi&b.roi&Rect(localPad,70,localW,localH-140);
+        Rect overlap=a.roi&b.roi&Rect(localPad,int(localH*.46f),localW,int(localH*.24f));
         if(overlap.empty())continue;
-        LocalPair stats{i,j};std::vector<float> shifts;
-        for(bool horizontal:{true,false}){
-            struct Key{float texture;Point p;};
-            std::vector<Key> keys;
-            for(int y=((overlap.y+5)/8)*8+2;y<overlap.br().y;y+=8)for(int x=localPad+((overlap.x-localPad+7)/8)*8;x<overlap.br().x;x+=8){
-                Point q(x,y);
-                if(!profileValid(a,q,horizontal)||!profileValid(b,q,horizontal))continue;
-                float sx,sy,sa,sb;auto ray=localRay(x-localPad,y);
-                if(!projectLocal(frames[i],i,out,ray,x-localPad,y,sx,sy,sa)||!projectLocal(frames[j],j,out,ray,x-localPad,y,sx,sy,sb)||std::abs(sa-sb)>.32f)continue;
-                float texture=profileTexture(a,q,horizontal);
-                if(texture>0)keys.push_back({texture,q});
-            }
-            std::sort(keys.begin(),keys.end(),[](const Key& a,const Key& b){return a.texture>b.texture;});
-            std::vector<Point> chosen;std::vector<LocalMatch> m;
-            for(auto k:keys){
-                bool close=false;for(auto v:chosen)if(norm(v-k.p)<9){close=true;break;}
-                if(close)continue;chosen.push_back(k.p);
-                Point q,back;float p1,p2;
-                if(profileMatch(a,b,k.p,horizontal,q,p1)&&profileMatch(b,a,q,horizontal,back,p2)&&norm(back-k.p)<=1.5){
-                    auto d=q-k.p;
-                    m.push_back({i,j,Point2f(k.p.x-localPad,k.p.y),Point2f(d),std::min(p1,p2)});
-                }
-                if(chosen.size()>=100)break;
-            }
-            stats.raw+=static_cast<int>(m.size());
-            for(auto v:m){
-                int supporters=0;bool independent=false;
-                for(auto q:m)if(norm(q.p-v.p)<56.f&&norm(q.d-v.d)<=2.f){
-                    ++supporters;
-                    // Several non-identical profiles must support the same
-                    // motion across a sequence of edges or wider line extent.
-                    if(std::abs(horizontal?q.p.y-v.p.y:q.p.x-v.p.x)>=20.f||
-                       std::abs(horizontal?q.p.x-v.p.x:q.p.y-v.p.y)>=16.f)independent=true;
-                }
-                if(supporters<3||!independent)continue;
-                ++stats.accepted;shifts.push_back(static_cast<float>(norm(v.d)));
-                if(norm(v.d)<1.)continue;
-                accepted.push_back({v,horizontal});
-            }
+        LocalPair stats{i,j};
+        struct Key{float texture;Point p;};std::vector<Key> keys;
+        for(int y=((overlap.y+5)/8)*8+2;y<overlap.br().y;y+=8)for(int x=localPad+((overlap.x-localPad+7)/8)*8;x<overlap.br().x;x+=8){
+            Point q(x,y);
+            if(!profileValid(a,q,true)||!profileValid(b,q,true))continue;
+            float sx,sy,sa,sb;auto ray=localRay(x-localPad,y);
+            if(!projectLocal(frames[i],i,out,ray,x-localPad,y,sx,sy,sa)||
+               !projectLocal(frames[j],j,out,ray,x-localPad,y,sx,sy,sb)||std::abs(sa-sb)>.32f)continue;
+            float texture=profileTexture(a,q,true);
+            if(texture>0)keys.push_back({texture,q});
         }
-        if(!shifts.empty()){std::sort(shifts.begin(),shifts.end());stats.medianShift=shifts[shifts.size()/2];}
+        std::sort(keys.begin(),keys.end(),[](const Key& a,const Key& b){return a.texture>b.texture;});
+        std::vector<Point> chosen;std::vector<LocalMatch> matches;
+        for(auto k:keys){
+            bool close=false;for(auto v:chosen)if(norm(v-k.p)<9){close=true;break;}
+            if(close)continue;chosen.push_back(k.p);
+            Point q,back;float p1,p2;
+            if(profileMatch(a,b,k.p,true,q,p1)&&profileMatch(b,a,q,true,back,p2)&&norm(back-k.p)<=1.5){
+                auto d=q-k.p;
+                matches.push_back({i,j,Point2f(k.p.x-localPad,k.p.y),Point2f(d),std::min(p1,p2)});
+            }
+            if(chosen.size()>=140)break;
+        }
+        stats.raw=int(matches.size());
+        // Seek one consensus spanning several distinct levels; a run of
+        // similar matches on just one grout line cannot activate this.
+        std::vector<LocalMatch> cluster;
+        for(const auto& s:matches){
+            if(std::abs(s.d.y)<3||std::abs(s.d.y)>10)continue;
+            std::vector<LocalMatch> trial;
+            for(const auto& m:matches)if(std::abs(m.d.y-s.d.y)<=1.5f&&
+                    std::abs(m.p.x-s.p.x)<=48&&std::abs(m.p.y-s.p.y)<=90)trial.push_back(m);
+            if(trial.size()>cluster.size())cluster=std::move(trial);
+        }
+        if(cluster.size()<6||used[i]||used[j]){out.edgePairs.push_back(stats);continue;}
+        std::vector<float> shifts;float xmin=localW,xmax=0,top=localH,bottom=0;
+        for(auto m:cluster){
+            shifts.push_back(m.d.y);xmin=std::min(xmin,m.p.x);xmax=std::max(xmax,m.p.x);
+            float mid=m.p.y+m.d.y*.5f;top=std::min(top,mid);bottom=std::max(bottom,mid);
+        }
+        std::sort(shifts.begin(),shifts.end());
+        float dy=shifts[shifts.size()/2];
+        std::vector<int> levels;
+        for(const auto& m:cluster){int level=int((m.p.y+m.d.y*.5f)/12.f);
+            if(std::find(levels.begin(),levels.end(),level)==levels.end())levels.push_back(level);}
+        if(levels.size()<4||xmax-xmin<16||bottom-top<28||bottom-top>105){out.edgePairs.push_back(stats);continue;}
+        EdgeBand model;model.a=i;model.b=j;model.x=(xmin+xmax)*.5f;model.top=top;model.bottom=bottom;
+        // Fit just one affine progression of displacement with depth in
+        // screen space. No separate step-by-step scale or local edge splats.
+        float meanY=0,meanD=0;
+        for(const auto& m:cluster){meanY+=m.p.y+m.d.y*.5f;meanD+=m.d.y;}
+        meanY/=cluster.size();meanD/=cluster.size();
+        float cov=0,var=0;
+        for(const auto& m:cluster){float t=m.p.y+m.d.y*.5f-meanY;
+            cov+=t*(m.d.y-meanD);var+=t*t;}
+        model.slope=std::max(-.04f,std::min(.04f,cov/std::max(1.f,var)));
+        model.dy=meanD+model.slope*((top+bottom)*.5f-meanY);
+        model.supports=int(cluster.size());
+        // Preserve other already registered seams. Reduce the available
+        // support on the side toward their independently verified points.
+        auto extent=[&](int id,bool left){
+            float limit=160.f;
+            for(const auto& q:out.measurements){
+                if((q.a!=id&&q.b!=id)||(q.a==i&&q.b==j)||norm(q.d)>4.f||
+                   q.p.y<top-47||q.p.y>bottom+52)continue;
+                float dx=q.p.x-model.x;while(dx>localW/2)dx-=localW;while(dx<-localW/2)dx+=localW;
+                if((left?dx<0:dx>0)&&std::abs(dx)>32)
+                    limit=std::min(limit,std::abs(dx)-10.f);
+            }
+            return limit;
+        };
+        model.leftA=extent(i,true);model.rightA=extent(i,false);
+        model.leftB=extent(j,true);model.rightB=extent(j,false);
+        float need=(xmax-xmin)*.5f+40.f;
+        // Candidate models use identical vertical geometry across all
+        // levels. Prefer anchoring the existing image with the stronger
+        // coherent horizontal structure when its validation is comparable.
+        auto structure=[&](const ProjectedPatch& p){
+            float score=0;
+            Rect r=p.roi&Rect(localPad+int(model.x-160),int(top),320,int(bottom-top)+1);
+            for(int y=r.y;y<r.br().y;y+=4)for(int x=r.x;x<r.br().x;x+=6){
+                float f=profileTexture(p,Point(x,y),true);
+                if(f>5)score+=std::min(f,25.f);
+            }
+            return score;
+        };
+        float sa=structure(a),sb=structure(b);
+        EdgeBand best;float bestScore=-1e9f;
+        for(float split:{0.f,.5f,1.f}){
+            EdgeBand candidate=model;candidate.split=split;
+            if(split>0&&(model.leftA<need||model.rightA<need))continue;
+            if(split<1&&(model.leftB<need||model.rightB<need))continue;
+            if(!checkBand(a,b,candidate,xmin,xmax))continue;
+            float quality=candidate.improvement;
+            if(split==0&&sa>1.15f*sb)quality+=.08f;
+            if(split==1&&sb>1.15f*sa)quality+=.08f;
+            if(split==.5f)quality+=.015f;
+            if(quality>bestScore){bestScore=quality;best=candidate;}
+        }
+        if(best.a>=0){
+            out.bands.push_back(best);used[i]=used[j]=1;
+            stats.accepted=int(cluster.size());stats.medianShift=std::abs(dy);
+            out.edgeMeasurements.insert(out.edgeMeasurements.end(),cluster.begin(),cluster.end());
+            out.accepted[i]+=stats.accepted;out.accepted[j]+=stats.accepted;
+        }
         out.edgePairs.push_back(stats);
     }
-    patches.clear();
-    const int gw=localW/localStep,gh=localH/localStep+1;
-    std::vector<Mat> sum(n),weight(n);
-    for(const auto& e:accepted){
-        const auto& m=e.m;const int axis=e.horizontal?1:0;
-        for(int i:{m.a,m.b})if(sum[i].empty()){
-            sum[i]=Mat::zeros(gh,gw,CV_32FC2);weight[i]=Mat::zeros(gh,gw,CV_32FC2);
-        }
-        Point2f middle=m.p+m.d*.5f;
-        // Tight support normal to the edge, wider along the line. No global
-        // warp and no extrapolation into the already aligned background.
-        const float rx=e.horizontal?44.f:30.f,ry=e.horizontal?30.f:44.f;
-        for(int y=std::max(0,int((middle.y-ry)/localStep));y<=std::min(gh-1,int((middle.y+ry)/localStep));++y)
-            for(int x=int(std::floor((middle.x-rx)/localStep));x<=int(std::ceil((middle.x+rx)/localStep));++x){
-                float z=std::hypot((x*localStep-middle.x)/rx,(y*localStep-middle.y)/ry);
-                float w=std::max(0.f,1.f-z);w=w*w*m.confidence;if(w<=0)continue;
-                int ix=(x%gw+gw)%gw;float d=(axis==0?m.d.x:m.d.y)*.5f;
-                sum[m.a].at<Vec2f>(y,ix)[axis]-=d*w;sum[m.b].at<Vec2f>(y,ix)[axis]+=d*w;
-                weight[m.a].at<Vec2f>(y,ix)[axis]+=w;weight[m.b].at<Vec2f>(y,ix)[axis]+=w;
-            }
-        out.edgeMeasurements.push_back(m);++out.accepted[m.a];++out.accepted[m.b];
-    }
-    // Compose the edge-normal refinement into the prior point field instead
-    // of replacing that field; exact sampling remains from original JPEGs.
-    for(int i=0;i<n;++i)if(!sum[i].empty()){
-        Mat combined=Mat::zeros(gh,gw,CV_32FC2);
-        for(int y=0;y<gh;++y)for(int x=0;x<gw;++x){
-            Vec2f d=sum[i].at<Vec2f>(y,x),w=weight[i].at<Vec2f>(y,x);
-            for(int k=0;k<2;++k)d[k]/=std::max(1.f,w[k]);
-            combined.at<Vec2f>(y,x)=d+out.offset(i,x*localStep+d[0],y*localStep+d[1]);
-        }
-        out.field[i]=combined;
-    }
-    report("OpenCV: "+std::to_string(out.edgeMeasurements.size())+" verified residual edge-normal offsets");
+    report("OpenCV: "+std::to_string(out.bands.size())+" validated coherent foreground bands spanning multiple structural levels");
 }
 
 // Fixed-size seam optimization: prefer a source that can preserve continuity
@@ -401,4 +507,5 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
     for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)!=cells[y*w+x].v[0].id)++plan.moved;
     return plan;
 }
+
 

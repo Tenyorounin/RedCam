@@ -1551,13 +1551,14 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
              <<",\"sensorDirectionGuidanceAvailable\":false,\"acceptedLocalMeshes\":"<<std::count_if(localDiagnostics.accepted.begin(),localDiagnostics.accepted.end(),[](int n){return n>0;})<<",\"freeFormMeshDisabled\":true,\"boundedMeasuredOffsets\":true"
              <<",\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoveragePlacements\":"<<rejectedCoveragePlacements
-             <<",\"compositor\":\"direct_output_strip_verified_point_edge_and_seam_composition\",\"graphCutDisabled\":true,\"multibandDisabled\":true,\"contrastAwareNarrowFeather\":true"
+             <<",\"compositor\":\"direct_output_strip_verified_point_coherent_band_and_seam_composition\",\"graphCutDisabled\":true,\"multibandDisabled\":true,\"contrastAwareNarrowFeather\":true"
              <<",\"ringPreferredAtPoles\":true,\"lowFrequencyColourBlend\":true,\"originalProjectionHoleFallback\":true,\"floorDuplicateProjectionDisabled\":true,\"contentAwareSeams\":true"
              <<",\"floorFootprintScale\":"<<floorExpansion.scale<<",\"floorFootprintAnchor\":["<<floorExpansion.anchorX<<","<<floorExpansion.anchorZ<<"]"
              <<",\"floorFootprintAnchorPoints\":"<<floorExpansion.anchorPoints<<",\"floorFootprintAnchorMedianShift\":"<<floorExpansion.anchorMedianShift
              <<",\"floorFootprintRecoverableBefore\":"<<floorExpansion.missingBefore<<",\"floorFootprintRecovered\":"<<floorExpansion.recovered
              <<",\"primaryCoverageBeforeFloorExpansion\":"<<beforeFloorExpansionCoverage
              <<",\"verifiedEdgeNormalMeasurements\":"<<localDiagnostics.edgeMeasurements.size()
+             <<",\"coherentForegroundBands\":"<<localDiagnostics.bands.size()
              <<",\"compositionStripRows\":64,\"compositionThreads\":"<<cv::getNumThreads()
              <<",\"outputWidth\":"<<width<<",\"outputHeight\":"<<width/2
              <<",\"originalCoveragePixels\":"<<originalCoveragePixels<<",\"planeCoveragePixels\":"<<planeCoveragePixels
@@ -1611,6 +1612,15 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 if(k)f<<",";auto m=localDiagnostics.edgeMeasurements[k];
                 f<<"["<<included[m.a]<<","<<included[m.b]<<","<<m.p.x<<","<<m.p.y<<","<<m.d.x<<","<<m.d.y<<","<<m.confidence<<"]";
             }
+            f<<"],\"foregroundBands\":[";
+            for(size_t k=0;k<localDiagnostics.bands.size();++k){
+                if(k)f<<",";const auto& m=localDiagnostics.bands[k];
+                f<<"{\"a\":"<<included[m.a]<<",\"b\":"<<included[m.b]<<",\"x\":"<<m.x
+                 <<",\"top\":"<<m.top<<",\"bottom\":"<<m.bottom<<",\"dy\":"<<m.dy
+                 <<",\"slope\":"<<m.slope<<",\"split\":"<<m.split<<",\"extentA\":["<<m.leftA<<","<<m.rightA
+                 <<"],\"extentB\":["<<m.leftB<<","<<m.rightB<<"],\"supports\":"<<m.supports
+                 <<",\"heldOutBandImprovement\":"<<m.improvement<<",\"validatedBands\":"<<m.validatedBands<<"}";
+            }
             f<<"]}";
         };
         saveProjection("oriented");
@@ -1641,6 +1651,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         env->ThrowNew(c,e.what());
     }
 }
+
 
 
 
