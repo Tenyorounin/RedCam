@@ -23,10 +23,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var options=SphereStitcher.Options()
     private fun devPanel(){
         if(options.openCvOnly){
-            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit matching to predefined overlapping targets","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)")
-            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.targetMatchingMask,options.boundedOpenCvSolve,options.groupedOpenCv)
+            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)")
+            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.boundedOpenCvSolve,options.groupedOpenCv)
             android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV • OpenCV only").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
-                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=checked[3],boundedOpenCvSolve=checked[4],groupedOpenCv=checked[5])}
+                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=false,boundedOpenCvSolve=checked[3],groupedOpenCv=checked[4])}
                 .setNegativeButton("Cancel",null).show()
             return
         }
@@ -52,6 +52,14 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private val poses = mutableMapOf<Int, FloatArray>()
     private val tileRotations = mutableMapOf<Int, Int>()
     private var processing = false
+        set(value) {
+            field=value
+            // Hide both CameraX's live surface and the captured-tile guide
+            // throughout capture export and ZIP reprocessing.
+            if(::preview.isInitialized)preview.visibility=if(value)View.INVISIBLE else View.VISIBLE
+            if(::guide.isInitialized)guide.visibility=if(value)View.INVISIBLE else View.VISIBLE
+            if(value && ::assist.isInitialized)assist.visibility=View.GONE
+        }
     private var sensorWidthMm=0.0
     private var sensorHeightMm=0.0
     private var lastZip: File? = null
@@ -154,7 +162,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         sensors = getSystemService(SENSOR_SERVICE) as SensorManager
         directory = File(getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
-        val root = FrameLayout(this).apply { setOnApplyWindowInsetsListener { v, insets -> v.setPadding(0,insets.systemWindowInsetTop,0,insets.systemWindowInsetBottom + (16*resources.displayMetrics.density).toInt()); insets } }
+        val root = FrameLayout(this).apply { setBackgroundColor(0xff000000.toInt()); setOnApplyWindowInsetsListener { v, insets -> v.setPadding(0,insets.systemWindowInsetTop,0,insets.systemWindowInsetBottom + (16*resources.displayMetrics.density).toInt()); insets } }
         preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
         root.addView(preview, FrameLayout.LayoutParams(-1,-1))
         guide = object : View(this) {

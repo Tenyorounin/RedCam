@@ -912,7 +912,7 @@ object SphereStitcher {
         try{
             require(files.size>=2){"OpenCV needs at least two frames"}
             val expectedMask=targetMatchingMask(files)
-            val mask=if(options.targetMatchingMask)expectedMask else ByteArray(0)
+            val mask=ByteArray(0) // All possible pairs are considered from the first pass.
             val targetLabels=completeTargetIds(files)
             val measuredDirections=if(targetLabels.isNotEmpty())recordedDirections(files) else FloatArray(0)
             report.put("postSolveLocalRefinementRequested",targetLabels.isNotEmpty()).put("recordedDirectionsAvailable",measuredDirections.isNotEmpty())
@@ -922,10 +922,10 @@ object SphereStitcher {
                 .put("groupedReason",if(groupTargets.isNotEmpty())"complete 28-target layout" else if(!options.groupedOpenCv)"disabled in DEV" else "unrecognized or incomplete target layout")
             val allPairs=files.size*(files.size-1)/2
             val maskedPairs=if(mask.isEmpty())allPairs else mask.count{it.toInt()!=0}/2
-            report.put("matchingMaskRequested",options.targetMatchingMask)
+            report.put("matchingMaskRequested",false)
                 .put("matchingMaskApplied",mask.isNotEmpty())
                 .put("candidatePairs",maskedPairs).put("unrestrictedPairs",allPairs)
-                .put("matchingMaskReason",if(mask.isNotEmpty())"fixed 28-target overlap lookup" else if(!options.targetMatchingMask)"unrestricted matching" else "unrecognized or incomplete target layout")
+                .put("matchingMaskReason","unrestricted full-set matching from first pass")
             progress("OpenCV: matching ${files.size} frames ($maskedPairs candidate pairs)")
             // Preserve the successful partial-set behavior; test a bounded OpenCV
             // optimizer on the full set. DEV can restore OpenCV's stock criteria.

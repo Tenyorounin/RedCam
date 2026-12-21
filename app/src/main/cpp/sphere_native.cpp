@@ -739,8 +739,8 @@ struct LocalMesh {
     std::vector<Point2d> delta=std::vector<Point2d>(N,Point2d(0,0));
     Matx33d rinv=Matx33d::eye();
     bool active=false;
-    int evidence=0;
-    double before=-1,after=-1,maxShift=0;
+    int evidence=0,groundPlaneSupports=0,groundDifferentials=0;
+    double before=-1,after=-1,maxShift=0,groundScaleBefore=-1,groundScaleAfter=-1;
     void weights(Point2d p,int* ix,double* w)const{
         const double x=std::max(0.0,std::min(static_cast<double>(G-1),(p.x-lo)*(G-1)/(hi-lo)));
         const double y=std::max(0.0,std::min(static_cast<double>(G-1),(p.y-lo)*(G-1)/(hi-lo)));
@@ -790,7 +790,8 @@ struct LocalMesh {
         return Rect2d(-maxx,-maxy,1+maxx-minx,1+maxy-miny);
     }
 };
-struct MeshObservation {Point2d q,p;double weight;};
+struct MeshObservation {Point2d q,p;double weight;int reference;bool ground;};
+struct GroundDifferential {Point2d a,b,delta;double weight;};
 struct RefinementResult {
     std::vector<LocalMesh> meshes;
     std::vector<CameraParams> guided;
@@ -802,6 +803,77 @@ static double medianValue(std::vector<double> v){
     if(v.empty())return -1;
     std::sort(v.begin(),v.end());return v[v.size()/2];
 }
+// A plane seen from different camera positions has a projective
+// correspondence, not a uniform shift or scale. Fit the local differential
+// only to verified ground-facing observations from one overlapping reference.
+static std::vector<GroundDifferential> groundPerspective(const std::vector<MeshObservation>& obs,int& supports){
+    std::vector<GroundDifferential> result;
+    supports=0;
+    for(int ref=0;ref<28;++ref){
+        std::vector<Point2f> q,p;
+        for(const auto& o:obs)if(o.ground&&o.reference==ref){
+            q.emplace_back(static_cast<float>(o.q.x),static_cast<float>(o.q.y));
+            p.emplace_back(static_cast<float>(o.p.x),static_cast<float>(o.p.y));
+        }
+        if(q.size()<12)continue;
+        Mat H,mask;
+        try{H=cv::findHomography(q,p,RANSAC,0.009,mask,2000,0.995);}
+        catch(const cv::Exception&){continue;}
+        if(H.empty()||mask.empty())continue;
+        const int count=cv::countNonZero(mask);
+        if(count<12||count<0.60*q.size())continue;
+        std::vector<Point2f> qi;
+        for(size_t i=0;i<q.size();++i)if(mask.at<uchar>(static_cast<int>(i)))qi.push_back(q[i]);
+        std::vector<Point2f> hull;cv::convexHull(qi,hull);
+        if(hull.size()<3||cv::contourArea(hull)<0.003)continue;
+        const Matx33d h=matrix33(H);
+        auto map=[&](Point2d x,Point2d& y){
+            const Vec3d v=h*Vec3d(x.x,x.y,1.0);
+            if(!std::isfinite(v[2])||std::abs(v[2])<1e-7)return false;
+            y=Point2d(v[0]/v[2],v[1]/v[2]);
+            return std::isfinite(y.x)&&std::isfinite(y.y);
+        };
+        // Sample throughout the supported hull, not beyond it into buildings,
+        // people or an unobserved section of floor.
+        constexpr double step=0.035;
+        std::vector<Point2d> chosen;
+        const size_t old=result.size();
+        // boundingRect returns integer bounds, so explicitly use normalized extrema.
+        double x0=1.4,x1=-0.4,y0=1.4,y1=-0.4;
+        for(const auto& v:hull){x0=std::min(x0,double(v.x));x1=std::max(x1,double(v.x));y0=std::min(y0,double(v.y));y1=std::max(y1,double(v.y));}
+        for(int gy=0;gy<9;++gy)for(int gx=0;gx<9;++gx){
+            const Point2d center(x0+(x1-x0)*(gx+0.5)/9.0,y0+(y1-y0)*(gy+0.5)/9.0);
+            if(center.x<LocalMesh::lo+step||center.x>LocalMesh::hi-step||
+               center.y<LocalMesh::lo+step||center.y>LocalMesh::hi-step)continue;
+            if(cv::pointPolygonTest(hull,Point2f(center),true)<step)continue;
+            bool near=false;for(const auto& c:chosen)if(cv::norm(c-center)<0.065){near=true;break;}
+            if(near)continue;
+            Point2d ax=center-Point2d(step,0),bx=center+Point2d(step,0);
+            Point2d ay=center-Point2d(0,step),by=center+Point2d(0,step);
+            Point2d pax,pbx,pay,pby;
+            if(!map(ax,pax)||!map(bx,pbx)||!map(ay,pay)||!map(by,pby))continue;
+            const Point2d dx=(pbx-pax)*(1/(2*step)),dy=(pby-pay)*(1/(2*step));
+            const double determinant=dx.x*dy.y-dx.y*dy.x;
+            if(determinant<0.30||determinant>3.5||cv::norm(dx)>2.2||cv::norm(dy)>2.2||
+               cv::norm(dx)<0.35||cv::norm(dy)<0.35)continue;
+            const double weight=0.035*std::min(1.0,count/36.0);
+            result.push_back({ax,bx,dx*(2*step)-(bx-ax),weight});
+            result.push_back({ay,by,dy*(2*step)-(by-ay),weight});
+            chosen.push_back(center);
+        }
+        if(result.size()-old>=6)++supports;
+        else result.resize(old);
+    }
+    return result;
+}
+static double groundScaleError(const LocalMesh& mesh,const std::vector<GroundDifferential>& constraints){
+    std::vector<double> errors;
+    for(const auto& c:constraints){
+        const Point2d predicted=(mesh.source(c.b)-c.b)-(mesh.source(c.a)-c.a);
+        errors.push_back(cv::norm(predicted-c.delta)/cv::norm(c.b-c.a));
+    }
+    return medianValue(errors);
+}
 static Matx33d minimalTurn(Vec3d a,Vec3d b){
     a/=cv::norm(a);b/=cv::norm(b);
     Vec3d axis=a.cross(b);
@@ -810,12 +882,16 @@ static Matx33d minimalTurn(Vec3d a,Vec3d b){
     Mat rot;cv::Rodrigues(axis*(std::atan2(mag,dot)/mag),rot);return matrix33(rot);
 }
 static void fitMesh(LocalMesh& mesh,const std::vector<MeshObservation>& obs,const LocalProjection& base,
-                    const LocalProjection* guide){
+                    const LocalProjection* guide,const LocalMesh* previous=nullptr){
     mesh.evidence=static_cast<int>(obs.size());
     if(obs.size()<12)return;
     std::vector<double> errors;
     for(const auto& o:obs)errors.push_back(cv::norm(o.p-o.q));
     mesh.before=medianValue(errors);
+    const auto scaleConstraints=groundPerspective(obs,mesh.groundPlaneSupports);
+    mesh.groundDifferentials=static_cast<int>(scaleConstraints.size());
+    mesh.groundScaleBefore=groundScaleError(LocalMesh(),scaleConstraints);
+    const double previousScale=previous?groundScaleError(*previous,scaleConstraints):mesh.groundScaleBefore;
     std::vector<Point2d> priors(LocalMesh::N,Point2d(0,0));
     if(guide)for(int y=0;y<LocalMesh::G;++y)for(int x=0;x<LocalMesh::G;++x){
         Point2d q(LocalMesh::lo+(LocalMesh::hi-LocalMesh::lo)*x/(LocalMesh::G-1),
@@ -854,6 +930,14 @@ static void fitMesh(LocalMesh& mesh,const std::vector<MeshObservation>& obs,cons
             const double robust=residual>0.02?0.02/residual:1.0;
             row(ids,w,4,o.p-o.q,o.weight*robust);
         }
+        for(const auto& c:scaleConstraints){
+            int ids[8];double w[8];trial.weights(c.a,ids,w);trial.weights(c.b,ids+4,w+4);
+            const double length=cv::norm(c.b-c.a);
+            for(int j=0;j<4;++j){w[j]/=-length;w[j+4]/=length;}
+            const double err=pass?cv::norm((trial.source(c.b)-c.b)-(trial.source(c.a)-c.a)-c.delta)/length:0;
+            const double robust=err>0.25?0.25/err:1.0;
+            row(ids,w,8,c.delta*(1/length),c.weight*robust);
+        }
         Mat solved;if(!cv::solve(A,B,solved,DECOMP_CHOLESKY))return;
         for(int k=0;k<LocalMesh::N;++k)trial.delta[k]=Point2d(solved.at<double>(k,0),solved.at<double>(k,1));
     }
@@ -867,6 +951,9 @@ static void fitMesh(LocalMesh& mesh,const std::vector<MeshObservation>& obs,cons
         for(const auto& o:obs)errors.push_back(cv::norm(trial.source(o.q)-o.p));
         const double med=medianValue(errors);
         if(med>std::max(0.006,mesh.before*1.02+0.002)||med>0.035)continue;
+        trial.groundScaleAfter=groundScaleError(trial,scaleConstraints);
+        // Do not trade worse tile size/angle for position alignment.
+        if(previousScale>=0&&trial.groundScaleAfter>std::max(0.04,previousScale*1.05+0.005))continue;
         trial.before=mesh.before;trial.after=med;trial.maxShift=0;
         for(auto d:trial.delta)trial.maxShift=std::max(trial.maxShift,cv::norm(d));
         if(trial.maxShift<0.002)continue;
@@ -978,11 +1065,14 @@ static RefinementResult refineLowerGeometry(const std::vector<CameraParams>& cam
             const Point2d p=base[i].normalize(ia==i?l.p:l.q);
             const Point2d other=base[j].normalize(ia==i?l.q:l.p);
             Point2d corrected,q;
-            if(!result.meshes[j].forward(other,corrected)||!base[i].project(base[j].ray(corrected),q))continue;
+            if(!result.meshes[j].forward(other,corrected))continue;
+            const Vec3d world=base[j].ray(corrected);
+            if(!base[i].project(world,q))continue;
             const Point2d d=p-q;
             if(q.x<LocalMesh::lo||q.x>LocalMesh::hi||q.y<LocalMesh::lo||q.y>LocalMesh::hi||
                std::abs(d.x)>0.38||std::abs(d.y)>0.38)continue;
-            obs.push_back({q,p,l.weight*(ids[j]>=9?3.0:1.5)});
+            const bool ground=world[1]>std::sin(20.0*CV_PI/180.0)*cv::norm(world);
+            obs.push_back({q,p,l.weight*(ids[j]>=9?3.0:1.5),j,ground});
         }
         return obs;
     };
@@ -1003,7 +1093,7 @@ static RefinementResult refineLowerGeometry(const std::vector<CameraParams>& cam
     for(int i=0;i<n;++i)if(ids[i]>0&&ids[i]<=8&&anchored[i]){
         LocalMesh candidate;candidate.rinv=base[i].R.t();
         auto obs=observations(i);
-        fitMesh(candidate,obs,base[i],result.guideAvailable[i]?&guided[i]:nullptr);
+        fitMesh(candidate,obs,base[i],result.guideAvailable[i]?&guided[i]:nullptr,&result.meshes[i]);
         if(candidate.active){
             std::vector<double> old;
             for(const auto& o:obs)old.push_back(cv::norm(result.meshes[i].source(o.q)-o.p));
@@ -1014,7 +1104,8 @@ static RefinementResult refineLowerGeometry(const std::vector<CameraParams>& cam
         fitMesh(result.meshes[i],observations(i),base[i],result.guideAvailable[i]?&guided[i]:nullptr);
     }
     for(const auto& m:result.meshes)if(m.active)++result.accepted;
-    report("OpenCV: verified local geometry on "+std::to_string(result.accepted)+" lower/pole images");
+    int planes=0;for(const auto& m:result.meshes)if(m.active)planes+=m.groundPlaneSupports;
+    report("OpenCV: verified local geometry on "+std::to_string(result.accepted)+" lower/pole images ("+std::to_string(planes)+" ground-plane supports)");
     return result;
 }
 
@@ -1170,17 +1261,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(scale<1.0)resize(image,image,Size(),scale,scale,INTER_AREA);
             images.push_back(image);
         }
-        // Use the selected matching mode first. Retry only if OpenCV cannot
-        // connect every frame, using unrestricted candidates and slightly
-        // more permissive native matching parameters.
-        UMat candidateMask;
-        if(matchingMask!=nullptr && env->GetArrayLength(matchingMask)>0) {
-            if(env->GetArrayLength(matchingMask)!=n*n)throw std::runtime_error("Invalid matching mask size");
-            Mat mask(n,n,CV_8U);
-            env->GetByteArrayRegion(matchingMask,0,n*n,reinterpret_cast<jbyte*>(mask.ptr<uchar>()));
-            if(env->ExceptionCheck())return;
-            mask.copyTo(candidateMask);
-        }
+        // Always consider every possible pair from the start. The expected
+        // overlap layout remains a validation/recovery hint, not a mask.
+        (void)matchingMask;
         Mat expectedOverlap;
         if(expectedMask!=nullptr && env->GetArrayLength(expectedMask)>0) {
             if(env->GetArrayLength(expectedMask)!=n*n)throw std::runtime_error("Invalid expected overlap layout");
@@ -1247,7 +1330,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             f<<"],\"nativeWidth\":"<<panoWidth<<",\"nativeHeight\":"<<panoHeight
              <<",\"estimateTransformMs\":"<<estimateMs<<",\"attemptCount\":"<<attemptCount
              <<",\"retryUsed\":"<<(retryUsed?"true":"false")
-             <<",\"finalMatchingMaskApplied\":"<<((!retryUsed&&!candidateMask.empty())?"true":"false")
+             <<",\"finalMatchingMaskApplied\":false"
              <<",\"matchConfidence\":"<<matchConfidence
              <<",\"normalConfidence\":"<<normalConfidence
              <<",\"componentConfidence\":"<<componentConfidence
@@ -1266,6 +1349,10 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             normalConfidence=1.0f;
             componentConfidence=0.4f;
             std::vector<uchar> boosted(n,0);
+            // Prepare dense polar descriptors in the first pass so a weak
+            // pole connection can be recovered BEFORE the camera solve.
+            const bool fullLayout=targetIds.size()==28;
+            if(fullLayout)for(int i=0;i<n;++i)if(targetIds[i]<=8||targetIds[i]>=19)boosted[i]=1;
             if(retryUsed){
                 std::rename(featurePath.c_str(),(report.substr(0,report.find_last_of('/'))+"/opencv-features-attempt1.json").c_str());
                 if(included.size()<static_cast<size_t>(n)){
@@ -1281,7 +1368,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             auto detector=makePtr<AdaptiveSift>(reportStage,boosted);
             stitcher->setFeaturesFinder(detector);
             stitcher->setPanoConfidenceThresh(componentConfidence);
-            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,retryUsed,&verifiedCache));
+            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,fullLayout||retryUsed,&verifiedCache));
             groupedUsed=false;groupedFallback=false;groupedCompleted=0;
             // If a grouped seed already failed global optimization, use the
             // original OpenCV initialization on retry instead of repeating it.
@@ -1296,8 +1383,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             stitcher->setRegistrationResol(-1);
             stitcher->setCompositingResol(-1);
             stitcher->setWarper(makePtr<cv::SphericalWarper>());
-            if(!retryUsed && !candidateMask.empty())stitcher->setMatchingMask(candidateMask);
-            reportStage("OpenCV: detecting image features (attempt "+std::to_string(attemptCount)+")");
+            reportStage(retryUsed?"OpenCV: recovering unresolved full-set geometry":"OpenCV: detecting features for all "+std::to_string(n)+" images");
             included.clear();
             try{
                 status=stitcher->estimateTransform(images);
@@ -1354,17 +1440,33 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         cv::imwrite(diagnosticRoot+"/coverage-before-refinement.png",originalCoverage);
         const int originalCoveragePixels=cv::countNonZero(originalCoverage);
         int meshCoveragePixels=originalCoveragePixels;
+        // A small raw-coverage loss need not veto valid perspective alignment
+        // when the existing source-only ground recovery can fill those pixels.
+        Mat guidedCoverage=Mat::zeros(originalCoverage.size(),CV_8U),withGuided;
+        for(size_t i=0;i<cameras.size();++i)if(refinement.guideAvailable[i])
+            cv::bitwise_or(guidedCoverage,coverage(i,nullptr,refinement.guided[i]),guidedCoverage);
+        cv::bitwise_or(originalCoverage,guidedCoverage,withGuided);
+        const int originalRecoverablePixels=cv::countNonZero(withGuided);
+        int meshRecoverablePixels=originalRecoverablePixels;
         int rejectedCoverageMeshes=0;
         for(size_t i=0;i<cameras.size();++i)if(refinement.meshes[i].active){
             Mat candidate=coverage(i,&refinement.meshes,cameras[i]),combined=Mat::zeros(originalCoverage.size(),CV_8U);
             for(size_t j=0;j<cameras.size();++j)cv::bitwise_or(combined,j==i?candidate:coverageFrames[j],combined);
             const int pixels=cv::countNonZero(combined);
-            if(pixels+64<meshCoveragePixels){
+            cv::bitwise_or(combined,guidedCoverage,withGuided);
+            const int recoverable=cv::countNonZero(withGuided);
+            // Preserve actual coverage and permit at most a quarter-percent
+            // net raw loss, only if guided source photos can cover it.
+            const bool acceptable=pixels+64>=meshCoveragePixels ||
+                (refinement.meshes[i].groundPlaneSupports>0&&
+                 pixels+diagnosticWidth*diagnosticWidth/800>=originalCoveragePixels&&
+                 recoverable+64>=meshRecoverablePixels&&recoverable+64>=originalRecoverablePixels);
+            if(!acceptable){
                 refinement.meshes[i].active=false;++rejectedCoverageMeshes;
-            }else{coverageFrames[i]=candidate;meshCoveragePixels=pixels;}
+            }else{coverageFrames[i]=candidate;meshCoveragePixels=pixels;meshRecoverablePixels=recoverable;}
         }
         refinement.accepted=0;for(const auto& m:refinement.meshes)if(m.active)++refinement.accepted;
-        coverageFrames.clear();originalCoverage.release();
+        coverageFrames.clear();originalCoverage.release();guidedCoverage.release();withGuided.release();
         reportStage("OpenCV: using "+std::to_string(refinement.accepted)+" validated local meshes");
         // setTransform reuses the solved intrinsics and rotations without
         // running feature matching or bundle adjustment again.
@@ -1408,6 +1510,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"verifiedSupplementalFlowPoints\":"<<refinement.flowLinks
              <<",\"gradientAwareSeams\":"<<(refinement.accepted>0?"true":"false")
              <<",\"originalCoveragePixels\":"<<originalCoveragePixels<<",\"meshCoveragePixels\":"<<meshCoveragePixels
+             <<",\"originalRecoverableCoveragePixels\":"<<originalRecoverablePixels
+             <<",\"meshRecoverableCoveragePixels\":"<<meshRecoverablePixels
              <<",\"guidedRecoveredPixels\":"<<guidedRecoveredPixels
              <<",\"estimatedOriginalDown\":["<<down[0]<<","<<down[1]<<","<<down[2]<<"]"
              <<",\"nativeFocal\":"<<focal<<",\"nativeRoi\":["<<roi.x<<","<<roi.y<<","<<roi.width<<","<<roi.height<<"]"
@@ -1427,6 +1531,10 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<",\"containsSkyPole\":"<<(north?"true":"false")<<",\"containsFloorPole\":"<<(south?"true":"false")
                  <<",\"localMeshApplied\":"<<(refinement.meshes[i].active?"true":"false")
                  <<",\"localMeshObservations\":"<<refinement.meshes[i].evidence
+                 <<",\"groundPlaneSupports\":"<<refinement.meshes[i].groundPlaneSupports
+                 <<",\"groundPerspectiveConstraints\":"<<refinement.meshes[i].groundDifferentials
+                 <<",\"groundScaleErrorBefore\":"<<refinement.meshes[i].groundScaleBefore
+                 <<",\"groundScaleErrorAfter\":"<<refinement.meshes[i].groundScaleAfter
                  <<",\"localMedianBeforeNormalized\":"<<refinement.meshes[i].before
                  <<",\"localMedianAfterNormalized\":"<<refinement.meshes[i].after
                  <<",\"localMaxNormalizedDisplacement\":"<<refinement.meshes[i].maxShift
