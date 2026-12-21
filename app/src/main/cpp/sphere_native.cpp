@@ -134,7 +134,13 @@ public:
         :std::runtime_error("OpenCV matching graph does not connect every image"),included(std::move(component)){}
 };
 
+struct GeometricLink {
+    int a,b;
+    cv::Point2f p,q;
+    float weight;
+};
 struct VerifiedMatchCache {
+    std::vector<GeometricLink> geometry;
     std::vector<cv::detail::ImageFeatures> baseline;
     std::vector<cv::detail::MatchesInfo> pairs;
     bool ready=false;
@@ -454,6 +460,24 @@ protected:
             recoverBridges(features,pairs,connected,recoveryLogs);
         saveFeatures(true);
         if(connected.size()!=features.size())throw IncompleteComponent(connected);
+        if(cache_){
+            cache_->geometry.clear();
+            for(int i=0;i<count;++i)for(int j=i+1;j<count;++j){
+                const auto& link=pairs[i*count+j];
+                if(link.H.empty()||link.confidence<=componentConfidence_||link.inliers_mask.size()!=link.matches.size())continue;
+                // The mesh uses only inliers from the already verified match graph.
+                const int stride=std::max(1,link.num_inliers/180);
+                int seen=0;
+                for(size_t k=0;k<link.matches.size();++k){
+                    if(!link.inliers_mask[k]||seen++%stride!=0)continue;
+                    const auto& m=link.matches[k];
+                    if(m.queryIdx<0||m.trainIdx<0||static_cast<size_t>(m.queryIdx)>=features[i].keypoints.size()||
+                       static_cast<size_t>(m.trainIdx)>=features[j].keypoints.size())continue;
+                    cache_->geometry.push_back({i,j,features[i].keypoints[m.queryIdx].pt,features[j].keypoints[m.trainIdx].pt,
+                                                static_cast<float>(std::min(1.5,link.confidence))});
+                }
+            }
+        }
         report_("OpenCV: all images connected; estimating camera rotations");
     }
 };
@@ -684,26 +708,386 @@ static cv::Mat orientSphere(std::vector<CameraParams>& cameras,const std::vector
     return Q;
 }
 
+
+static cv::Matx33d matrix33(const Mat& m){
+    Mat d;m.convertTo(d,CV_64F);
+    return Matx33d(d.at<double>(0,0),d.at<double>(0,1),d.at<double>(0,2),
+                   d.at<double>(1,0),d.at<double>(1,1),d.at<double>(1,2),
+                   d.at<double>(2,0),d.at<double>(2,1),d.at<double>(2,2));
+}
+struct LocalProjection {
+    Matx33d R,K,Ki;
+    Size size;
+    LocalProjection(const CameraParams& c,Size sz):R(matrix33(c.R)),K(matrix33(c.K())),Ki(K.inv()),size(sz){}
+    Point2d normalize(const Point2f& p)const{return Point2d(p.x/std::max(1,size.width-1),p.y/std::max(1,size.height-1));}
+    Vec3d ray(Point2d p)const{return R*(Ki*Vec3d(p.x*(size.width-1),p.y*(size.height-1),1));}
+    bool project(const Vec3d& world,Point2d& p)const{
+        const Vec3d v=K*(R.t()*world);
+        if(v[2]<=1e-7 || !std::isfinite(v[2]))return false;
+        p=Point2d(v[0]/v[2]/std::max(1,size.width-1),v[1]/v[2]/std::max(1,size.height-1));
+        return std::isfinite(p.x)&&std::isfinite(p.y);
+    }
+};
+
+// A normalized, smoothly regularized inverse mesh. It maps each already-
+// projected pixel back to a real source pixel. All middle/upper tiles remain
+// identity. Mesh coordinates are independent of OpenCV's seam/compose scale.
+struct LocalMesh {
+    enum { G=9,N=G*G };
+    static constexpr double lo=-0.4,hi=1.4;
+    std::vector<Point2d> delta=std::vector<Point2d>(N,Point2d(0,0));
+    Matx33d rinv=Matx33d::eye();
+    bool active=false;
+    int evidence=0;
+    double before=-1,after=-1,maxShift=0;
+    void weights(Point2d p,int* ix,double* w)const{
+        const double x=std::max(0.0,std::min(static_cast<double>(G-1),(p.x-lo)*(G-1)/(hi-lo)));
+        const double y=std::max(0.0,std::min(static_cast<double>(G-1),(p.y-lo)*(G-1)/(hi-lo)));
+        const int i=std::min(G-2,static_cast<int>(x)),j=std::min(G-2,static_cast<int>(y));
+        const double a=x-i,b=y-j;
+        ix[0]=j*G+i;ix[1]=ix[0]+1;ix[2]=ix[0]+G;ix[3]=ix[2]+1;
+        w[0]=(1-a)*(1-b);w[1]=a*(1-b);w[2]=(1-a)*b;w[3]=a*b;
+    }
+    Point2d displacement(Point2d p)const{
+        int ix[4];double w[4];weights(p,ix,w);
+        Point2d d(0,0);for(int k=0;k<4;++k)d+=delta[ix[k]]*w[k];return d;
+    }
+    Point2d source(Point2d q)const{return active?q+displacement(q):q;}
+    bool forward(Point2d p,Point2d& q)const{
+        q=p;if(!active)return true;
+        // Invert the small smooth displacement, rather than rewarping a
+        // downsampled intermediate image.
+        for(int k=0;k<12;++k){
+            const Point2d residual=source(q)-p;
+            if(cv::norm(residual)<0.0003)return true;
+            q-=residual*0.7;
+        }
+        return cv::norm(source(q)-p)<0.006;
+    }
+    bool regular()const{
+        const double step=(hi-lo)/(G-1);
+        for(auto d:delta)if(!std::isfinite(d.x)||!std::isfinite(d.y)||std::abs(d.x)>0.38||std::abs(d.y)>0.38)return false;
+        for(int y=0;y<G-1;++y)for(int x=0;x<G-1;++x){
+            const int a=y*G+x,b=a+1,c=a+G,d=c+1;
+            for(int v=0;v<2;++v)for(int u=0;u<2;++u){
+                const Point2d dx=Point2d(1,0)+(v?delta[d]-delta[c]:delta[b]-delta[a])*(1/step);
+                const Point2d dy=Point2d(0,1)+(u?delta[d]-delta[b]:delta[c]-delta[a])*(1/step);
+                const double det=dx.x*dy.y-dx.y*dy.x;
+                if(det<0.30||det>3.5||cv::norm(dx)>2.2||cv::norm(dy)>2.2)return false;
+            }
+        }
+        return true;
+    }
+    // Conservative projected bounds: q=p-d(q). Include every possible
+    // source sample, then let the warped source mask decide real coverage.
+    Rect2d bounds()const{
+        double minx=0,maxx=0,miny=0,maxy=0;
+        if(active)for(const auto& d:delta){
+            minx=std::min(minx,d.x);maxx=std::max(maxx,d.x);
+            miny=std::min(miny,d.y);maxy=std::max(maxy,d.y);
+        }
+        return Rect2d(-maxx,-maxy,1+maxx-minx,1+maxy-miny);
+    }
+};
+struct MeshObservation {Point2d q,p;double weight;};
+struct RefinementResult {
+    std::vector<LocalMesh> meshes;
+    std::vector<CameraParams> guided;
+    std::vector<uchar> guideAvailable;
+    bool sensorGuided=false;
+    int accepted=0,flowLinks=0;
+};
+static double medianValue(std::vector<double> v){
+    if(v.empty())return -1;
+    std::sort(v.begin(),v.end());return v[v.size()/2];
+}
+static Matx33d minimalTurn(Vec3d a,Vec3d b){
+    a/=cv::norm(a);b/=cv::norm(b);
+    Vec3d axis=a.cross(b);
+    const double mag=cv::norm(axis),dot=std::max(-1.0,std::min(1.0,a.dot(b)));
+    if(mag<1e-7)return Matx33d::eye();
+    Mat rot;cv::Rodrigues(axis*(std::atan2(mag,dot)/mag),rot);return matrix33(rot);
+}
+static void fitMesh(LocalMesh& mesh,const std::vector<MeshObservation>& obs,const LocalProjection& base,
+                    const LocalProjection* guide){
+    mesh.evidence=static_cast<int>(obs.size());
+    if(obs.size()<12)return;
+    std::vector<double> errors;
+    for(const auto& o:obs)errors.push_back(cv::norm(o.p-o.q));
+    mesh.before=medianValue(errors);
+    std::vector<Point2d> priors(LocalMesh::N,Point2d(0,0));
+    if(guide)for(int y=0;y<LocalMesh::G;++y)for(int x=0;x<LocalMesh::G;++x){
+        Point2d q(LocalMesh::lo+(LocalMesh::hi-LocalMesh::lo)*x/(LocalMesh::G-1),
+                  LocalMesh::lo+(LocalMesh::hi-LocalMesh::lo)*y/(LocalMesh::G-1)),p;
+        if(guide->project(base.ray(q),p)){
+            Point2d d=p-q;
+            // Bound only the LOCAL warp to prevent folds, never the solved focal length.
+            const double m=std::max(std::abs(d.x),std::abs(d.y));
+            if(m>0.34)d*=0.34/m;
+            priors[y*LocalMesh::G+x]=d;
+        }
+    }
+    LocalMesh trial=mesh;trial.active=true;
+    for(int pass=0;pass<3;++pass){
+        Mat A=Mat::zeros(LocalMesh::N,LocalMesh::N,CV_64F),B=Mat::zeros(LocalMesh::N,2,CV_64F);
+        auto row=[&](const int* ids,const double* weights,int n,Point2d target,double weight){
+            for(int a=0;a<n;++a){
+                B.at<double>(ids[a],0)+=weight*weights[a]*target.x;
+                B.at<double>(ids[a],1)+=weight*weights[a]*target.y;
+                for(int b=0;b<n;++b)A.at<double>(ids[a],ids[b])+=weight*weights[a]*weights[b];
+            }
+        };
+        for(int k=0;k<LocalMesh::N;++k){
+            const double one=1;row(&k,&one,1,priors[k],guide?0.9:1.0);
+            const int x=k%LocalMesh::G,y=k/LocalMesh::G;
+            auto smooth=[&](int other){
+                int ids[]={k,other};double w[]={1,-1};
+                row(ids,w,2,(priors[k]-priors[other])*0.6,3.0);
+            };
+            if(x+1<LocalMesh::G)smooth(k+1);
+            if(y+1<LocalMesh::G)smooth(k+LocalMesh::G);
+        }
+        for(const auto& o:obs){
+            int ids[4];double w[4];trial.weights(o.q,ids,w);
+            const double residual=pass?cv::norm(trial.source(o.q)-o.p):0;
+            const double robust=residual>0.02?0.02/residual:1.0;
+            row(ids,w,4,o.p-o.q,o.weight*robust);
+        }
+        Mat solved;if(!cv::solve(A,B,solved,DECOMP_CHOLESKY))return;
+        for(int k=0;k<LocalMesh::N;++k)trial.delta[k]=Point2d(solved.at<double>(k,0),solved.at<double>(k,1));
+    }
+    // Line search towards the unmodified projection eliminates folded or
+    // extreme cells, and rejects fits that make verified alignment worse.
+    const auto original=trial.delta;
+    for(double scale:{1.0,0.75,0.5,0.25}){
+        for(int k=0;k<LocalMesh::N;++k)trial.delta[k]=original[k]*scale;
+        if(!trial.regular())continue;
+        errors.clear();
+        for(const auto& o:obs)errors.push_back(cv::norm(trial.source(o.q)-o.p));
+        const double med=medianValue(errors);
+        if(med>std::max(0.006,mesh.before*1.02+0.002)||med>0.035)continue;
+        trial.before=mesh.before;trial.after=med;trial.maxShift=0;
+        for(auto d:trial.delta)trial.maxShift=std::max(trial.maxShift,cv::norm(d));
+        if(trial.maxShift<0.002)continue;
+        mesh=std::move(trial);return;
+    }
+}
+
+static std::vector<GeometricLink> extendLocalEvidence(const std::vector<GeometricLink>& original,
+                           const std::vector<Mat>& images,const std::vector<int>& targets,int& flowCount){
+    auto extended=original;flowCount=0;
+    if(targets.size()!=images.size())return extended;
+    const int n=static_cast<int>(images.size());
+    std::vector<std::vector<GeometricLink>> groups(n*n);
+    for(const auto& l:original)if(targets[l.a]<=8||targets[l.b]<=8)groups[l.a*n+l.b].push_back(l);
+    for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
+        const auto& group=groups[i*n+j];if(group.size()<12)continue;
+        try{
+            std::vector<Point2f> p,q;for(const auto& l:group){p.push_back(l.p);q.push_back(l.q);}
+            Mat inliers,H=cv::findHomography(p,q,RANSAC,2.5,inliers);
+            if(H.empty()||cv::countNonZero(inliers)<12)continue;
+            std::vector<Point2f> hull;cv::convexHull(p,hull);
+            if(cv::contourArea(hull)<0.0015*images[i].size().area())continue;
+            std::vector<Point> polygon;for(auto x:hull)polygon.emplace_back(cvRound(x.x),cvRound(x.y));
+            Mat a,b,warped,valid,area=Mat::zeros(images[i].size(),CV_8U);
+            cvtColor(images[i],a,COLOR_BGR2GRAY);cvtColor(images[j],b,COLOR_BGR2GRAY);
+            warpPerspective(b,warped,H,a.size(),INTER_LINEAR|WARP_INVERSE_MAP,BORDER_CONSTANT);
+            Mat source(b.size(),CV_8U,Scalar(255));
+            warpPerspective(source,valid,H,a.size(),INTER_NEAREST|WARP_INVERSE_MAP,BORDER_CONSTANT);
+            fillConvexPoly(area,polygon,Scalar(255));
+            dilate(area,area,getStructuringElement(MORPH_ELLIPSE,Size(31,31)));
+            erode(valid,valid,getStructuringElement(MORPH_RECT,Size(11,11)));
+            bitwise_and(area,valid,area);
+            std::vector<Point2f> corners,tracked,back;
+            goodFeaturesToTrack(a,corners,80,0.015,16.0,area);
+            if(corners.size()<6)continue;
+            std::vector<uchar> st1,st2;std::vector<float> er1,er2;
+            tracked=corners;
+            cv::calcOpticalFlowPyrLK(a,warped,corners,tracked,st1,er1,Size(21,21),2,
+                                      TermCriteria(TermCriteria::COUNT|TermCriteria::EPS,20,0.03),OPTFLOW_USE_INITIAL_FLOW);
+            back=corners;
+            cv::calcOpticalFlowPyrLK(warped,a,tracked,back,st2,er2,Size(21,21),2,
+                                      TermCriteria(TermCriteria::COUNT|TermCriteria::EPS,20,0.03),OPTFLOW_USE_INITIAL_FLOW);
+            std::vector<Point2f> mapped;perspectiveTransform(tracked,mapped,H);
+            for(size_t k=0;k<corners.size();++k){
+                if(!st1[k]||!st2[k]||er1[k]>20||er2[k]>20||cv::norm(back[k]-corners[k])>0.9||cv::norm(tracked[k]-corners[k])>12)continue;
+                const auto x=mapped[k];
+                if(x.x<5||x.y<5||x.x>=b.cols-5||x.y>=b.rows-5||!std::isfinite(x.x)||!std::isfinite(x.y))continue;
+                // These local correspondences supplement, but never outweigh,
+                // the original verified SIFT inliers. No new pair is created.
+                extended.push_back({i,j,corners[k],x,0.30f});++flowCount;
+            }
+        }catch(const cv::Exception&){continue;}
+    }
+    return extended;
+}
+
+static RefinementResult refineLowerGeometry(const std::vector<CameraParams>& cameras,const std::vector<Mat>& images,
+                                           const std::vector<int>& included,const std::vector<int>& targets,
+                                           const std::vector<Vec3d>& sensor,const std::vector<GeometricLink>& links,
+                                           const StageReporter& report){
+    RefinementResult result;const int n=static_cast<int>(cameras.size());
+    result.meshes.resize(n);result.guided=cameras;result.guideAvailable.assign(n,0);
+    if(n!=28||targets.size()!=28)return result;
+    std::vector<int> ids(n),position(n,-1);
+    std::vector<LocalProjection> base;
+    for(int i=0;i<n;++i){
+        ids[i]=targets.at(included[i]);position[included[i]]=i;
+        base.emplace_back(cameras[i],images.at(included[i]).size());
+        result.meshes[i].rinv=base.back().R.t();
+    }
+    // Only directions, not raw sensor roll or focal, are used. Align the
+    // sensor's gravity frame to the successful middle ring's heading.
+    if(sensor.size()==static_cast<size_t>(n)){
+        double cosine=0,sine=0;
+        for(int i=0;i<n;++i)if(ids[i]>=9&&ids[i]<=18){
+            const Vec3d a=sensor[included[i]],b=cameraDirection(cameras[i]);
+            const double x=a[0],z=a[1];
+            cosine+=x*b[0]+z*b[2];sine+=z*b[0]-x*b[2];
+        }
+        const double strength=std::hypot(cosine,sine);
+        if(strength>5.0){
+            const double c=cosine/strength,s=sine/strength;result.sensorGuided=true;
+            for(int i=0;i<n;++i)if(ids[i]<=8){
+                const auto a=sensor[included[i]];
+                Vec3d wanted(c*a[0]+s*a[1],-a[2],-s*a[0]+c*a[1]);
+                const Vec3d original=cameraDirection(cameras[i]);
+                const double angle=std::acos(std::max(-1.0,std::min(1.0,original.dot(wanted))));
+                if(!std::isfinite(angle)||angle>35*CV_PI/180)continue;
+                Mat(minimalTurn(original,wanted)*base[i].R).convertTo(result.guided[i].R,CV_32F);
+                result.guideAvailable[i]=1;
+            }
+        }
+    }
+    std::vector<LocalProjection> guided;
+    for(int i=0;i<n;++i)guided.emplace_back(result.guided[i],base[i].size);
+    report("OpenCV: checking local overlap with forward/backward optical flow");
+    const auto localLinks=extendLocalEvidence(links,images,targets,result.flowLinks);
+    report("OpenCV: verified "+std::to_string(result.flowLinks)+" supplemental local flow points");
+    std::vector<uchar> anchored(n,0),processed(n,0);
+    for(int i=0;i<n;++i)if(ids[i]>=9){anchored[i]=1;processed[i]=1;}
+    auto observations=[&](int i){
+        std::vector<MeshObservation> obs;
+        for(const auto& l:localLinks){
+            const int ia=position[l.a],ib=position[l.b];
+            if(ia!=i&&ib!=i)continue;
+            const int j=ia==i?ib:ia;
+            if(j<0||!anchored[j]||ids[j]==0||(ids[i]==0&&ids[j]>=9))continue;
+            const Point2d p=base[i].normalize(ia==i?l.p:l.q);
+            const Point2d other=base[j].normalize(ia==i?l.q:l.p);
+            Point2d corrected,q;
+            if(!result.meshes[j].forward(other,corrected)||!base[i].project(base[j].ray(corrected),q))continue;
+            const Point2d d=p-q;
+            if(q.x<LocalMesh::lo||q.x>LocalMesh::hi||q.y<LocalMesh::lo||q.y>LocalMesh::hi||
+               std::abs(d.x)>0.38||std::abs(d.y)>0.38)continue;
+            obs.push_back({q,p,l.weight*(ids[j]>=9?3.0:1.5)});
+        }
+        return obs;
+    };
+    // Grow outward from fixed middle-ring anchors. The weakly connected
+    // floor may use the lower ring, but never pulls the lower ring around.
+    for(int pass=0;pass<8;++pass){
+        int best=-1;std::vector<MeshObservation> chosen;
+        for(int i=0;i<n;++i)if(!processed[i]&&ids[i]>0&&ids[i]<=8){
+            auto obs=observations(i);
+            if(obs.size()>chosen.size()){best=i;chosen=std::move(obs);}
+        }
+        if(best<0||chosen.size()<12)break;
+        fitMesh(result.meshes[best],chosen,base[best],result.guideAvailable[best]?&guided[best]:nullptr);
+        anchored[best]=1;processed[best]=1;
+    }
+    // Give each lower frame one more fit against all its anchored neighbors.
+    // Keep its prior solution if the joint local fit cannot pass the checks.
+    for(int i=0;i<n;++i)if(ids[i]>0&&ids[i]<=8&&anchored[i]){
+        LocalMesh candidate;candidate.rinv=base[i].R.t();
+        auto obs=observations(i);
+        fitMesh(candidate,obs,base[i],result.guideAvailable[i]?&guided[i]:nullptr);
+        if(candidate.active){
+            std::vector<double> old;
+            for(const auto& o:obs)old.push_back(cv::norm(result.meshes[i].source(o.q)-o.p));
+            if(candidate.after<=medianValue(old)+0.002)result.meshes[i]=std::move(candidate);
+        }
+    }
+    for(int i=0;i<n;++i)if(ids[i]==0){
+        fitMesh(result.meshes[i],observations(i),base[i],result.guideAvailable[i]?&guided[i]:nullptr);
+    }
+    for(const auto& m:result.meshes)if(m.active)++result.accepted;
+    report("OpenCV: verified local geometry on "+std::to_string(result.accepted)+" lower/pole images");
+    return result;
+}
+
 // Keep OpenCV's spherical projector, but correct its bounds for real pole
 // visibility and add periodic padding wherever a frame reaches the longitude cut.
 // This changes neither image feature matches nor relative camera orientations.
 class PoleSafeWarper : public cv::detail::SphericalWarper {
+    const std::vector<LocalMesh>* meshes_;
+    const LocalMesh* mesh()const{
+        if(!meshes_)return nullptr;
+        for(const auto& m:*meshes_)if(m.active){
+            double error=0;for(int k=0;k<9;++k)error+=std::abs(m.rinv.val[k]-projector_.rinv[k]);
+            if(error<0.001)return &m;
+        }
+        return nullptr;
+    }
 public:
-    explicit PoleSafeWarper(float scale):cv::detail::SphericalWarper(scale){}
+    explicit PoleSafeWarper(float scale,const std::vector<LocalMesh>* meshes=nullptr)
+        :cv::detail::SphericalWarper(scale),meshes_(meshes){}
+    Rect buildMaps(Size sz,InputArray K,InputArray R,OutputArray xmap,OutputArray ymap) override {
+        const Rect roi=cv::detail::SphericalWarper::buildMaps(sz,K,R,xmap,ymap);
+        const LocalMesh* m=mesh();if(!m)return roi;
+        Mat mx=xmap.getMat(),my=ymap.getMat();
+        const double w=std::max(1,sz.width-1),h=std::max(1,sz.height-1);
+        // OpenCV produces the inverse perspective maps. Adjust the maps,
+        // not the images, so the final pixels are sampled only once.
+        cv::parallel_for_(Range(0,mx.rows),[&](const Range& range){
+            for(int y=range.start;y<range.end;++y){
+                float* px=mx.ptr<float>(y);float* py=my.ptr<float>(y);
+                for(int x=0;x<mx.cols;++x){
+                    if(px[x]==-1.f&&py[x]==-1.f)continue;
+                    const double u=px[x]/w,v=py[x]/h;
+                    if(!std::isfinite(u)||!std::isfinite(v)||u<LocalMesh::lo||u>LocalMesh::hi||
+                       v<LocalMesh::lo||v>LocalMesh::hi){px[x]=py[x]=-1.f;continue;}
+                    const auto p=m->source(Point2d(u,v));
+                    px[x]=static_cast<float>(p.x*w);py[x]=static_cast<float>(p.y*h);
+                }
+            }
+        });
+        return roi;
+    }
 protected:
     void detectResultRoi(cv::Size size,cv::Point& tl,cv::Point& br) override {
-        detectResultRoiByBorder(size,tl,br);
+        const LocalMesh* m=mesh();
+        const Rect2d bounds=m?m->bounds():Rect2d(0,0,1,1);
+        if(!m)detectResultRoiByBorder(size,tl,br);
+        else{
+            const double w=std::max(1,size.width-1),h=std::max(1,size.height-1);
+            const float left=static_cast<float>(bounds.x*w),right=static_cast<float>((bounds.x+bounds.width)*w);
+            const float top=static_cast<float>(bounds.y*h),bottom=static_cast<float>((bounds.y+bounds.height)*h);
+            float minx=1e20f,miny=1e20f,maxx=-1e20f,maxy=-1e20f;
+            auto sample=[&](float x,float y){
+                float u,v;projector_.mapForward(x,y,u,v);
+                if(!std::isfinite(u)||!std::isfinite(v))return;
+                minx=std::min(minx,u);miny=std::min(miny,v);maxx=std::max(maxx,u);maxy=std::max(maxy,v);
+            };
+            const int steps=std::max(size.width,size.height)+1;
+            for(int k=0;k<=steps;++k){
+                const float t=static_cast<float>(k)/steps;
+                sample(left+(right-left)*t,top);sample(left+(right-left)*t,bottom);
+                sample(left,top+(bottom-top)*t);sample(right,top+(bottom-top)*t);
+            }
+            if(minx>maxx||miny>maxy)throw std::runtime_error("Invalid local mesh projection bounds");
+            tl=Point(static_cast<int>(std::floor(minx)),static_cast<int>(std::floor(miny)));
+            br=Point(static_cast<int>(std::ceil(maxx)),static_cast<int>(std::ceil(maxy)));
+        }
         const float half=static_cast<float>(CV_PI)*projector_.scale;
         const int edge=static_cast<int>(std::ceil(half));
         const int pad=std::max(4,static_cast<int>(std::ceil(projector_.scale*0.10f)));
-        // A pole is inside only if its camera-space depth is positive and its
-        // backward-projected pixel is inside the actual source image.
         auto containsPole=[&](float direction){
             const float depth=direction*projector_.k_rinv[7];
             if(depth<=1e-6f)return false;
-            const float x=direction*projector_.k_rinv[1]/depth;
-            const float y=direction*projector_.k_rinv[4]/depth;
-            return x>=0 && x<=size.width-1 && y>=0 && y<=size.height-1;
+            const double x=direction*projector_.k_rinv[1]/depth/std::max(1,size.width-1);
+            const double y=direction*projector_.k_rinv[4]/depth/std::max(1,size.height-1);
+            return x>=bounds.x && x<=bounds.x+bounds.width && y>=bounds.y && y<=bounds.y+bounds.height;
         };
         const bool north=containsPole(-1.f),south=containsPole(1.f);
         if(north)tl.y=0;
@@ -715,9 +1099,11 @@ protected:
     }
 };
 class PoleSafeWarperCreator : public cv::WarperCreator {
+    const std::vector<LocalMesh>* meshes_;
 public:
+    explicit PoleSafeWarperCreator(const std::vector<LocalMesh>* meshes=nullptr):meshes_(meshes){}
     cv::Ptr<cv::detail::RotationWarper> create(float scale) const override {
-        return cv::makePtr<PoleSafeWarper>(scale);
+        return cv::makePtr<PoleSafeWarper>(scale,meshes_);
     }
 };
 class DiagnosticSeamFinder : public cv::detail::SeamFinder {
@@ -746,7 +1132,7 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jint maxIterations,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jint maxIterations,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -810,6 +1196,17 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             auto sorted=targetIds;
             std::sort(sorted.begin(),sorted.end());
             for(int i=0;i<n;++i)if(sorted[i]!=i)throw std::runtime_error("Invalid grouped target IDs");
+        }
+        std::vector<Vec3d> sensor;
+        if(recordedDirections!=nullptr&&env->GetArrayLength(recordedDirections)==n*3){
+            std::vector<jfloat> data(n*3);
+            env->GetFloatArrayRegion(recordedDirections,0,n*3,data.data());
+            if(env->ExceptionCheck())return;
+            for(int i=0;i<n;++i){
+                Vec3d d(data[3*i],data[3*i+1],data[3*i+2]);const double norm=cv::norm(d);
+                if(!std::isfinite(norm)||norm<0.9||norm>1.1){sensor.clear();break;}
+                sensor.push_back(d/norm);
+            }
         }
         // One compact contact sheet shows exactly what each labeled source
         // photograph contains, including both poles, even if stitching fails.
@@ -931,12 +1328,48 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         for(const auto& c:cameras)originalDirections.push_back(cameraDirection(c));
         cv::Vec3d down;bool oriented=false;
         orientSphere(cameras,included,targetIds,down,oriented);
+        reportStage("OpenCV: refining local lower-ring geometry using verified matches");
+        auto refinement=refineLowerGeometry(cameras,images,included,targetIds,sensor,verifiedCache.geometry,reportStage);
+        verifiedCache.geometry.clear();
+        const auto diagnosticRoot=report.substr(0,report.find_last_of('/'));
+        constexpr int diagnosticWidth=1024;
+        const float coverageFocal=static_cast<float>(diagnosticWidth/(2.0*CV_PI));
+        // Compare source coverage before and after refinement at the same
+        // angular resolution, rejecting any material coverage regression.
+        auto coverage=[&](size_t i,const std::vector<LocalMesh>* meshes,const CameraParams& camera){
+            PoleSafeWarper w(coverageFocal,meshes);
+            Mat k;camera.K().convertTo(k,CV_32F);
+            Mat mask(images.at(included[i]).size(),CV_8U,Scalar(255)),warped;
+            const Point corner=w.warp(mask,k,camera.R,INTER_NEAREST,BORDER_CONSTANT,warped);
+            return fullSphereCanvas(warped,Rect(corner,warped.size()),coverageFocal,diagnosticWidth,INTER_NEAREST);
+        };
+        std::vector<Mat> coverageFrames;
+        Mat originalCoverage=Mat::zeros(diagnosticWidth/2,diagnosticWidth,CV_8U);
+        for(size_t i=0;i<cameras.size();++i){
+            coverageFrames.push_back(coverage(i,nullptr,cameras[i]));
+            cv::bitwise_or(originalCoverage,coverageFrames.back(),originalCoverage);
+        }
+        cv::imwrite(diagnosticRoot+"/coverage-before-refinement.png",originalCoverage);
+        const int originalCoveragePixels=cv::countNonZero(originalCoverage);
+        int meshCoveragePixels=originalCoveragePixels;
+        int rejectedCoverageMeshes=0;
+        for(size_t i=0;i<cameras.size();++i)if(refinement.meshes[i].active){
+            Mat candidate=coverage(i,&refinement.meshes,cameras[i]),combined=Mat::zeros(originalCoverage.size(),CV_8U);
+            for(size_t j=0;j<cameras.size();++j)cv::bitwise_or(combined,j==i?candidate:coverageFrames[j],combined);
+            const int pixels=cv::countNonZero(combined);
+            if(pixels+64<meshCoveragePixels){
+                refinement.meshes[i].active=false;++rejectedCoverageMeshes;
+            }else{coverageFrames[i]=candidate;meshCoveragePixels=pixels;}
+        }
+        refinement.accepted=0;for(const auto& m:refinement.meshes)if(m.active)++refinement.accepted;
+        coverageFrames.clear();originalCoverage.release();
+        reportStage("OpenCV: using "+std::to_string(refinement.accepted)+" validated local meshes");
         // setTransform reuses the solved intrinsics and rotations without
         // running feature matching or bundle adjustment again.
         if(stitcher->setTransform(images,cameras,included)!=Stitcher::OK)
             throw std::runtime_error("OpenCV could not restore oriented cameras");
-        stitcher->setWarper(makePtr<PoleSafeWarperCreator>());
-        auto diagnosticSeams=makePtr<DiagnosticSeamFinder>(stitcher->seamFinder());
+        stitcher->setWarper(makePtr<PoleSafeWarperCreator>(&refinement.meshes));
+        auto diagnosticSeams=makePtr<DiagnosticSeamFinder>(refinement.accepted>0?cv::Ptr<cv::detail::SeamFinder>(makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR_GRAD)):stitcher->seamFinder());
         stitcher->setSeamFinder(diagnosticSeams);
         std::vector<double> focals;
         for(const auto& camera:cameras)focals.push_back(camera.focal);
@@ -944,7 +1377,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         size_t mid=focals.size()/2;
         const float focal=static_cast<float>(focals.size()%2?focals[mid]:(focals[mid-1]+focals[mid])*0.5);
         if(!std::isfinite(focal)||focal<=0||focal>10000)throw std::runtime_error("Invalid solved spherical scale");
-        PoleSafeWarper warper(focal);
+        PoleSafeWarper warper(focal,&refinement.meshes);
         std::vector<Point> corners;
         std::vector<Size> sizes;
         std::vector<Mat> intrinsics;
@@ -957,17 +1390,23 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         const Rect roi=resultRoi(corners,sizes);
         if(roi.width<=0||roi.height<=0||static_cast<int64_t>(roi.width)*roi.height>32000000)
             throw std::runtime_error("OpenCV estimated an excessive panorama extent");
-        const auto diagnosticRoot=report.substr(0,report.find_last_of('/'));
         auto angle=[](double radians){return radians*180.0/CV_PI;};
         auto pitch=[&](const cv::Vec3d& d){return angle(std::asin(std::max(-1.0,std::min(1.0,-d[1]))));};
         auto yaw=[&](const cv::Vec3d& d){return angle(std::atan2(d[0],d[2]));};
         std::vector<int> frameCoverage(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=-1;
-        constexpr int diagnosticWidth=1024;
+        int guidedRecoveredPixels=-1;
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
              <<",\"orientationMethod\":\"middle-ring plane with upper/lower sign\",\"relativeCameraGeometryChanged\":false"
+             <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
+             <<",\"sensorDirectionGuidanceAvailable\":"<<(refinement.sensorGuided?"true":"false")
+             <<",\"acceptedLocalMeshes\":"<<refinement.accepted<<",\"rejectedCoverageMeshes\":"<<rejectedCoverageMeshes
+             <<",\"verifiedSupplementalFlowPoints\":"<<refinement.flowLinks
+             <<",\"gradientAwareSeams\":"<<(refinement.accepted>0?"true":"false")
+             <<",\"originalCoveragePixels\":"<<originalCoveragePixels<<",\"meshCoveragePixels\":"<<meshCoveragePixels
+             <<",\"guidedRecoveredPixels\":"<<guidedRecoveredPixels
              <<",\"estimatedOriginalDown\":["<<down[0]<<","<<down[1]<<","<<down[2]<<"]"
              <<",\"nativeFocal\":"<<focal<<",\"nativeRoi\":["<<roi.x<<","<<roi.y<<","<<roi.width<<","<<roi.height<<"]"
              <<",\"periodicPadding\":true,\"coverageMapWidth\":"<<diagnosticWidth<<",\"coverageMapHeight\":"<<diagnosticWidth/2
@@ -984,6 +1423,13 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<",\"originalYawDeg\":"<<yaw(originalDirections[i])<<",\"originalPitchDeg\":"<<pitch(originalDirections[i])
                  <<",\"yawDeg\":"<<yaw(d)<<",\"pitchDeg\":"<<pitch(d)<<",\"focal\":"<<cameras[i].focal
                  <<",\"containsSkyPole\":"<<(north?"true":"false")<<",\"containsFloorPole\":"<<(south?"true":"false")
+                 <<",\"localMeshApplied\":"<<(refinement.meshes[i].active?"true":"false")
+                 <<",\"localMeshObservations\":"<<refinement.meshes[i].evidence
+                 <<",\"localMedianBeforeNormalized\":"<<refinement.meshes[i].before
+                 <<",\"localMedianAfterNormalized\":"<<refinement.meshes[i].after
+                 <<",\"localMaxNormalizedDisplacement\":"<<refinement.meshes[i].maxShift
+                 <<",\"recordedDirectionAvailable\":"<<(refinement.guideAvailable[i]?"true":"false")
+                 <<",\"guidedPitchDeg\":"<<pitch(cameraDirection(refinement.guided[i]))
                  <<",\"rawNativeCoveragePixels\":"<<frameCoverage[i]
                  <<",\"seamInputPixels\":"<<(i<diagnosticSeams->before.size()?diagnosticSeams->before[i]:-1)
                  <<",\"seamSelectedPixels\":"<<(i<diagnosticSeams->after.size()?diagnosticSeams->after[i]:-1)
@@ -1035,6 +1481,53 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             finalMask(dest).setTo(Scalar(255),better);
         }
         bestDistance.release();missing.release();
+        // A second, independently projected source may recover real coverage
+        // where the optimized geometry still leaves a hole. It must never
+        // overwrite a pixel already supported by the primary composition.
+        Mat priorToGuided=finalMask.clone();
+        cv::bitwise_not(finalMask,missing);
+        // Limit secondary recovery to the real sphere; the padded longitude
+        // bands are only a seam-composition workspace.
+        Rect centralArea=canonical & roi;
+        if(!centralArea.empty()){
+            Rect c(centralArea.tl()-roi.tl(),centralArea.size());
+            Mat clipped=Mat::zeros(missing.size(),CV_8U);missing(c).copyTo(clipped(c));missing=clipped;
+        }
+        const Rect guideRegion=cv::boundingRect(missing);
+        const int missingNative=cv::countNonZero(missing);
+        if(missingNative>0&&refinement.sensorGuided){
+            reportStage("OpenCV: recovering remaining gaps from recorded capture directions");
+            PoleSafeWarper guidedWarper(focal);
+            for(size_t i=0;i<cameras.size();++i)if(refinement.guideAvailable[i]){
+                const Mat& image=images.at(included[i]);
+                Mat sourceMask(image.size(),CV_8U,Scalar(255)),warpedMask;
+                const Point corner=guidedWarper.warp(sourceMask,intrinsics[i],refinement.guided[i].R,INTER_NEAREST,BORDER_CONSTANT,warpedMask);
+                const Rect frameRect(corner,warpedMask.size());
+                const Rect region(guideRegion.tl()+roi.tl(),guideRegion.size());
+                const Rect shared=frameRect & roi & region;
+                if(shared.empty())continue;
+                const Rect local(shared.tl()-frameRect.tl(),shared.size()),dest(shared.tl()-roi.tl(),shared.size());
+                const Rect scoreDest(dest.tl()-guideRegion.tl(),dest.size());
+                Mat repair;cv::bitwise_and(missing(dest),warpedMask(local),repair);
+                if(cv::countNonZero(repair)==0)continue;
+                if(bestDistance.empty())bestDistance=Mat::zeros(guideRegion.size(),CV_32F);
+                Mat imageWarped,distance,better;
+                guidedWarper.warp(image,intrinsics[i],refinement.guided[i].R,INTER_LINEAR,BORDER_REFLECT,imageWarped);
+                exposure->apply(static_cast<int>(i),corner,imageWarped,warpedMask);
+                cv::distanceTransform(warpedMask,distance,DIST_L2,3);
+                cv::compare(distance(local),bestDistance(scoreDest),better,CMP_GT);
+                cv::bitwise_and(better,repair,better);
+                imageWarped(local).copyTo(pano(dest),better);
+                distance(local).copyTo(bestDistance(scoreDest),better);
+                finalMask(dest).setTo(Scalar(255),better);
+            }
+        }
+        bestDistance.release();missing.release();
+        Mat guideMask;cv::bitwise_not(priorToGuided,guideMask);cv::bitwise_and(finalMask,guideMask,guideMask);
+        priorToGuided.release();
+        Mat guideMap=fullSphereCanvas(guideMask,roi,focal,diagnosticWidth,INTER_NEAREST);
+        guideMask.release();guidedRecoveredPixels=cv::countNonZero(guideMap);
+        cv::imwrite(diagnosticRoot+"/coverage-direction-recovered.png",guideMap);
         Mat beforeMap=fullSphereCanvas(raw,roi,focal,diagnosticWidth,INTER_NEAREST);
         Mat afterMap=fullSphereCanvas(post,roi,focal,diagnosticWidth,INTER_NEAREST);
         Mat finalMap=fullSphereCanvas(finalMask,roi,focal,diagnosticWidth,INTER_NEAREST);

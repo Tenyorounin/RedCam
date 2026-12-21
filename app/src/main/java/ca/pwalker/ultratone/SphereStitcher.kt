@@ -882,6 +882,22 @@ object SphereStitcher {
             if((targetOverlapMasks[a] and (1 shl b))!=0) 1.toByte() else 0.toByte()
         }
     }
+    // Only the recorded optical axis is used as a weak guide to local
+    // post-solve geometry. Older ZIPs lacking pose data use verified matches.
+    private fun recordedDirections(files:List<File>):FloatArray {
+        val directions=FloatArray(files.size*3)
+        for(i in files.indices){
+            val pose=runCatching{
+                JSONObject(File(files[i].parentFile,files[i].nameWithoutExtension+".json").readText()).getJSONArray("rotationMatrix")
+            }.getOrNull() ?: return FloatArray(0)
+            if(pose.length()!=9)return FloatArray(0)
+            val x=-pose.optDouble(2,Double.NaN);val y=-pose.optDouble(5,Double.NaN);val z=-pose.optDouble(8,Double.NaN)
+            val length=sqrt(x*x+y*y+z*z)
+            if(!length.isFinite() || length !in 0.9..1.1)return FloatArray(0)
+            directions[3*i]=(x/length).toFloat();directions[3*i+1]=(y/length).toFloat();directions[3*i+2]=(z/length).toFloat()
+        }
+        return directions
+    }
     private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,progress:(String)->Unit){
         val diagnostics=File(dir,"sphere-diagnostics").apply{deleteRecursively();mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
@@ -898,6 +914,8 @@ object SphereStitcher {
             val expectedMask=targetMatchingMask(files)
             val mask=if(options.targetMatchingMask)expectedMask else ByteArray(0)
             val targetLabels=completeTargetIds(files)
+            val measuredDirections=if(targetLabels.isNotEmpty())recordedDirections(files) else FloatArray(0)
+            report.put("postSolveLocalRefinementRequested",targetLabels.isNotEmpty()).put("recordedDirectionsAvailable",measuredDirections.isNotEmpty())
             val groupTargets=if(options.groupedOpenCv)targetLabels else IntArray(0)
             report.put("groupedRequested",options.groupedOpenCv)
                 .put("groupedEligible",groupTargets.isNotEmpty())
@@ -914,7 +932,7 @@ object SphereStitcher {
             val maxIterations=if(options.boundedOpenCvSolve && files.size>=28)100 else 0
             report.put("bundleAdjustmentMaxIterations",if(maxIterations>0)maxIterations else 1000)
             report.put("bundleAdjustmentBounded",maxIterations>0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,maxIterations,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,maxIterations,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
