@@ -895,7 +895,8 @@ object SphereStitcher {
         val started=android.os.SystemClock.elapsedRealtime()
         try{
             require(files.size>=2){"OpenCV needs at least two frames"}
-            val mask=if(options.targetMatchingMask)targetMatchingMask(files) else ByteArray(0)
+            val expectedMask=targetMatchingMask(files)
+            val mask=if(options.targetMatchingMask)expectedMask else ByteArray(0)
             val groupTargets=if(options.groupedOpenCv)completeTargetIds(files) else IntArray(0)
             report.put("groupedRequested",options.groupedOpenCv)
                 .put("groupedEligible",groupTargets.isNotEmpty())
@@ -912,7 +913,7 @@ object SphereStitcher {
             val maxIterations=if(options.boundedOpenCvSolve && files.size>=28)100 else 0
             report.put("bundleAdjustmentMaxIterations",if(maxIterations>0)maxIterations else 1000)
             report.put("bundleAdjustmentBounded",maxIterations>0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,groupTargets,maxIterations,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,groupTargets,maxIterations,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
@@ -931,6 +932,7 @@ object SphereStitcher {
             if(featureData!=null)report.put("featureMatching",featureData)
             val frameFeatures=featureData?.optJSONArray("frames")
             report.put("connectedFrames",selected.size)
+            report.put("disconnectedFiles",org.json.JSONArray(files.indices.filter{it !in selected}.map{files[it].name}))
             report.put("perFrame",org.json.JSONArray(files.indices.map{i->
                 val feature=frameFeatures?.optJSONObject(i)
                 val insufficient=feature?.optBoolean("insufficientFeatures",false)==true
