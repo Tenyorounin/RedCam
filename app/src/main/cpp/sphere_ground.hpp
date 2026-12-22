@@ -46,6 +46,13 @@ struct Placement {
     bool weakRefitApplied=false;std::string weakRefitReason="not_needed";
     struct WeakCheck {int target=0,points=0;bool used=false;double before=-1,after=-1,impliedScale=-1;};
     std::vector<WeakCheck> weakChecks;
+    bool structuralApplied=false;std::string structuralReason="not_needed";
+    int structuralLineCount=0,structuralAnchors=0;
+    double structuralReferenceAngle=0,structuralAngleBefore=-1,structuralAngleAfter=-1;
+    double structuralContinuityBefore=-1,structuralContinuityAfter=-1;
+    double structuralAnchorBefore=-1,structuralAnchorAfter=-1,structuralShapeBefore=-1,structuralShapeAfter=-1;
+    double structuralMeasuredScale=-1,structuralScale=1,structuralAnisotropy=1;
+    Matx33d structuralMatrix=Matx33d::eye();
     Matx33d sourceToWorld=Matx33d::eye();
 };
 struct Model {
@@ -198,9 +205,19 @@ struct Model {
                 <<",\"weakRefitAngle\":"<<p.weakRefitAngle<<",\"weakRefitReason\":\""<<p.weakRefitReason<<"\",\"weakRefitChecks\":[";
                 for(size_t j=0;j<p.weakChecks.size();++j){if(j)f<<",";const auto& c=p.weakChecks[j];
                     f<<"{\"target\":"<<c.target<<",\"points\":"<<c.points<<",\"used\":"<<(c.used?"true":"false")
-                     <<",\"before\":"<<c.before<<",\"after\":"<<c.after<<",\"impliedRelativeScale\":"<<c.impliedScale<<"}";}f<<"]";}f<<"}";}
+                     <<",\"before\":"<<c.before<<",\"after\":"<<c.after<<",\"impliedRelativeScale\":"<<c.impliedScale<<"}";}f<<"]"
+                <<",\"structuralApplied\":"<<(p.structuralApplied?"true":"false")<<",\"structuralReason\":\""<<p.structuralReason<<"\""
+                <<",\"structuralLineCount\":"<<p.structuralLineCount<<",\"structuralAnchors\":"<<p.structuralAnchors
+                <<",\"structuralReferenceAngle\":"<<p.structuralReferenceAngle<<",\"structuralAngleBefore\":"<<p.structuralAngleBefore
+                <<",\"structuralAngleAfter\":"<<p.structuralAngleAfter<<",\"structuralContinuityBefore\":"<<p.structuralContinuityBefore
+                <<",\"structuralContinuityAfter\":"<<p.structuralContinuityAfter<<",\"structuralAnchorBefore\":"<<p.structuralAnchorBefore
+                <<",\"structuralAnchorAfter\":"<<p.structuralAnchorAfter<<",\"structuralShapeBefore\":"<<p.structuralShapeBefore
+                <<",\"structuralShapeAfter\":"<<p.structuralShapeAfter<<",\"structuralMeasuredScale\":"<<p.structuralMeasuredScale
+                <<",\"structuralScale\":"<<p.structuralScale<<",\"structuralAnisotropy\":"<<p.structuralAnisotropy<<",\"structuralMatrix\":[";
+                for(int j=0;j<9;++j){if(j)f<<",";f<<p.structuralMatrix.val[j];}f<<"]";}f<<"}";}
         f<<"],\"edges\":[";
-        for(size_t i=0;i<edges.size();++i){if(i)f<<",";const auto& e=edges[i];f<<"{\"a\":"<<e.a<<",\"b\":"<<e.b<<",\"method\":\""<<e.method<<"\",\"accepted\":"<<(e.accepted?"true":"false")<<",\"used\":"<<(e.used?"true":"false")<<",\"reason\":\""<<e.reason<<"\",\"candidatePoints\":"<<e.points<<",\"inliers\":"<<e.pa.size()<<",\"linePairsUsedAsConstraints\":"<<e.linePairs.size()<<",\"lineSupports\":"<<e.lines<<",\"lineOverlapPx\":"<<e.lineLength<<",\"relativeScale\":"<<e.scale<<",\"angleDeg\":"<<e.angle<<",\"translation\":"<<e.translation<<",\"medianRectifiedErrorPx\":"<<e.error<<"}";}
+        for(size_t i=0;i<edges.size();++i){if(i)f<<",";const auto& e=edges[i];f<<"{\"a\":"<<e.a<<",\"b\":"<<e.b<<",\"method\":\""<<e.method<<"\",\"accepted\":"<<(e.accepted?"true":"false")<<",\"used\":"<<(e.used?"true":"false")<<",\"reason\":\""<<e.reason<<"\",\"candidatePoints\":"<<e.points<<",\"inliers\":"<<e.pa.size()<<",\"linePairsUsedAsConstraints\":"<<e.linePairs.size()<<",\"lineSupports\":"<<e.lines<<",\"lineOverlapPx\":"<<e.lineLength<<",\"relativeScale\":"<<e.scale<<",\"angleDeg\":"<<e.angle<<",\"translation\":"<<e.translation<<",\"medianRectifiedErrorPx\":"<<e.error<<",\"sourcePointCorrespondences\":[";
+            for(size_t j=0;j<e.pa.size();++j){if(j)f<<",";f<<"["<<e.pa[j].x<<","<<e.pa[j].y<<","<<e.pb[j].x<<","<<e.pb[j].y<<"]";}f<<"]}";}
         f<<"]}";
     }
     // Joint ground-plane solve. Middle-ring points are in the final OpenCV
@@ -466,5 +483,6 @@ struct Model {
     }
 };
 } // namespace ground
+
 
 

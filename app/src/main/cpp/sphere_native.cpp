@@ -142,6 +142,7 @@ struct GeometricLink {
     float weight;
 };
 #include "sphere_ground.hpp"
+#include "sphere_structure.hpp"
 #include "sphere_compose.hpp"
 struct VerifiedMatchCache {
     std::vector<GeometricLink> geometry;
@@ -1460,6 +1461,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<ground::Placement> placements(images.size());
         try{placements=groundModel.solve(cameras,included,sensor,reportStage);}
         catch(const cv::Exception&){reportStage("OpenCV: ground solve unavailable; retaining original projections");}
+        try{ground::refineStructure(groundModel,images,cameras,included,placements,reportStage);}
+        catch(const cv::Exception&){reportStage("OpenCV: metric plane refinement unavailable; preserving verified ground placements");}
         // A single projective mapping for each sufficiently supported lower
         // photograph. No free-form mesh, sensor fallback patch, or image pre-warp.
         RefinementResult refinement;refinement.meshes.resize(cameras.size());refinement.guided=cameras;
@@ -1643,6 +1646,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         env->ThrowNew(c,e.what());
     }
 }
+
 
 
 
