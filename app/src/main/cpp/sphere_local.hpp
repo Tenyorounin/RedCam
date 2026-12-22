@@ -144,7 +144,7 @@ static LocalAlignment alignLocal(const std::vector<Frame>& frames,const std::fun
         }
     }
     std::vector<std::pair<int,int>> pairs;
-    for(int i=0;i<n;++i)for(int j=i+1;j<n;++j)if(borders[i*n+j]>=3&&!frames[i].ground&&!frames[j].ground)pairs.emplace_back(i,j);
+    for(int i=0;i<n;++i)for(int j=i+1;j<n;++j)if(borders[i*n+j]>=3)pairs.emplace_back(i,j);
     std::sort(pairs.begin(),pairs.end(),[&](auto a,auto b){return borders[a.first*n+a.second]>borders[b.first*n+b.second];});
     if(pairs.size()>80)pairs.resize(80);
     report("OpenCV: testing local alignment at "+std::to_string(pairs.size())+" actual source boundaries");

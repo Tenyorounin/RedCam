@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <array>
+#include <sstream>
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -142,7 +143,7 @@ struct GeometricLink {
     float weight;
 };
 #include "sphere_ground.hpp"
-#include "sphere_structure.hpp"
+#include "sphere_tracks.hpp"
 #include "sphere_compose.hpp"
 struct VerifiedMatchCache {
     std::vector<GeometricLink> geometry;
@@ -1461,8 +1462,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<ground::Placement> placements(images.size());
         try{placements=groundModel.solve(cameras,included,sensor,reportStage);}
         catch(const cv::Exception&){reportStage("OpenCV: ground solve unavailable; retaining original projections");}
-        try{ground::refineStructure(groundModel,images,cameras,included,placements,reportStage);}
-        catch(const cv::Exception&){reportStage("OpenCV: metric plane refinement unavailable; preserving verified ground placements");}
+        try{ground::refineSharedStructure(groundModel,images,cameras,included,placements,reportStage);}
+        catch(const cv::Exception&){reportStage("OpenCV: shared structural fit unavailable; retaining baseline ground placements");}
         // A single projective mapping for each sufficiently supported lower
         // photograph. No free-form mesh, sensor fallback patch, or image pre-warp.
         RefinementResult refinement;refinement.meshes.resize(cameras.size());refinement.guided=cameras;
