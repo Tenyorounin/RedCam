@@ -176,7 +176,8 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
     return color(small,q);
 }
 #include "sphere_local.hpp"
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+#include "sphere_surfaces.hpp"
+struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SurfacePlan surface;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 static Result compose(const std::vector<Frame>& frames,int width,const std::function<void(const std::string&)>& report){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
@@ -187,6 +188,8 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     result.local=alignLocal(frames,report);
     alignEdgeProfiles(frames,result.local,report);
     const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
+    try{result.surface=refineNonGround(frames,result.local,report);}
+    catch(const cv::Exception&){report("OpenCV: non-ground refinement unavailable; retaining verified baseline");result.local.foregroundAlternatives.clear();}
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -198,6 +201,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     }
     constexpr int strip=64;
     std::vector<std::vector<int>> supportRows(height,std::vector<int>(n,0)),selectedRows(height,std::vector<int>(n,0)),fallbackRows(height,std::vector<int>(n,0));
+    std::vector<int> changedRows(height,0),protectedRows(height,0);
     for(int start=0;start<height;start+=strip){
         const int stop=std::min(height,start+strip);
         report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(height));
@@ -232,6 +236,11 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
                         }
                         if(a.index<0)continue;
                         ++supported[a.index];++fallbackRows[y][a.index];
+                    }
+                    if(!candidates.empty()){
+                        bool locked=false;
+                        if(adjustSurfaceSamples(frames,result.local,result.surface,ray,(x+.5f)*localW/width-.5f,(y+.5f)*localH/height-.5f,candidates,a,b,locked))++changedRows[y];
+                        if(locked)++protectedRows[y];
                     }
                     const Vec3f gain=result.gains[a.index];
                     Vec3f c=color(frames[a.index],a).mul(gain);
@@ -272,9 +281,11 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     for(int y=0;y<height;++y)for(int i=0;i<n;++i){
         result.supported[i]+=supportRows[y][i];result.selected[i]+=selectedRows[y][i];result.fallback[i]+=fallbackRows[y][i];
     }
+    for(int y=0;y<height;++y){result.surface.changedPixels+=changedRows[y];result.surface.protectedPixels+=protectedRows[y];}
     return result;
 }
 } // namespace sphere_render
+
 
 
 

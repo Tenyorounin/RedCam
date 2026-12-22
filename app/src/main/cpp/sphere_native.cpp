@@ -1539,7 +1539,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Vec3f> gains(cameras.size(),Vec3f(1,1,1));
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
-        sphere_render::LocalAlignment localDiagnostics;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
+        sphere_render::LocalAlignment localDiagnostics;sphere_render::SurfacePlan surfaceDiagnostics;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
@@ -1617,11 +1617,35 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<"],\"extentB\":["<<m.leftB<<","<<m.rightB<<"],\"supports\":"<<m.supports
                  <<",\"heldOutBandImprovement\":"<<m.improvement<<",\"validatedBands\":"<<m.validatedBands<<"}";
             }
-            f<<"]}";
+            f<<"],\"nonGroundSurfaceRefinement\":{\"groundMappingAndSeamsLocked\":true,\"changedPixels\":"<<surfaceDiagnostics.changedPixels
+             <<",\"protectedGroundPixels\":"<<surfaceDiagnostics.protectedPixels<<",\"foregroundAlternatives\":[";
+            for(size_t k=0;k<localDiagnostics.foregroundAlternatives.size();++k){
+                if(k)f<<",";const auto& a=localDiagnostics.foregroundAlternatives[k];
+                f<<"{\"a\":"<<included[a.base.a]<<",\"b\":"<<included[a.base.b]<<",\"baseSplit\":"<<a.base.split
+                 <<",\"desiredSplit\":"<<a.desired.split<<",\"baseExtentB\":["<<a.base.leftB<<","<<a.base.rightB
+                 <<"],\"desiredExtentB\":["<<a.desired.leftB<<","<<a.desired.rightB
+                 <<"],\"heldOutImprovement\":"<<a.desired.improvement<<"}";
+            }
+            f<<"],\"upperSurfaceWarps\":[";
+            for(size_t k=0;k<surfaceDiagnostics.warps.size();++k){
+                if(k)f<<",";const auto& w=surfaceDiagnostics.warps[k];
+                f<<"{\"a\":"<<included[w.a]<<",\"b\":"<<included[w.b]<<",\"center\":["<<w.center.x<<","<<w.center.y
+                 <<"],\"lo\":["<<w.lo.x<<","<<w.lo.y<<"],\"hi\":["<<w.hi.x<<","<<w.hi.y<<"],\"offset\":["<<w.value[0]<<","<<w.value[1]
+                 <<"],\"dx\":["<<w.dx[0]<<","<<w.dx[1]<<"],\"dy\":["<<w.dy[0]<<","<<w.dy[1]
+                 <<"],\"split\":"<<w.split<<",\"matches\":"<<w.matched<<",\"heldOut\":"<<w.held<<",\"lineSupport\":"<<w.lineSupport
+                 <<",\"heldOutErrorBefore\":"<<w.before<<",\"heldOutErrorAfter\":"<<w.after<<",\"heldOutCorrelationGain\":"<<w.correlationGain<<"}";
+            }
+            f<<"],\"checks\":[";
+            for(size_t k=0;k<surfaceDiagnostics.checks.size();++k){
+                if(k)f<<",";const auto& c=surfaceDiagnostics.checks[k];
+                f<<"{\"a\":"<<included[c.a]<<",\"b\":"<<included[c.b]<<",\"raw\":"<<c.raw<<",\"neutral\":"<<c.neutral<<",\"lineSupport\":"<<c.lines
+                 <<",\"reason\":\""<<c.reason<<"\"}";
+            }
+            f<<"]}}";
         };
         saveProjection("oriented");
         auto composed=sphere_render::compose(renderFrames,width,reportStage);
-        frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
+        frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);surfaceDiagnostics=std::move(composed.surface);surfaceDiagnostics.floorDistance.release();seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
         Mat finalMap;cv::resize(composed.mask,finalMap,Size(diagnosticWidth,diagnosticWidth/2),0,0,INTER_NEAREST);
         prePixels=planeCoveragePixels;postPixels=finalPixels=cv::countNonZero(finalMap);
         cv::imwrite(diagnosticRoot+"/coverage-after-blend.png",finalMap);
@@ -1647,6 +1671,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         env->ThrowNew(c,e.what());
     }
 }
+
 
 
 
