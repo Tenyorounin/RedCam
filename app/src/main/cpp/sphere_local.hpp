@@ -454,7 +454,7 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
 // No graph-cut or full-resolution multi-image buffers.
 struct SeamCandidate {short id=-1;float score=-2;Vec3b c=Vec3b(0,0,0);};
 struct SeamCell {SeamCandidate v[4];};
-struct SeamPlan {Mat labels;int moved=0;};
+struct SeamPlan {Mat labels;int moved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment& local,
                            const std::vector<Vec3f>& gains,const std::function<void(const std::string&)>& report){
     constexpr int w=768,h=384;Rays rays(w,h);
@@ -504,8 +504,99 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
         }
         if(!changed)break;
     }
+    // On the ground only, optimize an entire continuous boundary at
+    // once. Independent cell updates cannot move a seam across several
+    // pavers to a less visible path. This bounded DP never warps a source:
+    // it chooses which already projected, genuinely covered pixel to use.
+    constexpr int radius=12,choices=2*radius+1;
+    const float inf=1e8f;
+    auto wrap=[&](int x){return (x%w+w)%w;};
+    auto candidate=[&](int x,int y,short id){return find(cells[y*w+wrap(x)],id);};
+    auto luma=[](Vec3b c){return .114f*c[0]+.587f*c[1]+.299f*c[2];};
+    auto pathDistance=[&](int a,int b){int d=std::abs(wrap(a)-wrap(b));return std::min(d,w-d);};
+    auto solvePath=[&](const std::vector<Point>& run,short left,short right){
+        if(run.size()<10)return;
+        auto cost=[&](int row,int base,int off){
+            int cut=base+off;
+            const auto* a=candidate(cut,row,left);const auto* b=candidate(cut,row,right);
+            const auto* c=candidate(cut+1,row,left);const auto* d=candidate(cut+1,row,right);
+            if(!a||!b||!c||!d)return inf;
+            // Difference in directional gradients: a grout line present
+            // on just one side is expensive even if its two tile colours
+            // happen to be nearly identical.
+            float grad=0.f;
+            for(int x:{cut,cut+1}){
+                const auto* ap=candidate(x,row+1,left);const auto* am=candidate(x,row-1,left);
+                const auto* bp=candidate(x,row+1,right);const auto* bm=candidate(x,row-1,right);
+                if(ap&&am&&bp&&bm)grad+=.5f*std::abs((luma(ap->c)-luma(am->c))-(luma(bp->c)-luma(bm->c)));
+            }
+            float value=1.f+.035f*(distance(a->c,b->c)+distance(c->c,d->c))+.055f*grad;
+            short target=off>0?left:right;
+            for(int x=std::min(base,cut)+1;x<=std::max(base,cut);++x){
+                int xx=wrap(x);short old=plan.labels.at<short>(row,xx);
+                if(old!=left&&old!=right)return inf;
+                const auto* q=candidate(x,row,target);if(!q)return inf;
+                const auto& cell=cells[row*w+xx];
+                float loss=cell.v[0].score-q->score;
+                if(loss>.26f)return inf;
+                value+=3.f*std::max(0.f,loss);
+            }
+            return value;
+        };
+        std::vector<std::array<float,choices>> dp(run.size());
+        std::vector<std::array<short,choices>> prev(run.size());
+        float baseline=0;
+        for(size_t r=0;r<run.size();++r){
+            int y=run[r].y,base=run[r].x;
+            float c0=cost(y,base,0);if(c0>=inf)return;
+            baseline+=c0;
+            if(r)baseline+=.25f*pathDistance(base,run[r-1].x);
+            dp[r].fill(inf);prev[r].fill(-1);
+            for(int k=0;k<choices;++k){
+                int off=k-radius;if((r==0||r+1==run.size())&&off!=0)continue;
+                float c=cost(y,base,off);if(c>=inf)continue;
+                if(!r){dp[r][k]=c;continue;}
+                for(int j=0;j<choices;++j){
+                    int delta=pathDistance(base+off,run[r-1].x+j-radius);
+                    if(delta>4||dp[r-1][j]>=inf)continue;
+                    float value=c+dp[r-1][j]+.25f*delta;
+                    if(value<dp[r][k]){dp[r][k]=value;prev[r][k]=short(j);}
+                }
+            }
+        }
+        const float optimum=dp.back()[radius];
+        // Anchor both ends; reject small, ambiguous improvements.
+        if(optimum>=inf||optimum>baseline*.88f)return;
+        std::vector<int> path(run.size());int k=radius;
+        for(int r=int(run.size())-1;r>=0;--r){if(k<0)return;path[r]=k-radius;k=prev[r][k];}
+        int changed=0;
+        for(size_t r=0;r<run.size();++r){
+            int base=run[r].x,cut=base+path[r],y=run[r].y;
+            short target=path[r]>0?left:right;
+            for(int x=std::min(base,cut)+1;x<=std::max(base,cut);++x){
+                auto& old=plan.labels.at<short>(y,wrap(x));if(old!=target){old=target;++changed;}
+            }
+        }
+        if(changed){plan.groundPathMoved+=changed;++plan.groundPaths;plan.groundCostBefore+=baseline;plan.groundCostAfter+=optimum;}
+    };
+    for(int ia=0;ia<int(frames.size());++ia)for(int ib=0;ib<int(frames.size());++ib){
+        const auto& a=frames[ia];const auto& b=frames[ib];
+        if(!a.ground||!b.ground||a.target<1||a.target>8||b.target<1||b.target>8||
+           (std::abs(a.target-b.target)!=1&&std::abs(a.target-b.target)!=7))continue;
+        std::vector<Point> run;
+        auto flush=[&](){solvePath(run,short(ia),short(ib));run.clear();};
+        for(int y=int(h*.57f);y<h-10;++y){
+            int cut=-1,count=0;
+            for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)==ia&&plan.labels.at<short>(y,wrap(x+1))==ib){cut=x;++count;}
+            if(count!=1){flush();continue;}
+            if(!run.empty()&&pathDistance(cut,run.back().x)>4)flush();
+            run.emplace_back(cut,y);
+        }flush();
+    }
+    if(plan.groundPaths)report("OpenCV: optimized "+std::to_string(plan.groundPaths)+" continuous paving seam paths");
     for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)!=cells[y*w+x].v[0].id)++plan.moved;
     return plan;
 }
+
 
 

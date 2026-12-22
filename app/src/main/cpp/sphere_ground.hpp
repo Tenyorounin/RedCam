@@ -41,6 +41,11 @@ struct Edge {
 struct Placement {
     bool active=false;int edges=0,points=0;double error=-1,scale=0,angle=0,translation=0;
     int poleCheckedEdges=0,poleCorroboratedEdges=0;double poleCheckError=-1;bool poleAdjusted=false;
+    int weakRefitCandidates=0,weakRefitCorroborated=0;
+    double weakRefitBefore=-1,weakRefitAfter=-1,weakRefitScale=1,weakRefitAngle=0;
+    bool weakRefitApplied=false;std::string weakRefitReason="not_needed";
+    struct WeakCheck {int target=0,points=0;bool used=false;double before=-1,after=-1,impliedScale=-1;};
+    std::vector<WeakCheck> weakChecks;
     Matx33d sourceToWorld=Matx33d::eye();
 };
 struct Model {
@@ -69,7 +74,9 @@ struct Model {
     }
     Edge estimate(int i,int j,const std::vector<Point2f>& a,const std::vector<Point2f>& b,bool raw) {
         Edge e;e.a=i;e.b=j;e.method=raw?"verified_source_points":"rectified_points_and_lines";e.points=static_cast<int>(a.size());
-        if(a.size()<10){e.reason="insufficient_points";return e;}
+        // Record small, geometrically plausible tentative sets for a later
+        // multi-neighbour check. They still cannot enter the main solve.
+        if(a.size()<8){e.reason="insufficient_points";return e;}
         Mat mask,aff;
         try{aff=estimateAffinePartial2D(a,b,mask,RANSAC,raw?6.:6.,4000,.999,10);}
         catch(const cv::Exception&){e.reason="similarity_exception";return e;}
@@ -184,7 +191,14 @@ struct Model {
         std::ofstream f(path);f<<"{\"method\":\"sensor-rectified line and point ground graph\",\"calibrationAvailable\":"<<(ready?"true":"false")
             <<",\"rotationalEdgesRejected\":"<<rotationRejected<<",\"rectifiedAcceptedEdges\":"<<rectifiedEdges<<",\"sourceAcceptedEdges\":"<<rawEdges<<",\"conflictingSourceEdges\":"<<conflictingEdges<<",\"frames\":[";
         for(size_t i=0;i<frames.size();++i){if(i)f<<",";const auto& a=frames[i];f<<"{\"inputIndex\":"<<i<<",\"targetId\":"<<(ids.size()==frames.size()?ids[i]:-1)<<",\"sourceLines\":"<<a.originalLines<<",\"rectifiedLines\":"<<a.lines.size();
-            if(i<placed.size()){const auto& p=placed[i];f<<",\"planeApplied\":"<<(p.active?"true":"false")<<",\"supportEdges\":"<<p.edges<<",\"supportPoints\":"<<p.points<<",\"medianGroundError\":"<<p.error<<",\"scale\":"<<p.scale<<",\"rotationDeg\":"<<p.angle<<",\"translation\":"<<p.translation<<",\"poleCheckedEdges\":"<<p.poleCheckedEdges<<",\"poleCorroboratedEdges\":"<<p.poleCorroboratedEdges<<",\"poleCheckError\":"<<p.poleCheckError<<",\"poleAdjusted\":"<<(p.poleAdjusted?"true":"false");}f<<"}";}
+            if(i<placed.size()){const auto& p=placed[i];f<<",\"planeApplied\":"<<(p.active?"true":"false")<<",\"supportEdges\":"<<p.edges<<",\"supportPoints\":"<<p.points<<",\"medianGroundError\":"<<p.error<<",\"scale\":"<<p.scale<<",\"rotationDeg\":"<<p.angle<<",\"translation\":"<<p.translation<<",\"poleCheckedEdges\":"<<p.poleCheckedEdges<<",\"poleCorroboratedEdges\":"<<p.poleCorroboratedEdges<<",\"poleCheckError\":"<<p.poleCheckError<<",\"poleAdjusted\":"<<(p.poleAdjusted?"true":"false")
+                <<",\"weakRefitApplied\":"<<(p.weakRefitApplied?"true":"false")<<",\"weakRefitCandidates\":"<<p.weakRefitCandidates
+                <<",\"weakRefitCorroborated\":"<<p.weakRefitCorroborated<<",\"weakRefitBefore\":"<<p.weakRefitBefore
+                <<",\"weakRefitAfter\":"<<p.weakRefitAfter<<",\"weakRefitScale\":"<<p.weakRefitScale
+                <<",\"weakRefitAngle\":"<<p.weakRefitAngle<<",\"weakRefitReason\":\""<<p.weakRefitReason<<"\",\"weakRefitChecks\":[";
+                for(size_t j=0;j<p.weakChecks.size();++j){if(j)f<<",";const auto& c=p.weakChecks[j];
+                    f<<"{\"target\":"<<c.target<<",\"points\":"<<c.points<<",\"used\":"<<(c.used?"true":"false")
+                     <<",\"before\":"<<c.before<<",\"after\":"<<c.after<<",\"impliedRelativeScale\":"<<c.impliedScale<<"}";}f<<"]";}f<<"}";}
         f<<"],\"edges\":[";
         for(size_t i=0;i<edges.size();++i){if(i)f<<",";const auto& e=edges[i];f<<"{\"a\":"<<e.a<<",\"b\":"<<e.b<<",\"method\":\""<<e.method<<"\",\"accepted\":"<<(e.accepted?"true":"false")<<",\"used\":"<<(e.used?"true":"false")<<",\"reason\":\""<<e.reason<<"\",\"candidatePoints\":"<<e.points<<",\"inliers\":"<<e.pa.size()<<",\"linePairsUsedAsConstraints\":"<<e.linePairs.size()<<",\"lineSupports\":"<<e.lines<<",\"lineOverlapPx\":"<<e.lineLength<<",\"relativeScale\":"<<e.scale<<",\"angleDeg\":"<<e.angle<<",\"translation\":"<<e.translation<<",\"medianRectifiedErrorPx\":"<<e.error<<"}";}
         f<<"]}";
@@ -299,65 +313,158 @@ struct Model {
             if(p.points<12||p.error<0||p.error>.085||p.scale<.25||p.scale>2.5||std::abs(p.angle)>30||p.translation>1.0)continue;
             p.sourceToWorld=Matx33d(a,-b,tx,b,a,ty,0,0,1)*orient*Dinv*frames[i].H;p.active=true;++accepted;
         }
-        // A pole with only one accepted edge is unusually vulnerable to a
-        // repeated tile pattern. Check other verified source matches in the
-        // already-fixed world plane, then permit a SMALL floor-only correction
-        // only if a second, independent ring neighbour corroborates it.
-        for(int floor=0;floor<n;++floor)if(ids[floor]==0&&placed[floor].active){
-            auto& p=placed[floor];
-            struct Check{int neighbor;bool used;std::vector<Point2f> a,b;double before;};
+        // A one-edge plane placement can have excellent point residuals and
+        // still have the wrong scale away from a small cluster. Reconsider
+        // tentative edges ONLY here, after all well-supported cameras are
+        // fixed. They must jointly corroborate the SAME physical similarity.
+        // No per-patch deformation and no changing established neighbours.
+        // Refine weak lower-ring images first; the floor uses the fixed ring.
+        std::vector<int> weak;
+        for(int i=0;i<n;++i)if(ids[i]>=1&&ids[i]<=8&&placed[i].active&&placed[i].edges<=1)weak.push_back(i);
+        for(int i=0;i<n;++i)if(ids[i]==0&&placed[i].active)weak.push_back(i);
+        for(int id:weak){
+            auto& p=placed[id];const bool pole=ids[id]==0;
+            p.weakRefitReason="insufficient_independent_ground_evidence";
+            struct Check{int neighbor,edge;bool used;std::vector<Point2d> a,b;double before=-1,scale=-1;Point2d center;};
             std::vector<Check> checks;
-            std::vector<double> heldOut;
-            for(const auto& e:edges){
-                if(e.a!=floor&&e.b!=floor)continue;
-                if(e.method!="verified_source_points"&&!e.used)continue;
-                const int other=e.a==floor?e.b:e.a;
-                if(ids[other]<1||ids[other]>8||!placed[other].active)continue;
-                if(!e.used&&(e.reason!="insufficient_line_support"||e.pa.size()<12||e.ratio<.72||e.error>2.5))continue;
-                Check check{other,e.used,{},{},-1};std::vector<double> error;
-                for(size_t j=0;j<e.pa.size();++j){
-                    Point2d x,y;const auto a=e.a==floor?e.pa[j]:e.pb[j],b=e.a==floor?e.pb[j]:e.pa[j];
-                    if(!project(p.sourceToWorld,a,x)||!project(placed[other].sourceToWorld,b,y))continue;
-                    if(norm(x)>3.||norm(y)>3.)continue;
-                    check.a.emplace_back(x);check.b.emplace_back(y);error.push_back(norm(x-y));
+            for(size_t ei=0;ei<edges.size();++ei){
+                const auto& e=edges[ei];
+                if(e.a!=id&&e.b!=id)continue;
+                const int other=e.a==id?e.b:e.a;
+                if(ids[other]==0||ids[other]>18||(pole&&ids[other]>8))continue;
+                if(ids[other]<=8&&!placed[other].active)continue;
+                if(!e.used){
+                    if(e.reason!="insufficient_line_support"&&e.reason!="poor_ground_consensus")continue;
+                    bool raw=e.method=="verified_source_points";
+                    if(e.pa.size()<(raw?12u:8u)||e.ratio<(raw?.72:.28)||e.error<0||e.error>2.8||
+                       e.scale<.40||e.scale>2.5||std::abs(e.angle)>20||e.translation>.85)continue;
                 }
-                if(error.size()<12)continue;
-                check.before=median(error);
-                if(!e.used){++p.poleCheckedEdges;heldOut.push_back(check.before);}
-                if(check.before>.085)continue;
-                if(!e.used)++p.poleCorroboratedEdges;
-                checks.push_back(std::move(check));
+                Check c;c.neighbor=other;c.edge=int(ei);c.used=e.used;
+                if(ids[other]<=8&&placed[other].scale>0)
+                    c.scale=(e.a==id?e.scale:1./e.scale)*placed[other].scale/p.scale;
+                std::vector<double> err;
+                for(size_t k=0;k<e.pa.size();++k){
+                    const auto u=e.a==id?e.pa[k]:e.pb[k],v=e.a==id?e.pb[k]:e.pa[k];
+                    Point2d x,y;
+                    if(!project(p.sourceToWorld,u,x))continue;
+                    if(ids[other]<=8){if(!project(placed[other].sourceToWorld,v,y))continue;}
+                    else if(!coord(other,v,y))continue;
+                    const double limit=pole?1.5:3.5;
+                    if(norm(x)>limit||norm(y)>limit)continue;
+                    c.a.push_back(x);c.b.push_back(y);c.center+=x;err.push_back(norm(x-y));
+                }
+                if(err.size()<(e.used?10u:8u))continue;
+                c.center*=1./err.size();c.before=median(err);
+                // A candidate already grossly inconsistent with the solved
+                // plane is a repeated pattern, not evidence of parallax.
+                if(!e.used&&c.before>(pole?.28:.24))continue;
+                // Preserve actual spatial spread; never use a single corner
+                // as evidence for a scale estimate.
+                std::vector<Point2f> hullIn,hull;for(auto x:c.a)hullIn.emplace_back(x);
+                convexHull(hullIn,hull);
+                if(hull.size()<3||contourArea(hull)<.00065)continue;
+                // Use at most one independent set per neighbour. A used
+                // edge takes priority over a weaker alternative to it.
+                auto same=std::find_if(checks.begin(),checks.end(),[&](const Check& z){return z.neighbor==other;});
+                if(same==checks.end())checks.push_back(std::move(c));
+                else if((c.used&&!same->used)||(c.used==same->used&&c.a.size()>same->a.size()))*same=std::move(c);
             }
-            p.poleCheckError=median(heldOut);
-            std::vector<int> neighbors;std::vector<Point2f> a,b;
-            for(auto& k:checks){
-                if(std::find(neighbors.begin(),neighbors.end(),k.neighbor)==neighbors.end())neighbors.push_back(k.neighbor);
-                a.insert(a.end(),k.a.begin(),k.a.end());b.insert(b.end(),k.b.begin(),k.b.end());
+            p.weakRefitCandidates=int(checks.size());
+            for(const auto& c:checks)p.weakChecks.push_back({ids[c.neighbor],int(c.a.size()),c.used,c.before,-1,c.scale});
+            if(pole){std::vector<double> err;for(auto& c:checks)if(!c.used){++p.poleCheckedEdges;err.push_back(c.before);}p.poleCheckError=median(err);}
+            if(checks.size()<(pole?2u:3u))continue;
+            // Sort spatially so every third point is an independent
+            // validation observation, not consumed by the hypothesis fit.
+            for(auto& c:checks){std::vector<int> order(c.a.size());
+                for(int t=0;t<int(order.size());++t)order[t]=t;
+                std::sort(order.begin(),order.end(),[&](int a,int b){return c.a[a].x+.5*c.a[a].y<c.a[b].x+.5*c.a[b].y;});
+                auto aa=c.a,bb=c.b;
+                for(size_t t=0;t<order.size();++t){c.a[t]=aa[order[t]];c.b[t]=bb[order[t]];}
             }
-            if(neighbors.size()<2)continue;
-            Mat inliers,aff;
-            try{aff=estimateAffinePartial2D(a,b,inliers,RANSAC,.045,1500,.995,10);}catch(const cv::Exception&){continue;}
-            if(aff.empty())continue;
-            Mat m;aff.convertTo(m,CV_64F);
-            Matx33d T(m.at<double>(0,0),m.at<double>(0,1),m.at<double>(0,2),m.at<double>(1,0),m.at<double>(1,1),m.at<double>(1,2),0,0,1);
-            const double sc=std::hypot(T(0,0),T(1,0)),rot=std::atan2(T(1,0),T(0,0))*180/CV_PI;
-            if(sc<.85||sc>1.15||std::abs(rot)>8||std::hypot(T(0,2),T(1,2))>.12)continue;
-            double before=0,after=0;bool valid=true;
-            for(const auto& k:checks){
-                std::vector<double> errors;int good=0;
-                for(size_t j=0;j<k.a.size();++j){Point2d q;if(project(T,k.a[j],q)){double e=norm(q-Point2d(k.b[j]));errors.push_back(e);if(e<.055)++good;}}
-                double v=median(errors);before+=k.before;after+=v;
-                if(good<6||v<0||v>k.before+.009||v>.055){valid=false;break;}
-            }
-            if(valid&&after+.003<before){
-                p.sourceToWorld=T*p.sourceToWorld;p.poleAdjusted=true;
-                p.angle+=rot;p.scale*=sc;
-                report("OpenCV: floor pole placement refined against independent neighboring images");
-            }
+            auto fit=[&](const std::vector<int>& set,bool training,Matx33d& T){
+                T=Matx33d::eye();
+                for(int iter=0;iter<6;++iter){
+                    Mat A=Mat::zeros(4,4,CV_64F),B=Mat::zeros(4,1,CV_64F);
+                    auto row=[&](const Vec4d& v,double value,double w){for(int a=0;a<4;++a){
+                        B.at<double>(a)+=w*v[a]*value;for(int b=0;b<4;++b)A.at<double>(a,b)+=w*v[a]*v[b];}};
+                    for(int ci:set){const auto& c=checks[ci];
+                        // Equal neighbour influence, not 32 clustered
+                        // points swamping the evidence from another view.
+                        double w0=(c.used?1.25:1.)/c.a.size();
+                        for(size_t j=0;j<c.a.size();++j){if(training&&j%3==2)continue;
+                            Point2d a=c.a[j],b=c.b[j],q;if(!project(T,a,q))continue;
+                            double w=w0*(iter?std::min(1.,.035/std::max(1e-6,norm(q-b))):1.);
+                            row(Vec4d(a.x,-a.y,1,0),b.x,w);row(Vec4d(a.y,a.x,0,1),b.y,w);
+                        }
+                    }
+                    Mat z;if(!cv::solve(A,B,z,DECOMP_SVD))return false;
+                    double a=z.at<double>(0),b=z.at<double>(1),tx=z.at<double>(2),ty=z.at<double>(3);
+                    if(!std::isfinite(a)||!std::isfinite(b)||!std::isfinite(tx)||!std::isfinite(ty))return false;
+                    T=Matx33d(a,-b,tx,b,a,ty,0,0,1);
+                }return true;
+            };
+            struct Verdict{std::vector<int> support;double before=0,after=0,quality=-1e9;};
+            auto validate=[&](const Matx33d& T,bool heldOut){
+                Verdict v;double sc=std::hypot(T(0,0),T(1,0)),rot=std::atan2(T(1,0),T(0,0))*180/CV_PI;
+                if(sc<(pole?.65:.82)||sc>(pole?1.12:1.18)||std::abs(rot)>(pole?12:10)||
+                   std::hypot(T(0,2),T(1,2))>(pole?.32:.25))return v;
+                int strong=0,extra=0;double spread=0,quality=0;std::vector<double> impliedScales;
+                for(int k=0;k<int(checks.size());++k){const auto& c=checks[k];std::vector<double> before,after;
+                    for(size_t t=0;t<c.a.size();++t){if(heldOut&&t%3!=2)continue;Point2d q;if(!project(T,c.a[t],q))continue;
+                        before.push_back(norm(c.a[t]-c.b[t]));after.push_back(norm(q-c.b[t]));}
+                    if(after.size()<2){if(c.used)return Verdict();continue;}
+                    double eb=median(before),ea=median(after);
+                    // Existing anchors may move only within a small
+                    // physical tolerance; all tentative sets must actually
+                    // match after correction, not just get a little closer.
+                    bool good=ea<.055&&ea<=eb+.018;
+                    if(c.used){if(!good||ea>std::max(.026,eb+.015))return Verdict();++strong;}
+                    else{if(!good||!(ea+.008<eb||eb<.045))continue;++extra;}
+                    for(int a:v.support)spread=std::max(spread,norm(c.center-checks[a].center));
+                    v.support.push_back(k);v.before+=eb;v.after+=ea;quality+=eb-ea;
+                    if(c.scale>0)impliedScales.push_back(c.scale);
+                }
+                if(strong<1||extra<(pole?1:2)||spread<(pole?.12:.20)||v.before-v.after<.012)return Verdict();
+                // Independent scales must bracket the fitted one. This
+                // makes the pole size a measured quantity, not a coverage
+                // knob. Middle-image anchors already contribute positions.
+                if(impliedScales.size()>=2){
+                    auto mm=std::minmax_element(impliedScales.begin(),impliedScales.end());
+                    if(sc<*mm.first*.84||sc>*mm.second*1.16)return Verdict();
+                }
+                v.quality=quality/v.support.size()+.018*extra;
+                return v;
+            };
+            std::vector<std::vector<int>> hypotheses;
+            std::vector<int> used,all;for(int k=0;k<int(checks.size());++k){all.push_back(k);if(checks[k].used)used.push_back(k);}
+            hypotheses.push_back(all);
+            for(int k:all)if(!checks[k].used){auto set=used;set.push_back(k);hypotheses.push_back(set);
+                if(!pole)for(int j:all)if(j>k&&!checks[j].used){auto two=set;two.push_back(j);hypotheses.push_back(two);}}
+            Verdict best;Matx33d winner=Matx33d::eye();
+            for(auto& set:hypotheses){Matx33d T;if(!fit(set,true,T))continue;auto v=validate(T,true);
+                if(v.quality>best.quality){best=std::move(v);winner=T;}}
+            if(best.quality<=-1e8){p.weakRefitReason="not_corroborated_on_held_out_points";continue;}
+            Matx33d finalT;if(!fit(best.support,false,finalT))continue;
+            auto final=validate(finalT,false);
+            if(final.quality<=-1e8){p.weakRefitReason="final_geometry_not_corroborated";continue;}
+            const double scale=std::hypot(finalT(0,0),finalT(1,0)),rot=std::atan2(finalT(1,0),finalT(0,0))*180/CV_PI;
+            p.sourceToWorld=finalT*p.sourceToWorld;p.scale*=scale;p.angle+=rot;
+            Point2d trans;if(project(finalT,Point2d(x.at<double>(4*var[id]+2),x.at<double>(4*var[id]+3)),trans))
+                p.translation=norm(trans);
+            p.weakRefitApplied=true;p.weakRefitReason="multi_neighbour_validated_similarity";
+            p.weakRefitScale=scale;p.weakRefitAngle=rot;p.weakRefitBefore=final.before/final.support.size();p.weakRefitAfter=final.after/final.support.size();
+            for(int k=0;k<int(checks.size());++k){const auto& c=checks[k];std::vector<double> errors;
+                for(size_t t=0;t<c.a.size();++t){Point2d q;if(project(finalT,c.a[t],q))errors.push_back(norm(q-c.b[t]));}
+                p.weakChecks[k].after=median(errors);}
+            for(int k:final.support)if(!checks[k].used)++p.weakRefitCorroborated;
+            if(pole){p.poleAdjusted=true;p.poleCorroboratedEdges=p.weakRefitCorroborated;}
+            report("OpenCV: target "+std::to_string(ids[id])+" ground placement refined against "+
+                   std::to_string(final.support.size())+" independent neighbours");
         }
         report("OpenCV: joint line-supported ground placement verified for "+std::to_string(accepted)+"/9 lower/pole photographs");
         return placed;
     }
 };
 } // namespace ground
+
 

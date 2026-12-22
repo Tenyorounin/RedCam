@@ -103,88 +103,13 @@ static Mat coverage(const std::vector<Frame>& frames,int width,bool fallback=fal
         }
     });return mask;
 }
-// Controlled floor footprint enlargement around verified ground matches.
-// It is a single similarity in the ground plane: straight grout lines remain
-// straight, and no region is sampled from a second, differently rotated pole.
+// Pole size is established by measured ground geometry. Do not enlarge
+// or rotate it merely to hide a coverage gap: that changes paver scale and
+// breaks actual ground-plane alignment. Genuine missing rays remain missing.
 struct FloorExpansion {
     double scale=1.,anchorX=0.,anchorZ=0.,anchorMedianShift=0.;
     int anchorPoints=0,missingBefore=0,recovered=0;
 };
-static FloorExpansion expandFloor(std::vector<Frame>& frames,
-                                  const std::vector<Point2d>& anchors,
-                                  const std::function<void(const std::string&)>& report){
-    FloorExpansion info;int floor=-1;
-    for(int i=0;i<static_cast<int>(frames.size());++i)if(frames[i].ground&&frames[i].target==0){floor=i;break;}
-    if(floor<0||anchors.size()<8)return info;
-    std::vector<double> ax,az;
-    for(auto p:anchors){if(std::isfinite(p.x)&&std::isfinite(p.y)&&norm(p)<2.){ax.push_back(p.x);az.push_back(p.y);}}
-    if(ax.size()<8)return info;
-    info.anchorPoints=static_cast<int>(ax.size());info.anchorX=ground::median(ax);info.anchorZ=ground::median(az);
-    const Point2d pivot(info.anchorX,info.anchorZ);
-    constexpr int w=1024,h=512;Rays rays(w,h);
-    Mat other=Mat::zeros(h,w,CV_8U),old=Mat::zeros(h,w,CV_8U);
-    auto missing=[&](const Frame& f,Mat& mask){
-        parallel_for_(Range(0,h),[&](const Range& r){
-            for(int y=r.start;y<r.end;++y)for(int x=0;x<w;++x){
-                if(other.at<uchar>(y,x))continue;
-                float sx,sy,score;
-                if(project(f,rays.ray(x,y),sx,sy,score))mask.at<uchar>(y,x)=255;
-            }
-        });
-    };
-    parallel_for_(Range(0,h),[&](const Range& r){
-        for(int y=r.start;y<r.end;++y)for(int x=0;x<w;++x){
-            auto ray=rays.ray(x,y);
-            for(int i=0;i<static_cast<int>(frames.size());++i)if(i!=floor){
-                float sx,sy,score;
-                if(project(frames[i],ray,sx,sy,score)||(frames[i].ground&&project(frames[i],ray,sx,sy,score,true))){
-                    other.at<uchar>(y,x)=255;break;
-                }
-            }
-        }
-    });
-    Frame base=frames[floor];missing(base,old);
-    Mat target=Mat::zeros(h,w,CV_8U);
-    // Count only uncovered rays for which the original photographed pole also
-    // provides evidence, not arbitrary regions outside the captured sphere.
-    parallel_for_(Range(0,h),[&](const Range& r){
-        for(int y=r.start;y<r.end;++y)for(int x=0;x<w;++x){
-            if(other.at<uchar>(y,x)||old.at<uchar>(y,x))continue;
-            float sx,sy,score;auto ray=rays.ray(x,y);
-            if(ray[1]>.75f&&project(base,ray,sx,sy,score,true))target.at<uchar>(y,x)=255;
-        }
-    });
-    info.missingBefore=countNonZero(target);
-    if(info.missingBefore<16)return info;
-    Matx33d P;for(int k=0;k<9;++k)P.val[k]=base.projection.val[k];
-    const Matx33d J(1,0,0,0,0,1,0,1,0);
-    Frame best=base;
-    // Use the smallest expansion that recovers most of the recoverable gap,
-    // capped at 15% to avoid trading continuity for exaggerated tile size.
-    for(double s:{1.03,1.06,1.09,1.12,1.15}){
-        std::vector<double> shifts;double worst=0.;
-        for(auto p:anchors){double d=(s-1.)*norm(p-pivot);shifts.push_back(d);worst=std::max(worst,d);}
-        double med=ground::median(shifts);
-        if(med>.018||worst>.045)continue;
-        const Matx33d T(s,0,(1-s)*pivot.x,0,s,(1-s)*pivot.y,0,0,1);
-        const Matx33d Q=P*J*T.inv()*J;
-        Frame trial=base;for(int k=0;k<9;++k)trial.projection.val[k]=static_cast<float>(Q.val[k]);
-        Mat cover=Mat::zeros(h,w,CV_8U);missing(trial,cover);
-        Mat rec;bitwise_and(cover,target,rec);const int recovered=countNonZero(rec);
-        Mat inv,lost;bitwise_not(cover,inv);bitwise_and(inv,old,lost);
-        if(countNonZero(lost)>0)continue;
-        if(recovered>info.recovered){
-            info.recovered=recovered;info.scale=s;info.anchorMedianShift=med;best=trial;
-        }
-        if(recovered>=.65*info.missingBefore)break;
-    }
-    if(info.scale>1.){
-        frames[floor]=best;
-        report("OpenCV: expanded single floor footprint by "+std::to_string(int(std::round(100*(info.scale-1))))+
-               "% around verified ground points; recovered "+std::to_string(info.recovered)+" diagnostic pixels");
-    }
-    return info;
-}
 
 // Photometric only: fit independent channel ratios across corresponding
 // midtones, with robust graph consistency and a neutral colour prior.
@@ -251,7 +176,7 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
     return color(small,q);
 }
 #include "sphere_local.hpp"
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;int seamMoved=0;};
+struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 static Result compose(const std::vector<Frame>& frames,int width,const std::function<void(const std::string&)>& report){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
@@ -261,7 +186,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     result.gains=exposure(frames);
     result.local=alignLocal(frames,report);
     alignEdgeProfiles(frames,result.local,report);
-    const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;
+    const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -350,5 +275,6 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     return result;
 }
 } // namespace sphere_render
+
 
 
