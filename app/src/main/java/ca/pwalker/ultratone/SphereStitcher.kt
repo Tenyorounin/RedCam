@@ -55,7 +55,7 @@ object SphereStitcher {
         require(files.isNotEmpty())
         val width=if(options.fastPreview)2048 else 4096;val height=width/2
         if(options.openCvOnly){
-            stitchOpenCv(files,dir,out,width,height,options,progress)
+            stitchOpenCv(files,dir,out,width,height,options,context,progress)
             return
         }
         val scale=width/512
@@ -918,7 +918,7 @@ object SphereStitcher {
         }
         return data
     }
-    private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,progress:(String)->Unit){
+    private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,context:android.content.Context?,progress:(String)->Unit){
         val diagnostics=File(dir,"sphere-diagnostics").apply{deleteRecursively();mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
         nativeReport.delete()
@@ -954,7 +954,23 @@ object SphereStitcher {
             val maxIterations=if(options.boundedOpenCvSolve && files.size>=28)100 else 0
             report.put("bundleAdjustmentMaxIterations",if(maxIterations>0)maxIterations else 1000)
             report.put("bundleAdjustmentBounded",maxIterations>0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,SphereNative.StageReporter{message->progress(message)})
+            val subjectModel=runCatching {
+                if(context==null) "" else {
+                    val file=File(context.cacheDir,"sphere-nanodet-4b82da99.onnx")
+                    if(file.length()!=3_800_954L){
+                        val temp=File.createTempFile("sphere-subject-",".onnx",context.cacheDir)
+                        try {
+                            context.assets.open("sphere_nanodet.onnx").use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+                            check(temp.length()==3_800_954L){"Incomplete bundled subject model"}
+                            check(file.delete() || !file.exists()){"Could not replace cached subject model"}
+                            check(temp.renameTo(file)){"Could not install cached subject model"}
+                        } finally { temp.delete() }
+                    }
+                    file.absolutePath
+                }
+            }.getOrDefault("")
+            report.put("subjectDetectorAvailable",subjectModel.isNotEmpty())
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,subjectModel,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
@@ -1013,4 +1029,5 @@ object SphereStitcher {
         } finally { temp.delete() }
     }
 }
+
 

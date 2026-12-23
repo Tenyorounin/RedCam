@@ -1,0 +1,9 @@
+Photo Sphere subject detector: NanoDet-M-Plus 1.5x 416
+Original model from OpenCV Zoo, models/object_detection_nanodet/
+Original project: https://github.com/RangiLyu/nanodet
+Distribution source: https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/object_detection_nanodet
+Model: object_detection_nanodet_2022nov.onnx
+SHA-256: 4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186
+License: Apache License 2.0; see sphere-subject-model-license.txt.
+The model is used unchanged for on-device subject detection. UltraTone's
+projection, region acceptance, and seam ownership implementation is separate.

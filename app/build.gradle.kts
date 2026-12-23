@@ -1,4 +1,5 @@
 import java.net.URL
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -29,7 +30,44 @@ val downloadPortraitDepthModel by tasks.registering {
     }
 }
 
-tasks.named("preBuild").configure { dependsOn(downloadPortraitDepthModel) }
+// Small, offline COCO detector used only for Photo Sphere seam ownership.
+val sphereSubjectModel = layout.projectDirectory.file("src/main/assets/sphere_nanodet.onnx")
+val sphereSubjectSha256 = "4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186"
+val downloadSphereSubjectModel by tasks.registering {
+    inputs.property("sha256",sphereSubjectSha256)
+    outputs.file(sphereSubjectModel)
+    doLast {
+        val file = sphereSubjectModel.asFile
+        fun verified(f: java.io.File): Boolean {
+            if (!f.isFile || f.length()!=3_800_954L) return false
+            val digest = MessageDigest.getInstance("SHA-256")
+            f.inputStream().use { input ->
+                val buffer = ByteArray(32*1024)
+                while (true) {
+                    val size=input.read(buffer)
+                    if (size<0) break
+                    digest.update(buffer,0,size)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) } == sphereSubjectSha256
+        }
+        if (!verified(file)) {
+            file.parentFile.mkdirs()
+            val temporary = file.resolveSibling(file.name+".download")
+            val url=URL("https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/object_detection_nanodet/object_detection_nanodet_2022nov.onnx")
+            val connection=url.openConnection()
+            connection.connectTimeout=20_000
+            connection.readTimeout=120_000
+            try {
+                connection.getInputStream().use { input -> temporary.outputStream().use { output -> input.copyTo(output) } }
+                check(verified(temporary)) { "Photo Sphere subject model failed SHA-256 verification" }
+                check(file.delete()||!file.exists()) { "Could not replace subject model" }
+                check(temporary.renameTo(file)) { "Could not install subject model" }
+            } finally { temporary.delete() }
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn(downloadPortraitDepthModel,downloadSphereSubjectModel) }
 
 android {
     namespace = "ca.pwalker.ultratone"
@@ -97,4 +135,5 @@ dependencies {
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
 }
+
 

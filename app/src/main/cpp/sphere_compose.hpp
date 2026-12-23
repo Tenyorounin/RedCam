@@ -176,9 +176,9 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
     return color(small,q);
 }
 #include "sphere_local.hpp"
-#include "sphere_surfaces.hpp"
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SurfacePlan surface;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
-static Result compose(const std::vector<Frame>& frames,int width,const std::function<void(const std::string&)>& report){
+#include "sphere_subjects.hpp"
+struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const std::function<void(const std::string&)>& report){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
@@ -188,8 +188,11 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     result.local=alignLocal(frames,report);
     alignEdgeProfiles(frames,result.local,report);
     const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
-    try{result.surface=refineNonGround(frames,result.local,report);}
-    catch(const cv::Exception&){report("OpenCV: non-ground refinement unavailable; retaining verified baseline");result.local.foregroundAlternatives.clear();}
+    // Retain the complete Build 221 geometry, even if subject detection
+    // or the optional model is unavailable.
+    try{result.subjects=planSubjects(subjectModel,frames,result.local,result.gains,seams.labels,report);}
+    catch(const cv::Exception&){result.subjects.status="detector_opencv_error";report("OpenCV: subject detection unavailable; retaining baseline");}
+    catch(const std::exception&){result.subjects.status="detector_error";report("OpenCV: subject detection unavailable; retaining baseline");}
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -201,7 +204,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     }
     constexpr int strip=64;
     std::vector<std::vector<int>> supportRows(height,std::vector<int>(n,0)),selectedRows(height,std::vector<int>(n,0)),fallbackRows(height,std::vector<int>(n,0));
-    std::vector<int> changedRows(height,0),protectedRows(height,0);
+    std::vector<int> subjectFallbackRows(height,0);
     for(int start=0;start<height;start+=strip){
         const int stop=std::min(height,start+strip);
         report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(height));
@@ -237,16 +240,20 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
                         if(a.index<0)continue;
                         ++supported[a.index];++fallbackRows[y][a.index];
                     }
-                    if(!candidates.empty()){
-                        bool locked=false;
-                        if(adjustSurfaceSamples(frames,result.local,result.surface,ray,(x+.5f)*localW/width-.5f,(y+.5f)*localH/height-.5f,candidates,a,b,locked))++changedRows[y];
-                        if(locked)++protectedRows[y];
+                    bool subjectOwned=false;
+                    if(!result.subjects.labels.empty()){
+                        int chosen=result.subjects.labels.at<short>(std::min(result.subjects.labels.rows-1,y*result.subjects.labels.rows/height),
+                            std::min(result.subjects.labels.cols-1,x*result.subjects.labels.cols/width));
+                        if(chosen>=0){
+                            for(const auto& p:candidates)if(p.index==chosen){a=p;subjectOwned=true;break;}
+                            if(!subjectOwned)++subjectFallbackRows[y];
+                        }
                     }
                     const Vec3f gain=result.gains[a.index];
                     Vec3f c=color(frames[a.index],a).mul(gain);
                     ++selected[a.index];mask[x]=255;
                     const float band=ray[1]>.30f?.008f:.015f;
-                    if(b.index>=0&&std::abs(a.score-b.score)<band){
+                    if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band){
                         Vec3f other=color(frames[b.index],b).mul(result.gains[b.index]);
                         const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
                         const float alpha=.5f*clamp01(1.f-std::abs(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
@@ -255,7 +262,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
                     // Wider blending of low-frequency colour and light, with
                     // a guard against mixing sky with roof or different objects.
                     // Strong edges and paver detail remain on the chosen source.
-                    if(candidates.size()>1){
+                    if(!subjectOwned&&candidates.size()>1){
                         Vec3f base=sampleLow(frames[a.index],low[a.index],a).mul(gain);
                         Vec3f sum=base;float total=1.f;
                         for(const auto& p:candidates){
@@ -281,7 +288,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::func
     for(int y=0;y<height;++y)for(int i=0;i<n;++i){
         result.supported[i]+=supportRows[y][i];result.selected[i]+=selectedRows[y][i];result.fallback[i]+=fallbackRows[y][i];
     }
-    for(int y=0;y<height;++y){result.surface.changedPixels+=changedRows[y];result.surface.protectedPixels+=protectedRows[y];}
+    for(int y=0;y<height;++y)result.subjects.fallback+=subjectFallbackRows[y];
     return result;
 }
 } // namespace sphere_render

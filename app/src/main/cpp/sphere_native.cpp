@@ -8,6 +8,8 @@
 #include <fstream>
 #include <array>
 #include <sstream>
+#include <cstdint>
+#include <opencv2/dnn.hpp>
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -1257,7 +1259,7 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -1539,7 +1541,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Vec3f> gains(cameras.size(),Vec3f(1,1,1));
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
-        sphere_render::LocalAlignment localDiagnostics;sphere_render::SurfacePlan surfaceDiagnostics;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
+        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
@@ -1617,35 +1619,31 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<"],\"extentB\":["<<m.leftB<<","<<m.rightB<<"],\"supports\":"<<m.supports
                  <<",\"heldOutBandImprovement\":"<<m.improvement<<",\"validatedBands\":"<<m.validatedBands<<"}";
             }
-            f<<"],\"nonGroundSurfaceRefinement\":{\"groundMappingAndSeamsLocked\":true,\"changedPixels\":"<<surfaceDiagnostics.changedPixels
-             <<",\"protectedGroundPixels\":"<<surfaceDiagnostics.protectedPixels<<",\"foregroundAlternatives\":[";
-            for(size_t k=0;k<localDiagnostics.foregroundAlternatives.size();++k){
-                if(k)f<<",";const auto& a=localDiagnostics.foregroundAlternatives[k];
-                f<<"{\"a\":"<<included[a.base.a]<<",\"b\":"<<included[a.base.b]<<",\"baseSplit\":"<<a.base.split
-                 <<",\"desiredSplit\":"<<a.desired.split<<",\"baseExtentB\":["<<a.base.leftB<<","<<a.base.rightB
-                 <<"],\"desiredExtentB\":["<<a.desired.leftB<<","<<a.desired.rightB
-                 <<"],\"heldOutImprovement\":"<<a.desired.improvement<<"}";
+            f<<"],\"subjectSelection\":{\"status\":\""<<subjectDiagnostics.status<<"\",\"geometryUntouched\":true,\"framesInferred\":"<<subjectDiagnostics.inferred
+             <<",\"inferencePasses\":"<<subjectDiagnostics.passes<<",\"candidateRegions\":"<<subjectDiagnostics.regions
+             <<",\"changedCells\":"<<subjectDiagnostics.changedCells<<",\"cleanRegions\":"<<subjectDiagnostics.cleanRegions
+             <<",\"keptCompleteRegions\":"<<subjectDiagnostics.keptRegions<<",\"fullResolutionFallbackPixels\":"<<subjectDiagnostics.fallback<<",\"detections\":[";
+            for(size_t k=0;k<subjectDiagnostics.boxes.size();++k){
+                if(k)f<<",";const auto& d=subjectDiagnostics.boxes[k];
+                f<<"{\"inputIndex\":"<<included[d.frame]<<",\"classId\":"<<d.kind<<",\"confidence\":"<<d.confidence
+                 <<",\"box\":["<<d.box.x<<","<<d.box.y<<","<<d.box.width<<","<<d.box.height<<"],\"clipped\":"<<(d.clipped?"true":"false")
+                 <<",\"cropClipped\":"<<(d.cropClipped?"true":"false")<<"}";
             }
-            f<<"],\"upperSurfaceWarps\":[";
-            for(size_t k=0;k<surfaceDiagnostics.warps.size();++k){
-                if(k)f<<",";const auto& w=surfaceDiagnostics.warps[k];
-                f<<"{\"a\":"<<included[w.a]<<",\"b\":"<<included[w.b]<<",\"center\":["<<w.center.x<<","<<w.center.y
-                 <<"],\"lo\":["<<w.lo.x<<","<<w.lo.y<<"],\"hi\":["<<w.hi.x<<","<<w.hi.y<<"],\"offset\":["<<w.value[0]<<","<<w.value[1]
-                 <<"],\"dx\":["<<w.dx[0]<<","<<w.dx[1]<<"],\"dy\":["<<w.dy[0]<<","<<w.dy[1]
-                 <<"],\"split\":"<<w.split<<",\"matches\":"<<w.matched<<",\"heldOut\":"<<w.held<<",\"lineSupport\":"<<w.lineSupport
-                 <<",\"heldOutErrorBefore\":"<<w.before<<",\"heldOutErrorAfter\":"<<w.after<<",\"heldOutCorrelationGain\":"<<w.correlationGain<<"}";
-            }
-            f<<"],\"checks\":[";
-            for(size_t k=0;k<surfaceDiagnostics.checks.size();++k){
-                if(k)f<<",";const auto& c=surfaceDiagnostics.checks[k];
-                f<<"{\"a\":"<<included[c.a]<<",\"b\":"<<included[c.b]<<",\"raw\":"<<c.raw<<",\"neutral\":"<<c.neutral<<",\"lineSupport\":"<<c.lines
-                 <<",\"reason\":\""<<c.reason<<"\"}";
+            f<<"],\"decisions\":[";
+            for(size_t k=0;k<subjectDiagnostics.decisions.size();++k){
+                if(k)f<<",";const auto& d=subjectDiagnostics.decisions[k];
+                f<<"{\"source\":"<<(d.source<0?-1:included[d.source])<<",\"cells\":"<<d.cells<<",\"subjects\":"<<d.subjects
+                 <<",\"bounds\":["<<d.bounds.x<<","<<d.bounds.y<<","<<d.bounds.width<<","<<d.bounds.height<<"]"
+                 <<",\"partial\":"<<d.partial<<",\"remaining\":"<<d.remaining<<",\"changed\":"<<d.changed
+                 <<",\"borderAgreement\":"<<d.borderAgreement<<",\"reason\":\""<<d.reason<<"\"}";
             }
             f<<"]}}";
         };
         saveProjection("oriented");
-        auto composed=sphere_render::compose(renderFrames,width,reportStage);
-        frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);surfaceDiagnostics=std::move(composed.surface);surfaceDiagnostics.floorDistance.release();seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),reportStage);
+        frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);
+        if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}
+        seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
         Mat finalMap;cv::resize(composed.mask,finalMap,Size(diagnosticWidth,diagnosticWidth/2),0,0,INTER_NEAREST);
         prePixels=planeCoveragePixels;postPixels=finalPixels=cv::countNonZero(finalMap);
         cv::imwrite(diagnosticRoot+"/coverage-after-blend.png",finalMap);

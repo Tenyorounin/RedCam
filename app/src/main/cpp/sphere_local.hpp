@@ -31,7 +31,6 @@ struct EdgeBand {
         return vertical(v)*wx*(id==a?-split:1.f-split);
     }
 };
-struct ForegroundAlternative {EdgeBand base,desired;};
 struct LocalAlignment {
     std::vector<Mat> field;
     std::vector<int> accepted;
@@ -39,7 +38,6 @@ struct LocalAlignment {
     std::vector<LocalMatch> measurements,edgeMeasurements;
     std::vector<LocalPair> edgePairs;
     std::vector<EdgeBand> bands;
-    std::vector<ForegroundAlternative> foregroundAlternatives;
     int count=0;
     Vec2f baseOffset(int id,float x,float y) const {
         if(id<0||id>=static_cast<int>(field.size())||field[id].empty())return Vec2f(0,0);
@@ -74,15 +72,14 @@ inline bool projectLocal(const Frame& f,int id,const LocalAlignment& local,const
 }
 struct ProjectedPatch {
     Rect roi;
-    Mat high,valid,validHorizontal,validVertical,chroma,lines;
+    Mat high,valid,validHorizontal,validVertical;
     bool patch(int x,int y)const{
         return roi.contains(Point(x,y))&&valid.at<uchar>(y-roi.y,x-roi.x)!=0;
     }
 };
-static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* local=nullptr,int id=-1,bool structural=false){
+static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* local=nullptr,int id=-1){
     constexpr int padded=localW+2*localPad;
     Mat gray(localH,padded,CV_32F,Scalar(0)),mask(localH,padded,CV_8U,Scalar(0));
-    Mat chroma; if(structural)chroma=Mat(localH,padded,CV_8U,Scalar(255));
     Rays rays(localW,localH);
     parallel_for_(Range(0,localH),[&](const Range& range){
         for(int y=range.start;y<range.end;++y){
@@ -90,8 +87,7 @@ static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* lo
             for(int x=0;x<padded;++x){
                 float sx,sy,s;int xx=(x-localPad+localW)%localW;
                 if(local?projectLocal(frame,id,*local,rays.ray(xx,y),float(xx),float(y),sx,sy,s):project(frame,rays.ray(xx,y),sx,sy,s)){
-                    auto c=color(frame,{0,sx,sy,s});g[x]=luminance(c);m[x]=255;
-                    if(structural)chroma.at<uchar>(y,x)=saturate_cast<uchar>(std::max(c[0],std::max(c[1],c[2]))-std::min(c[0],std::min(c[1],c[2])));
+                    g[x]=luminance(color(frame,{0,sx,sy,s}));m[x]=255;
                 }
             }
         }
@@ -101,17 +97,9 @@ static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* lo
     // A padded ROI retains pixels for patches around footprints, but never
     // lets the invalid black border become a matchable image feature.
     out.roi=Rect(out.roi.x-24,out.roi.y-24,out.roi.width+48,out.roi.height+48)&Rect(0,0,padded,localH);
-    Mat a,b;GaussianBlur(gray(out.roi),a,Size(0,0),structural?.65:.5);GaussianBlur(gray(out.roi),b,Size(0,0),structural?4.:2.);
+    Mat a,b;GaussianBlur(gray(out.roi),a,Size(0,0),.5);GaussianBlur(gray(out.roi),b,Size(0,0),2.);
     out.high=a-b;
-    erode(mask(out.roi),out.valid,getStructuringElement(MORPH_RECT,Size(structural?23:15,structural?23:15)),Point(-1,-1),1,BORDER_CONSTANT,Scalar(0));
-    if(structural){
-        out.chroma=chroma(out.roi).clone();out.lines=Mat::zeros(out.roi.size(),CV_8U);
-        Mat contrast;out.high.convertTo(contrast,CV_8U,12.,128.);
-        std::vector<Vec4f> segments;createLineSegmentDetector(LSD_REFINE_STD)->detect(contrast,segments);
-        for(const auto& l:segments){Point a(cvRound(l[0]),cvRound(l[1])),b(cvRound(l[2]),cvRound(l[3]));
-            if(norm(a-b)<20||!Rect(0,0,out.roi.width,out.roi.height).contains(a)||!Rect(0,0,out.roi.width,out.roi.height).contains(b))continue;
-            Point mid=(a+b)*.5;if(!out.valid.at<uchar>(mid))continue;line(out.lines,a,b,Scalar(255),19);}
-    }
+    erode(mask(out.roi),out.valid,getStructuringElement(MORPH_RECT,Size(15,15)),Point(-1,-1),1,BORDER_CONSTANT,Scalar(0));
     if(local){
         erode(mask(out.roi),out.validHorizontal,getStructuringElement(MORPH_RECT,Size(9,25)),Point(-1,-1),1,BORDER_CONSTANT,Scalar(0));
         erode(mask(out.roi),out.validVertical,getStructuringElement(MORPH_RECT,Size(25,9)),Point(-1,-1),1,BORDER_CONSTANT,Scalar(0));
@@ -411,10 +399,9 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
         model.supports=int(cluster.size());
         // Preserve other already registered seams. Reduce the available
         // support on the side toward their independently verified points.
-        auto extent=[&](int id,bool left,bool lockGround=true){
+        auto extent=[&](int id,bool left){
             float limit=160.f;
             for(const auto& q:out.measurements){
-                if(!lockGround&&(frames[q.a].ground||frames[q.b].ground))continue;
                 if((q.a!=id&&q.b!=id)||(q.a==i&&q.b==j)||norm(q.d)>4.f||
                    q.p.y<top-47||q.p.y>bottom+52)continue;
                 float dx=q.p.x-model.x;while(dx>localW/2)dx-=localW;while(dx<-localW/2)dx+=localW;
@@ -453,29 +440,6 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
         }
         if(best.a>=0){
             out.bands.push_back(best);used[i]=used[j]=1;
-            // Keep the complete Build 221 band/ground solution as the baseline.
-            // Consider a distinct foreground-only band with the ground anchors
-            // excluded from the *extent* decision. The compositor masks this
-            // alternative out of every ray supported by the solved floor.
-            EdgeBand alt=model;alt.leftA=extent(i,true,false);alt.rightA=extent(i,false,false);
-            alt.leftB=extent(j,true,false);alt.rightB=extent(j,false,false);
-            EdgeBand desired=best;float structuralScore=bestScore;
-            for(float split:{0.f,.5f,1.f}){
-                EdgeBand candidate=alt;candidate.split=split;
-                if(split>0&&(alt.leftA<need||alt.rightA<need))continue;
-                if(split<1&&(alt.leftB<need||alt.rightB<need))continue;
-                if(!checkBand(a,b,candidate,xmin,xmax))continue;
-                float quality=candidate.improvement;
-                if(split==0&&sa>1.15f*sb)quality+=.08f;
-                if(split==1&&sb>1.15f*sa)quality+=.08f;
-                if(split==.5f)quality+=.015f;
-                // Prefer a better supported structural reference; do not
-                // arbitrarily re-anchor a band with comparable validation.
-                if(quality>structuralScore+.003f){structuralScore=quality;desired=candidate;}
-            }
-            if(desired.split!=best.split||desired.leftA!=best.leftA||desired.rightA!=best.rightA||
-               desired.leftB!=best.leftB||desired.rightB!=best.rightB)
-                out.foregroundAlternatives.push_back({best,desired});
             stats.accepted=int(cluster.size());stats.medianShift=std::abs(dy);
             out.edgeMeasurements.insert(out.edgeMeasurements.end(),cluster.begin(),cluster.end());
             out.accepted[i]+=stats.accepted;out.accepted[j]+=stats.accepted;
@@ -633,7 +597,6 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
     for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)!=cells[y*w+x].v[0].id)++plan.moved;
     return plan;
 }
-
 
 
 
