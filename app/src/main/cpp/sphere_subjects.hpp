@@ -8,16 +8,20 @@ struct SubjectBox {
     Rect2f box;
     float confidence=0;
     bool clipped=false,cropClipped=false;
+    int projectedCells=0,visibleBefore=0,visibleAfter=0;
+    bool cutBefore=false,cutAfter=false;
 };
 struct SubjectDecision {
     int source=-1,cells=0,subjects=0,partial=0,remaining=0;
     Rect bounds;
-    int changed=0;
+    int changed=0,seedBox=-1,resolved=0,coverageRejected=0,subjectRejected=0,borderRejected=0,evidenceRejected=0;
+    std::string method="whole_group";
     float borderAgreement=0;
     std::string reason="no_safe_complete_source";
 };
 struct SubjectPlan {
     Mat labels; // -1 retains the baseline blend.
+    Mat baselineLabels; // exact pre-subject coarse owner map, diagnostics only.
     std::vector<SubjectBox> boxes;
     std::vector<SubjectDecision> decisions;
     int inferred=0,passes=0,regions=0,changedCells=0,cleanRegions=0,keptRegions=0,fallback=0;
@@ -143,7 +147,7 @@ struct SubjectCell {
 struct ProjectedSubject {
     int box=-1,visible=0,covered=0;
     bool cut=false;
-    std::vector<int> region;
+    std::vector<int> region,core;
 };
 static float subjectDifference(Vec3b a,Vec3b b){
     return (std::abs(int(a[0])-int(b[0]))+std::abs(int(a[1])-int(b[1]))+std::abs(int(a[2])-int(b[2])))/3.f;
@@ -190,6 +194,7 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
         }
     }
     out.status="detected";
+    out.baselineLabels=baseline.clone();
     if(out.boxes.empty()){out.status="no_subjects_detected";return out;}
     // The candidate grid is confined to the content band. It adds no
     // native-size warped buffers, maps or source-image modifications.
@@ -239,7 +244,7 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
             const auto* q=sample(p,det.frame);if(!q||!padded.contains(q->source))continue;
             proj.region.push_back(p);
             if(box.contains(q->source)){
-                ++proj.covered;if(owner(p)==det.frame)++proj.visible;
+                proj.core.push_back(p);++proj.covered;if(owner(p)==det.frame)++proj.visible;
             }
             int y=p/w,x=p%w;
             if(owner(p)==det.frame)for(Point u:{Point(wrap(x-1),y),Point(wrap(x+1),y),Point(x,std::max(0,y-1)),Point(x,std::min(rows-1,y+1))}){
@@ -247,6 +252,7 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
             }
         }
         proj.cut=proj.visible>0&&(proj.visible+1<proj.covered||((det.clipped||det.cropClipped)&&adjacent));
+        out.boxes[k].projectedCells=proj.covered;out.boxes[k].visibleBefore=proj.visible;out.boxes[k].cutBefore=proj.cut;
         for(int p:proj.region)unionMask.at<uchar>(p/w,p%w)=255;
     }
     // A connected group encompasses every overlapping subject rectangle,
@@ -349,7 +355,163 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
         }
         out.decisions.push_back(decision);
     }
+
+    // Whole-group selection is intentionally conservative. Different capture
+    // times can cause unrelated rectangles to overlap transitively; requiring
+    // one frame to cover all of them needlessly rejects good local solutions.
+    // Resolve only the still-cut subjects. A candidate absorbs *visible*
+    // fragments it would otherwise sever, and the entire footprint of any
+    // complete subject it introduces. This closure is source-specific, not
+    // the union of all detections in every source.
+    auto currentOwner=[&](int p){
+        int chosen=out.labels.at<short>(p/w+first,p%w);
+        return chosen>=0?chosen:owner(p);
+    };
+    auto neighbors=[&](int p){
+        int y=p/w,x=p%w;
+        return std::array<int,4>{y*w+wrap(x-1),y*w+wrap(x+1),std::max(0,y-1)*w+x,std::min(rows-1,y+1)*w+x};
+    };
+    auto isCut=[&](int k,const auto& getOwner,int* visibleCount=nullptr){
+        const auto& q=projected[k];const auto& b=out.boxes[k];
+        int visible=0;bool adjacent=false;
+        for(int p:q.core)if(getOwner(p)==b.frame)++visible;
+        if(visible&&(b.clipped||b.cropClipped)){
+            for(int p:q.region)if(getOwner(p)==b.frame){
+                for(int t:neighbors(p))if(getOwner(t)>=0&&getOwner(t)!=b.frame){adjacent=true;break;}
+                if(adjacent)break;
+            }
+        }
+        if(visibleCount)*visibleCount=visible;
+        return visible>0&&(visible+1<q.covered||adjacent);
+    };
+    std::vector<int> pending;
+    for(int k=0;k<int(projected.size());++k)if(projected[k].cut)pending.push_back(k);
+    std::sort(pending.begin(),pending.end(),[&](int a,int b){return projected[a].visible>projected[b].visible;});
+    // Each accepted patch must strictly decrease the number of cut
+    // detections and may not create a new one. The loop is bounded.
+    for(int pass=0;pass<2;++pass){
+        bool improved=false;
+        for(int k:pending){
+            if(!isCut(k,currentOwner))continue;
+            const auto& seed=projected[k];int original=out.boxes[k].frame;
+            SubjectDecision decision;decision.method="visible_fragment_closure";decision.seedBox=k;
+            decision.reason="no_safe_local_source";decision.partial=1;decision.subjects=1;
+            std::vector<char> before(projected.size(),0);
+            for(int l=0;l<int(projected.size());++l)before[l]=isCut(l,currentOwner);
+            std::vector<int> bestRegion;int best=-1,bestResolved=0,bestObjects=0;float bestMerit=-1e9f,bestAgreement=0;
+            for(int i=0;i<n;++i){
+                if(!inferredFrames[i])continue;
+                // Cheap rejection before attempting closure.
+                bool possible=true;
+                for(int p:seed.core)if(currentOwner(p)==original||i==original){
+                    const auto* q=sample(p,i);if(!q||q->score<.018f||cells[p].p[0].score-q->score>.30f){possible=false;break;}
+                }
+                if(!possible){++decision.coverageRejected;continue;}
+                std::vector<uchar> patch(rows*w,0);
+                std::vector<int> region;region.reserve(seed.region.size()*2);
+                auto add=[&](int p){if(!patch[p]){patch[p]=1;region.push_back(p);}};
+                for(int p:seed.region)if(i==original||currentOwner(p)==original)add(p);
+                if(region.empty())continue;
+                bool bad=false,closed=false;std::vector<char> absorbed(projected.size(),0);
+                // Include a complete detected subject in the chosen photo
+                // whenever the patch intersects its core. For other photos
+                // absorb only their currently visible portion, not the
+                // hidden projections of people who have since moved away.
+                for(int it=0;it<12;++it){
+                    size_t old=region.size();
+                    for(int l=0;l<int(projected.size());++l){
+                        if(absorbed[l])continue;
+                        const auto& b=out.boxes[l];const auto& pr=projected[l];
+                        bool intersects=false;
+                        for(int p:pr.core)if(patch[p]&&(b.frame==i||currentOwner(p)==b.frame)){intersects=true;break;}
+                        if(!intersects)continue;
+                        if(b.frame==i&&(b.clipped||b.cropClipped)){bad=true;break;}
+                        absorbed[l]=1;
+                        for(int p:pr.region)if(b.frame==i||currentOwner(p)==b.frame)add(p);
+                    }
+                    if(bad||region.size()>6000)break;
+                    if(region.size()==old){closed=true;break;}
+                }
+                if(bad||!closed){++decision.subjectRejected;continue;}
+                int changed=0,objects=0,objectCells=0;double loss=0;
+                for(int l=0;l<int(projected.size());++l)if(absorbed[l]&&out.boxes[l].frame==i)++objects;
+                for(int p:region){
+                    const auto* q=sample(p,i);
+                    if(!q||q->score<.018f||cells[p].p[0].score-q->score>.30f){possible=false;break;}
+                    float u=q->source.x*frames[i].invW,v=q->source.y*frames[i].invH;
+                    if(std::min(std::min(u,1-u),std::min(v,1-v))<.012f){possible=false;break;}
+                    // Do not overwrite already validated subject-patch
+                    // ownership with a different frame.
+                    int forced=out.labels.at<short>(p/w+first,p%w);
+                    if(forced>=0&&forced!=i){possible=false;break;}
+                    changed+=currentOwner(p)!=i;
+                    objectCells+=(cells[p].subjectMask&(uint32_t(1)<<i))!=0;
+                    loss+=std::max(0.f,cells[p].p[0].score-q->score);
+                }
+                if(!possible||!changed||out.changedCells+changed>15000){++decision.coverageRejected;continue;}
+                auto afterOwner=[&](int p){return patch[p]?i:currentOwner(p);};
+                int resolved=0;bool introduced=false;
+                for(int l=0;l<int(projected.size());++l){
+                    bool after=isCut(l,afterOwner);
+                    if(before[l]&&!after)++resolved;
+                    if(!before[l]&&after){introduced=true;break;}
+                }
+                if(introduced||!resolved||isCut(k,afterOwner)){++decision.subjectRejected;continue;}
+                // Retain the same perimeter checks used for whole groups.
+                // Only static material is compared, and no new sampling
+                // coordinates are introduced.
+                int comparable=0,agree=0,veryBad=0,ownedBorder=0,missingBorder=0,borderCount=0;double delta=0;
+                for(int p:region){
+                    bool edge=false;for(int t:neighbors(p))if(!patch[t]){edge=true;break;}
+                    if(!edge)continue;++borderCount;
+                    int old=currentOwner(p);if(old==i){++ownedBorder;continue;}
+                    const auto* a=sample(p,i);const auto* b=sample(p,old);
+                    if(!a||!b){++missingBorder;continue;}
+                    if(cells[p].subjectMask)continue;
+                    float d=subjectDifference(a->color,b->color);++comparable;delta+=d;
+                    if(d<28)++agree;if(d>65)++veryBad;
+                }
+                if(!borderCount||(comparable<4&&ownedBorder<.8f*borderCount)
+                    ||(comparable&&(agree<.65f*comparable||veryBad>.12f*comparable))
+                    ||missingBorder>.12f*borderCount){++decision.borderRejected;continue;}
+                int evidence=0,disagree=0;
+                if(i!=original){
+                    for(int p:seed.core)if(currentOwner(p)==original){
+                        const auto* a=sample(p,i);const auto* b=sample(p,original);
+                        if(!a||!b)continue;++evidence;
+                        if(subjectDifference(a->color,b->color)>20)++disagree;
+                    }
+                }
+                if(!objects&&(evidence<3||disagree<.20f*evidence)){++decision.evidenceRejected;continue;}
+                float agreement=comparable?float(agree)/comparable:1.f;
+                float merit=5.f*resolved+(objects?0.f:10.f)-3.f*objectCells/region.size()
+                    -float(loss/region.size())-.025f*float(delta/std::max(1,comparable))-.35f*float(changed)/region.size();
+                if(merit>bestMerit){bestMerit=merit;best=i;bestRegion=std::move(region);
+                    bestResolved=resolved;bestObjects=objects;bestAgreement=agreement;}
+            }
+            if(best>=0){
+                int minX=w,minY=h,maxX=-1,maxY=-1;
+                decision.source=best;decision.cells=int(bestRegion.size());decision.resolved=bestResolved;
+                decision.remaining=bestObjects;decision.borderAgreement=bestAgreement;
+                decision.reason=bestObjects?"local_keep_complete_subjects":"local_prefer_unobstructed_background";
+                for(int p:bestRegion){
+                    if(currentOwner(p)!=best){++decision.changed;++out.changedCells;}
+                    int x=p%w,y=p/w+first;
+                    out.labels.at<short>(y,x)=short(best);
+                    minX=std::min(minX,x);minY=std::min(minY,y);maxX=std::max(maxX,x);maxY=std::max(maxY,y);
+                }
+                decision.bounds=Rect(minX,minY,maxX-minX+1,maxY-minY+1);
+                if(bestObjects)++out.keptRegions;else ++out.cleanRegions;
+                improved=true;
+            }
+            out.decisions.push_back(decision);
+        }
+        if(!improved)break;
+    }
+    for(int k=0;k<int(projected.size());++k)
+        out.boxes[k].cutAfter=isCut(k,currentOwner,&out.boxes[k].visibleAfter);
     out.status="complete";
     report("OpenCV: "+std::to_string(out.cleanRegions)+" background regions, "+std::to_string(out.keptRegions)+" complete-subject regions");
     return out;
 }
+

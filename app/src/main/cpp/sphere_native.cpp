@@ -1627,7 +1627,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 if(k)f<<",";const auto& d=subjectDiagnostics.boxes[k];
                 f<<"{\"inputIndex\":"<<included[d.frame]<<",\"classId\":"<<d.kind<<",\"confidence\":"<<d.confidence
                  <<",\"box\":["<<d.box.x<<","<<d.box.y<<","<<d.box.width<<","<<d.box.height<<"],\"clipped\":"<<(d.clipped?"true":"false")
-                 <<",\"cropClipped\":"<<(d.cropClipped?"true":"false")<<"}";
+                 <<",\"cropClipped\":"<<(d.cropClipped?"true":"false")
+                 <<",\"projectedCells\":"<<d.projectedCells<<",\"visibleBefore\":"<<d.visibleBefore<<",\"visibleAfter\":"<<d.visibleAfter
+                 <<",\"cutBefore\":"<<(d.cutBefore?"true":"false")<<",\"cutAfter\":"<<(d.cutAfter?"true":"false")<<"}";
             }
             f<<"],\"decisions\":[";
             for(size_t k=0;k<subjectDiagnostics.decisions.size();++k){
@@ -1635,7 +1637,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 f<<"{\"source\":"<<(d.source<0?-1:included[d.source])<<",\"cells\":"<<d.cells<<",\"subjects\":"<<d.subjects
                  <<",\"bounds\":["<<d.bounds.x<<","<<d.bounds.y<<","<<d.bounds.width<<","<<d.bounds.height<<"]"
                  <<",\"partial\":"<<d.partial<<",\"remaining\":"<<d.remaining<<",\"changed\":"<<d.changed
-                 <<",\"borderAgreement\":"<<d.borderAgreement<<",\"reason\":\""<<d.reason<<"\"}";
+                 <<",\"borderAgreement\":"<<d.borderAgreement<<",\"method\":\""<<d.method<<"\",\"seedBox\":"<<d.seedBox
+                 <<",\"resolved\":"<<d.resolved<<",\"coverageRejected\":"<<d.coverageRejected<<",\"subjectRejected\":"<<d.subjectRejected
+                 <<",\"borderRejected\":"<<d.borderRejected<<",\"evidenceRejected\":"<<d.evidenceRejected<<",\"reason\":\""<<d.reason<<"\"}";
             }
             f<<"]}}";
         };
@@ -1643,6 +1647,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),reportStage);
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);
         if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}
+        if(!subjectDiagnostics.baselineLabels.empty()){Mat ownership;subjectDiagnostics.baselineLabels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/baseline-ownership.png",ownership);subjectDiagnostics.baselineLabels.release();}
         seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
         Mat finalMap;cv::resize(composed.mask,finalMap,Size(diagnosticWidth,diagnosticWidth/2),0,0,INTER_NEAREST);
         prePixels=planeCoveragePixels;postPixels=finalPixels=cv::countNonZero(finalMap);
@@ -1669,6 +1674,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         env->ThrowNew(c,e.what());
     }
 }
+
 
 
 
