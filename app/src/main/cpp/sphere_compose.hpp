@@ -241,7 +241,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         const int stop=std::min(height,start+strip);
         report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(height));
         parallel_for_(Range(start,stop),[&](const Range& range){
-            std::vector<Sample> candidates,overheadCandidates;candidates.reserve(n);overheadCandidates.reserve(n);
+            std::vector<Sample> candidates;candidates.reserve(n);
             for(int y=range.start;y<range.end;++y){
                 auto* out=result.image.ptr<Vec3b>(y);auto* mask=result.mask.ptr<uchar>(y);
                 auto& supported=supportRows[y];auto& selected=selectedRows[y];
@@ -281,24 +281,14 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                             if(!subjectOwned)++subjectFallbackRows[y];
                         }
                     }
-                    bool ceilingOwned=false;
-                    if(!subjectOwned&&!result.overhead.labels.empty()&&ceiling::contains(result.overhead,ray)){
-                        int chosen=result.overhead.labels.at<short>(std::min(result.overhead.labels.rows-1,y*result.overhead.labels.rows/height),
-                            std::min(result.overhead.labels.cols-1,x*result.overhead.labels.cols/width));
-                        Sample selectedRoof;
-                        if(chosen>=0){
-                            // Projection and material footprint use the same
-                            // homography. Never substitute fabricated pixels.
-                            if(ceiling::projectSample(result.overhead,chosen,ray,selectedRoof)){
-                                a=selectedRoof;b=Sample();overheadCandidates.clear();
-                                for(int i:result.overhead.members){
-                                    Sample p;if(!ceiling::projectSample(result.overhead,i,ray,p))continue;
-                                    overheadCandidates.push_back(p);
-                                    if(i!=a.index&&p.score>b.score)b=p;
-                                }
-                                candidates.swap(overheadCandidates);ceilingOwned=true;++ceilingRows[y];
-                            }else ++ceilingFallbackRows[y];
-                        }
+                    // Refine only the selected source samples, on top of
+                    // existing geometry. No source ownership or sky/pole mask
+                    // is replaced. Do not move protected detected subjects.
+                    if(!subjectOwned&&!result.overhead.corrections.empty()){
+                        float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
+                        if(ceiling::refine(result.overhead,frames,result.local,u,v,a))++ceilingRows[y];
+                        if(b.index>=0)ceiling::refine(result.overhead,frames,result.local,u,v,b);
+                        for(auto& p:candidates)ceiling::refine(result.overhead,frames,result.local,u,v,p);
                     }
                     const Vec3f gain=result.gains[a.index];
                     Vec3f c=color(frames[a.index],a).mul(gain);
@@ -350,6 +340,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     return result;
 }
 } // namespace sphere_render
+
 
 
 
