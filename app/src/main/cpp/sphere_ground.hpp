@@ -112,15 +112,19 @@ struct Model {
         e.accepted=true;e.reason="verified_ground_geometry";return e;
     }
     void prepare(const std::vector<Mat>& images,const std::vector<int>& labels,const std::vector<float>& calibration,
-                 const Mat& expected,const std::function<void(const std::string&)>& report){
+                 const Mat& expected,const std::function<void(const std::string&)>& report,bool skipSourceLineCount=false){
         ids=labels;frames.resize(images.size());if(labels.size()!=28||images.size()!=28)return;
         auto lsd=createLineSegmentDetector(LSD_REFINE_STD);
         auto sift=SIFT::create(3500,3,.007);
         const bool calibrate=calibration.size()==images.size()*10;
         for(size_t i=0;i<images.size();++i){
             auto& f=frames[i];f.size=images[i].size();
-            Mat gray;cvtColor(images[i],gray,COLOR_BGR2GRAY);std::vector<Vec4f> rawLines;lsd->detect(gray,rawLines);
-            for(auto l:rawLines)if(norm(Point2f(l[2]-l[0],l[3]-l[1]))>45)++f.originalLines;
+            if(skipSourceLineCount&&(!calibrate||ids[i]>18))continue;
+            Mat gray;cvtColor(images[i],gray,COLOR_BGR2GRAY);
+            // Raw line counts are diagnostic only. The mirrored solve uses
+            // the same rectified line detector without repeating this count.
+            if(!skipSourceLineCount){std::vector<Vec4f> rawLines;lsd->detect(gray,rawLines);
+                for(auto l:rawLines)if(norm(Point2f(l[2]-l[0],l[3]-l[1]))>45)++f.originalLines;}
             if(!calibrate||ids[i]>18)continue;
             double focal=calibration[i*10+9]*std::max(gray.rows,gray.cols);
             if(focal<.35*std::max(gray.rows,gray.cols)||focal>2.*std::max(gray.rows,gray.cols))continue;
@@ -468,6 +472,7 @@ struct Model {
     }
 };
 } // namespace ground
+
 
 
 

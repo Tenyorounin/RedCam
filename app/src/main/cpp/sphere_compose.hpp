@@ -178,8 +178,21 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 #include "sphere_local.hpp"
 #include "sphere_subjects.hpp"
 #include "sphere_ceiling.hpp"
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const std::function<void(const std::string&)>& report){
+#include "sphere_upper.hpp"
+inline float peak(const Vec3f& v){return std::max(v[0],std::max(v[1],v[2]));}
+// Smooth shoulder for upward exposure corrections. Preserve channel ratios,
+// and never create a saturated channel from previously unclipped detail.
+inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
+    const float b=peak(base),p=peak(brighter);
+    if(p<=b||p<=220.f)return brighter;
+    const float knee=std::max(220.f,b),headroom=std::max(0.f,254.49f-knee),extra=p-knee;
+    const float limited=knee+(headroom>0.f?headroom*extra/(headroom+extra):0.f);
+    return brighter*(limited/p);
+}
+inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
+struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
+struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const std::function<void(const std::string&)>& report){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
@@ -199,6 +212,13 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     try{result.overhead=ceiling::fit(frames,result.gains,seams.labels,result.local,report);}
     catch(const cv::Exception&){result.overhead=ceiling::Plan();result.overhead.diagnostics="{\"applied\":false,\"reason\":\"opencv_exception\"}";}
     catch(const std::exception&){result.overhead=ceiling::Plan();result.overhead.diagnostics="{\"applied\":false,\"reason\":\"surface_exception\"}";}
+    try{result.sharedUpper=upper::validate(proposal,frames,result.local,seams.labels,result.overhead,report);}
+    catch(const std::exception&){result.sharedUpper.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
+    if(result.sharedUpper.accepted){
+        // Do not stack the old roof residual on top of the same shared plane.
+        auto& c=result.overhead.corrections;
+        c.erase(std::remove_if(c.begin(),c.end(),[&](const ceiling::Correction& q){return upper::has(proposal,q.source);}),c.end());
+    }
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -236,7 +256,8 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     constexpr int strip=64;
     std::vector<std::vector<int>> supportRows(height,std::vector<int>(n,0)),selectedRows(height,std::vector<int>(n,0)),fallbackRows(height,std::vector<int>(n,0));
     std::vector<int> subjectFallbackRows(height,0),ceilingRows(height,0),ceilingFallbackRows(height,0);
-    std::vector<long long> excludedRows(height,0);
+    std::vector<long long> excludedRows(height,0),upperRows(height,0);
+    std::vector<HighlightStats> highlightRows(height);
     for(int start=0;start<height;start+=strip){
         const int stop=std::min(height,start+strip);
         report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(height));
@@ -290,14 +311,25 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                         if(b.index>=0)ceiling::refine(result.overhead,frames,result.local,u,v,b);
                         for(auto& p:candidates)ceiling::refine(result.overhead,frames,result.local,u,v,p);
                     }
+                    if(!subjectOwned&&result.sharedUpper.accepted&&ray[1]<-.30f){
+                        if(upper::refine(proposal,frames,ray,a))++upperRows[y];
+                        if(b.index>=0)upper::refine(proposal,frames,ray,b);
+                        for(auto& p:candidates)upper::refine(proposal,frames,ray,p);
+                    }
                     const Vec3f gain=result.gains[a.index];
-                    Vec3f c=color(frames[a.index],a).mul(gain);
+                    const Vec3f raw=color(frames[a.index],a),unprotected=raw.mul(gain);
+                    Vec3f c=protectHighlights(raw,unprotected);
+                    auto& h=highlightRows[y];
+                    const bool sourceClipped=peak(raw)>=254.5f;
+                    if(sourceClipped)++h.sourceClipped;
+                    if(!sourceClipped&&peak(unprotected)>=254.5f)++h.predictedClipped;
+                    if(peak(c)<peak(unprotected)-.05f)++h.protectedPixels;
                     ++selected[a.index];mask[x]=255;
                     const float band=ray[1]>.30f?.008f:.015f;
                     const bool blocked=contaminated(a);
                     if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[y];
                     if(!subjectOwned&&!blocked&&b.index>=0&&!contaminated(b)&&std::abs(a.score-b.score)<band){
-                        Vec3f other=color(frames[b.index],b).mul(result.gains[b.index]);
+                        Vec3f other=adjustColor(color(frames[b.index],b),result.gains[b.index]);
                         const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
                         const float alpha=.5f*clamp01(1.f-std::abs(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
                         if(alpha>.01f){c=c*(1.f-alpha)+other*alpha;++selected[b.index];}
@@ -307,14 +339,14 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // Strong edges and paver detail remain on the chosen source.
                     if(!subjectOwned&&blocked&&candidates.size()>1)++excludedRows[y];
                     if(!subjectOwned&&!blocked&&candidates.size()>1){
-                        Vec3f base=sampleLow(frames[a.index],low[a.index],a).mul(gain);
+                        Vec3f base=adjustColor(sampleLow(frames[a.index],low[a.index],a),gain);
                         Vec3f sum=base;float total=1.f;
                         for(const auto& p:candidates){
                             if(p.index==a.index)continue;
                             if(contaminated(p)){++excludedRows[y];continue;}
                             float w=smooth(1.f-(a.score-p.score)/.19f);
                             if(w<.002f)continue;
-                            Vec3f other=sampleLow(frames[p.index],low[p.index],p).mul(result.gains[p.index]);
+                            Vec3f other=adjustColor(sampleLow(frames[p.index],low[p.index],p),result.gains[p.index]);
                             Vec3f d=other-base;
                             const float chroma=std::max(d[0],std::max(d[1],d[2]))-std::min(d[0],std::min(d[1],d[2]));
                             const float light=std::abs(luminance(d));
@@ -323,8 +355,13 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                             sum+=other*w;total+=w;
                         }
                         Vec3f correction=sum*(1.f/total)-base;
-                        for(int k=0;k<3;++k)c[k]+=std::max(-35.f,std::min(35.f,correction[k]));
+                        Vec3f adjusted=c;for(int k=0;k<3;++k)adjusted[k]+=std::max(-35.f,std::min(35.f,correction[k]));
+                        c=protectHighlights(c,adjusted);
                     }
+                    // A clipped secondary source may contribute to a previously
+                    // unclipped primary; constrain the final pre-JPEG value too.
+                    if(!sourceClipped&&peak(c)>254.49f)c*=254.49f/peak(c);
+                    if(!sourceClipped&&peak(c)>=254.5f)++h.newlyClipped;
                     out[x]=Vec3b(saturate_cast<uchar>(c[0]),saturate_cast<uchar>(c[1]),saturate_cast<uchar>(c[2]));
                 }
             }
@@ -337,9 +374,20 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         result.subjects.fallback+=subjectFallbackRows[y];result.overhead.rendered+=ceilingRows[y];
         result.overhead.fallback+=ceilingFallbackRows[y];result.subjectBlendExcluded+=excludedRows[y];
     }
+    HighlightStats top,bottom;
+    for(int y=0;y<height;++y){
+        result.sharedUpper.rendered+=upperRows[y];auto& h=y<height/2?top:bottom;
+        h.sourceClipped+=highlightRows[y].sourceClipped;h.predictedClipped+=highlightRows[y].predictedClipped;
+        h.newlyClipped+=highlightRows[y].newlyClipped;h.protectedPixels+=highlightRows[y].protectedPixels;
+    }
+    auto json=[](const HighlightStats& h){return "{\"sourceClippedPixels\":"+std::to_string(h.sourceClipped)+
+        ",\"unprotectedGainWouldClip\":"+std::to_string(h.predictedClipped)+",\"newClipsBeforeJpeg\":"+std::to_string(h.newlyClipped)+
+        ",\"shoulderProtectedPixels\":"+std::to_string(h.protectedPixels)+"}";};
+    result.highlightDiagnostics="{\"method\":\"channel_ratio_preserving_shoulder\",\"knee\":220,\"upper\":"+json(top)+",\"lower\":"+json(bottom)+"}";
     return result;
 }
 } // namespace sphere_render
+
 
 
 

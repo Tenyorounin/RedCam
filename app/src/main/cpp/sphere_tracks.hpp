@@ -352,20 +352,20 @@ static bool safeProjection(const Matx33d& P,const Mat& image,const detail::Camer
 } // namespace tracks
 static void refineSharedStructure(Model& model,const std::vector<Mat>& images,
                                   const std::vector<detail::CameraParams>& cameras,const std::vector<int>& included,
-                                  std::vector<Placement>& placed,const std::function<void(const std::string&)>& report) {
+                                  std::vector<Placement>& placed,const std::function<void(const std::string&)>& report,bool allowPartial=false) {
     using namespace tracks;
     int n=int(placed.size());if(!model.ready||n!=28||included.size()!=placed.size()||model.ids.size()!=placed.size())return;
     std::vector<int> ci(n,-1),byId(28,-1),vars(n,-1);
     for(int i=0;i<n;++i){if(model.ids[i]<0||model.ids[i]>=28)return;ci[included[i]]=i;byId[model.ids[i]]=i;}
-    int nv=0;std::vector<Matx33d> plane(n,Matx33d::eye());
+    int nv=0;std::vector<Matx33d> plane(n,Matx33d::eye());std::vector<uchar> enabled(n,0);
     for(int i=0;i<n;++i){
-        if(model.ids[i]<=8){if(!placed[i].active)return;vars[i]=nv++;plane[i]=placed[i].sourceToWorld;}
-        else if(model.ids[i]<=18){auto& c=cameras[ci[i]];plane[i]=Matx33d(1,0,0,0,0,1,0,1,0)*mat33(c.R)*mat33(c.K()).inv();}
+        if(model.ids[i]<=8){if(!placed[i].active){if(!allowPartial)return;continue;}enabled[i]=1;vars[i]=nv++;plane[i]=placed[i].sourceToWorld;}
+        else if(model.ids[i]<=18){enabled[i]=1;auto& c=cameras[ci[i]];plane[i]=Matx33d(1,0,0,0,0,1,0,1,0)*mat33(c.R)*mat33(c.K()).inv();}
     }
-    if(nv!=9)return;
+    if(allowPartial?nv<3:nv!=9)return;
     report("OpenCV: detecting shared ground lines and junction patterns");
     std::vector<View> views(n);int lineCount=0,junctionCount=0;
-    for(int i=0;i<n;++i)if(model.ids[i]<=18){
+    for(int i=0;i<n;++i)if(enabled[i]){
         views[i]=measure(images[i],plane[i]);lineCount+=int(views[i].lines.size());junctionCount+=int(views[i].junctions.size());
     }
     std::vector<Group> groups;
@@ -375,7 +375,7 @@ static void refineSharedStructure(Model& model,const std::vector<Mat>& images,
     // Preserve all existing verified image relationships, including a
     // previously corroborated pole neighbor. Do not invent point matches.
     for(int k=0;k<int(model.edges.size());++k){
-        const auto& e=model.edges[k];if(model.ids[e.a]>18||model.ids[e.b]>18||e.pa.size()<8)continue;
+        const auto& e=model.edges[k];if(!enabled[e.a]||!enabled[e.b]||e.pa.size()<8)continue;
         bool known=e.used;
         for(int id:{e.a,e.b})if(model.ids[id]==0&&placed[id].weakRefitApplied){
             int other=e.a==id?e.b:e.a;
@@ -388,7 +388,7 @@ static void refineSharedStructure(Model& model,const std::vector<Mat>& images,
         if(rawIndex[at]<0||model.edges[rawIndex[at]].pa.size()<e.pa.size())rawIndex[at]=k;
     }
     for(int a=0;a<n;++a)for(int b=a+1;b<n;++b){
-        if(model.ids[a]>18||model.ids[b]>18||std::min(model.ids[a],model.ids[b])>8)continue;
+        if(!enabled[a]||!enabled[b]||std::min(model.ids[a],model.ids[b])>8)continue;
         int at=a*n+b,raw=rawIndex[at],strong=strongIndex[at];
         int ta=model.ids[a],tb=model.ids[b];bool ring=ta>=1&&ta<=8&&tb>=1&&tb<=8&&(std::abs(ta-tb)==1||std::abs(ta-tb)==7);
         bool pole=std::min(ta,tb)==0&&std::max(ta,tb)<=8;
@@ -532,3 +532,4 @@ static void refineSharedStructure(Model& model,const std::vector<Mat>& images,
     report(applied?"OpenCV: validated shared ground structure geometry":"OpenCV: shared structure fit rejected; preserving baseline ground geometry");
 }
 } // namespace ground
+
