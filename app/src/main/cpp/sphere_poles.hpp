@@ -11,8 +11,15 @@ struct Surface {
     Matx33f projection=Matx33f::eye();
     int target=-1,points=0;
 };
+struct Evidence {
+    int a=-1,b=-1;
+    std::vector<Point2d> pa,pb;
+    std::vector<std::pair<ground::Segment,ground::Segment>> lines;
+    bool rectified=false;
+};
 struct Proposal {
     std::vector<Surface> surfaces;
+    std::vector<Evidence> evidence;
     std::string diagnostics="{\"reason\":\"not_attempted\"}";
 };
 inline int mirrorId(int id){
@@ -49,7 +56,15 @@ static Proposal prepareUpper(const std::vector<Mat>& images,const std::vector<in
     std::vector<std::vector<Point2f>> points(28);
     std::vector<std::vector<int>> neighbors(28);
     auto supported=[&](int i){return labels[i]<=18&&(labels[i]>8||placed[i].active);};
+    std::vector<int> cameraIndex(28,-1);for(int k=0;k<28;++k)cameraIndex[included[k]]=k;
     for(const auto& e:model.edges){
+        // A failed all-image plane must not erase good local correspondences.
+        // Keep the same independently verified source points/line identities;
+        // never pass the absolute mirrored projection into a local residual.
+        if((e.used||e.accepted)&&e.pa.size()>=8&&cameraIndex[e.a]>=0&&cameraIndex[e.b]>=0){
+            Evidence v;v.a=cameraIndex[e.a];v.b=cameraIndex[e.b];v.pa=e.pa;v.pb=e.pb;v.lines=e.linePairs;
+            v.rectified=e.method=="rectified_points_and_lines";out.evidence.push_back(std::move(v));
+        }
         if(!supported(e.a)||!supported(e.b))continue;
         bool known=e.used;
         if(!known)for(int i:{e.a,e.b})if(placed[i].weakRefitApplied){
@@ -85,7 +100,7 @@ static Proposal prepareUpper(const std::vector<Mat>& images,const std::vector<in
         log<<"{\"targetId\":"<<ids[i]<<",\"inputIndex\":"<<i<<",\"supportPoints\":"<<s.points
             <<",\"independentNeighbors\":"<<neighbors[i].size()<<",\"candidate\":"<<(!s.support.empty()?"true":"false")<<"}";
     }
-    log<<"],\"candidateFrames\":"<<active<<",\"zenithCandidate\":"<<(zenith?"true":"false")
+    log<<"],\"localEvidenceEdges\":"<<out.evidence.size()<<",\"candidateFrames\":"<<active<<",\"zenithCandidate\":"<<(zenith?"true":"false")
        <<",\"mirroredTargetIdsInLineReport\":true,\"jointStructuralTracks\":"<<model.jointDiagnostics<<"}";
     out.diagnostics=log.str();
     if(active<3)for(auto& s:out.surfaces)s.support.release();

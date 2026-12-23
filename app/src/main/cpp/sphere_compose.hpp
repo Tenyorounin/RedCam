@@ -214,11 +214,6 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     catch(const std::exception&){result.overhead=ceiling::Plan();result.overhead.diagnostics="{\"applied\":false,\"reason\":\"surface_exception\"}";}
     try{result.sharedUpper=upper::validate(proposal,frames,result.local,seams.labels,result.overhead,report);}
     catch(const std::exception&){result.sharedUpper.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
-    if(result.sharedUpper.accepted){
-        // Do not stack the old roof residual on top of the same shared plane.
-        auto& c=result.overhead.corrections;
-        c.erase(std::remove_if(c.begin(),c.end(),[&](const ceiling::Correction& q){return upper::has(proposal,q.source);}),c.end());
-    }
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -312,9 +307,10 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                         for(auto& p:candidates)ceiling::refine(result.overhead,frames,result.local,u,v,p);
                     }
                     if(!subjectOwned&&result.sharedUpper.accepted&&ray[1]<-.30f){
-                        if(upper::refine(proposal,frames,ray,a))++upperRows[y];
-                        if(b.index>=0)upper::refine(proposal,frames,ray,b);
-                        for(auto& p:candidates)upper::refine(proposal,frames,ray,p);
+                        float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
+                        if(upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,a))++upperRows[y];
+                        if(b.index>=0)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,b);
+                        for(auto& p:candidates)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
                     }
                     const Vec3f gain=result.gains[a.index];
                     const Vec3f raw=color(frames[a.index],a),unprotected=raw.mul(gain);
