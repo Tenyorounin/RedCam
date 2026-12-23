@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <array>
+#include <map>
 #include <sstream>
 #include <cstdint>
 #include <opencv2/dnn.hpp>
@@ -1541,7 +1542,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Vec3f> gains(cameras.size(),Vec3f(1,1,1));
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
-        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
+        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
@@ -1619,7 +1620,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<"],\"extentB\":["<<m.leftB<<","<<m.rightB<<"],\"supports\":"<<m.supports
                  <<",\"heldOutBandImprovement\":"<<m.improvement<<",\"validatedBands\":"<<m.validatedBands<<"}";
             }
-            f<<"],\"subjectSelection\":{\"status\":\""<<subjectDiagnostics.status<<"\",\"geometryUntouched\":true,\"framesInferred\":"<<subjectDiagnostics.inferred
+            f<<"],\"ceilingStructure\":"<<ceilingDiagnostics.diagnostics<<",\"ceilingRenderedPixels\":"<<ceilingDiagnostics.rendered
+             <<",\"ceilingFallbackPixels\":"<<ceilingDiagnostics.fallback<<",\"subjectBlendExcludedContributions\":"<<subjectBlendExcluded
+             <<",\"subjectSelection\":{\"status\":\"" <<subjectDiagnostics.status<<"\",\"geometryUntouched\":true,\"framesInferred\":"<<subjectDiagnostics.inferred
              <<",\"inferencePasses\":"<<subjectDiagnostics.passes<<",\"candidateRegions\":"<<subjectDiagnostics.regions
              <<",\"changedCells\":"<<subjectDiagnostics.changedCells<<",\"cleanRegions\":"<<subjectDiagnostics.cleanRegions
              <<",\"keptCompleteRegions\":"<<subjectDiagnostics.keptRegions<<",\"fullResolutionFallbackPixels\":"<<subjectDiagnostics.fallback<<",\"detections\":[";
@@ -1645,8 +1648,10 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         };
         saveProjection("oriented");
         auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),reportStage);
-        frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);
+        frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
         if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}
+        if(!ceilingDiagnostics.labels.empty()){Mat ownership;ceilingDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/ceiling-ownership.png",ownership);ceilingDiagnostics.labels.release();}
+        if(!ceilingDiagnostics.region.empty()){cv::imwrite(diagnosticRoot+"/ceiling-plane-mask.png",ceilingDiagnostics.region);ceilingDiagnostics.region.release();}
         if(!subjectDiagnostics.baselineLabels.empty()){Mat ownership;subjectDiagnostics.baselineLabels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/baseline-ownership.png",ownership);subjectDiagnostics.baselineLabels.release();}
         seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
         Mat finalMap;cv::resize(composed.mask,finalMap,Size(diagnosticWidth,diagnosticWidth/2),0,0,INTER_NEAREST);
@@ -1674,6 +1679,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         env->ThrowNew(c,e.what());
     }
 }
+
 
 
 

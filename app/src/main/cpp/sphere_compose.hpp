@@ -177,7 +177,8 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 }
 #include "sphere_local.hpp"
 #include "sphere_subjects.hpp"
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+#include "sphere_ceiling.hpp"
+struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const std::function<void(const std::string&)>& report){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
@@ -193,23 +194,54 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     try{result.subjects=planSubjects(subjectModel,frames,result.local,result.gains,seams.labels,report);}
     catch(const cv::Exception&){result.subjects.status="detector_opencv_error";report("OpenCV: subject detection unavailable; retaining baseline");}
     catch(const std::exception&){result.subjects.status="detector_error";report("OpenCV: subject detection unavailable; retaining baseline");}
+    // The overhead plane is fitted after the complete baseline has been
+    // established. It is evaluated solely on the supported overhead component.
+    try{result.overhead=ceiling::fit(frames,result.gains,seams.labels,result.local,report);}
+    catch(const cv::Exception&){result.overhead=ceiling::Plan();result.overhead.diagnostics="{\"applied\":false,\"reason\":\"opencv_exception\"}";}
+    catch(const std::exception&){result.overhead=ceiling::Plan();result.overhead.diagnostics="{\"applied\":false,\"reason\":\"surface_exception\"}";}
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
-    std::vector<Mat> low(n);
+    std::vector<Mat> low(n),movingSupport(n);
     for(int i=0;i<n;++i){
         const auto& m=*frames[i].image;
         resize(m,low[i],Size(std::max(2,m.cols/8),std::max(2,m.rows/8)),0,0,INTER_AREA);
         GaussianBlur(low[i],low[i],Size(0,0),2.);
+        // The low-pass Gaussian includes nearby clothing and shadows even
+        // when the actual sampled pixel is outside a subject rectangle.
+        // Exclude that entire filter footprint from cross-source blending.
+        Mat exclusion=Mat::zeros(low[i].size(),CV_8U);
+        for(const auto& det:result.subjects.boxes)if(det.frame==i){
+            float sx=float(exclusion.cols)/m.cols,sy=float(exclusion.rows)/m.rows;
+            float dx=std::max(7.f,det.box.width*.12f),dy=std::max(7.f,det.box.height*.07f);
+            int x0=int(std::floor((det.box.x-dx)*sx)),y0=int(std::floor((det.box.y-dy)*sy));
+            int x1=int(std::ceil((det.box.br().x+dx)*sx)),y1=int(std::ceil((det.box.br().y+dy)*sy));
+            Rect r(x0,y0,std::max(0,x1-x0+1),std::max(0,y1-y0+1));r&=Rect(0,0,exclusion.cols,exclusion.rows);
+            if(!r.empty())exclusion(r).setTo(255);
+        }
+        if(countNonZero(exclusion)){
+            // sigma=2 low-resolution pixels, truncate beyond 3.5 sigma
+            // plus one interpolation/downsampling cell.
+            dilate(exclusion,movingSupport[i],getStructuringElement(MORPH_ELLIPSE,Size(17,17)));
+        }
+
     }
+    auto contaminated=[&](const Sample& p){
+        if(p.index<0||movingSupport[p.index].empty())return false;
+        const Mat& m=movingSupport[p.index];const auto& f=frames[p.index];
+        int x=std::max(0,std::min(m.cols-1,cvRound(p.x*f.invW*(m.cols-1))));
+        int y=std::max(0,std::min(m.rows-1,cvRound(p.y*f.invH*(m.rows-1))));
+        return m.at<uchar>(y,x)!=0;
+    };
     constexpr int strip=64;
     std::vector<std::vector<int>> supportRows(height,std::vector<int>(n,0)),selectedRows(height,std::vector<int>(n,0)),fallbackRows(height,std::vector<int>(n,0));
-    std::vector<int> subjectFallbackRows(height,0);
+    std::vector<int> subjectFallbackRows(height,0),ceilingRows(height,0),ceilingFallbackRows(height,0);
+    std::vector<long long> excludedRows(height,0);
     for(int start=0;start<height;start+=strip){
         const int stop=std::min(height,start+strip);
         report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(height));
         parallel_for_(Range(start,stop),[&](const Range& range){
-            std::vector<Sample> candidates;candidates.reserve(n);
+            std::vector<Sample> candidates,overheadCandidates;candidates.reserve(n);overheadCandidates.reserve(n);
             for(int y=range.start;y<range.end;++y){
                 auto* out=result.image.ptr<Vec3b>(y);auto* mask=result.mask.ptr<uchar>(y);
                 auto& supported=supportRows[y];auto& selected=selectedRows[y];
@@ -249,11 +281,32 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                             if(!subjectOwned)++subjectFallbackRows[y];
                         }
                     }
+                    bool ceilingOwned=false;
+                    if(!subjectOwned&&!result.overhead.labels.empty()&&ceiling::contains(result.overhead,ray)){
+                        int chosen=result.overhead.labels.at<short>(std::min(result.overhead.labels.rows-1,y*result.overhead.labels.rows/height),
+                            std::min(result.overhead.labels.cols-1,x*result.overhead.labels.cols/width));
+                        Sample selectedRoof;
+                        if(chosen>=0){
+                            // Projection and material footprint use the same
+                            // homography. Never substitute fabricated pixels.
+                            if(ceiling::projectSample(result.overhead,chosen,ray,selectedRoof)){
+                                a=selectedRoof;b=Sample();overheadCandidates.clear();
+                                for(int i:result.overhead.members){
+                                    Sample p;if(!ceiling::projectSample(result.overhead,i,ray,p))continue;
+                                    overheadCandidates.push_back(p);
+                                    if(i!=a.index&&p.score>b.score)b=p;
+                                }
+                                candidates.swap(overheadCandidates);ceilingOwned=true;++ceilingRows[y];
+                            }else ++ceilingFallbackRows[y];
+                        }
+                    }
                     const Vec3f gain=result.gains[a.index];
                     Vec3f c=color(frames[a.index],a).mul(gain);
                     ++selected[a.index];mask[x]=255;
                     const float band=ray[1]>.30f?.008f:.015f;
-                    if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band){
+                    const bool blocked=contaminated(a);
+                    if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[y];
+                    if(!subjectOwned&&!blocked&&b.index>=0&&!contaminated(b)&&std::abs(a.score-b.score)<band){
                         Vec3f other=color(frames[b.index],b).mul(result.gains[b.index]);
                         const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
                         const float alpha=.5f*clamp01(1.f-std::abs(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
@@ -262,11 +315,13 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // Wider blending of low-frequency colour and light, with
                     // a guard against mixing sky with roof or different objects.
                     // Strong edges and paver detail remain on the chosen source.
-                    if(!subjectOwned&&candidates.size()>1){
+                    if(!subjectOwned&&blocked&&candidates.size()>1)++excludedRows[y];
+                    if(!subjectOwned&&!blocked&&candidates.size()>1){
                         Vec3f base=sampleLow(frames[a.index],low[a.index],a).mul(gain);
                         Vec3f sum=base;float total=1.f;
                         for(const auto& p:candidates){
                             if(p.index==a.index)continue;
+                            if(contaminated(p)){++excludedRows[y];continue;}
                             float w=smooth(1.f-(a.score-p.score)/.19f);
                             if(w<.002f)continue;
                             Vec3f other=sampleLow(frames[p.index],low[p.index],p).mul(result.gains[p.index]);
@@ -288,10 +343,14 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     for(int y=0;y<height;++y)for(int i=0;i<n;++i){
         result.supported[i]+=supportRows[y][i];result.selected[i]+=selectedRows[y][i];result.fallback[i]+=fallbackRows[y][i];
     }
-    for(int y=0;y<height;++y)result.subjects.fallback+=subjectFallbackRows[y];
+    for(int y=0;y<height;++y){
+        result.subjects.fallback+=subjectFallbackRows[y];result.overhead.rendered+=ceilingRows[y];
+        result.overhead.fallback+=ceilingFallbackRows[y];result.subjectBlendExcluded+=excludedRows[y];
+    }
     return result;
 }
 } // namespace sphere_render
+
 
 
 
