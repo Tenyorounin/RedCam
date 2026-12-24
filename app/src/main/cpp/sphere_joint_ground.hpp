@@ -342,6 +342,7 @@ static Mat realCoverage(const std::vector<Frame>& frames){
         }
     });return out;
 }
+#include "sphere_pole_lines.hpp"
 static Result solve(std::vector<Frame>& frames,const ground::Model& model,const std::vector<int>& included,
                     const std::vector<Mat>& depth,const std::function<void(const std::string&)>& report){
     Result out;
@@ -409,15 +410,26 @@ static Result solve(std::vector<Frame>& frames,const ground::Model& model,const 
         trials<<",\"gain\":"<<g<<",\"lost\":"<<l<<",\"nonFloorLoss\":"<<nonFloorLoss<<",\"newMissing\":"<<missing
              <<",\"accepted\":"<<(covered?"true":"false")<<",\"reason\":\""<<(covered?"validated":"coverage_regression")<<"\"}";
         if(!covered)continue;
-        // Coverage is evaluated after fitting, never optimized by stretching.
-        double score=(m.before-m.after)*8.+(m.photoAfter-m.photoBefore)+
-            .35*(g-l)/std::max(256.,double(out.oldMissing));
+        // Coverage vetoes regressions but confers no score for filling a gap.
+        double score=(m.before-m.after)*8.+(m.photoAfter-m.photoBefore);
         if(score>best){best=score;chosen=std::move(temp);selected=m;selectedAi=config.ai&&usable>0;out.gain=g;out.lost=l;out.newMissing=missing;}
     }
     trials<<"]";out.applied=!chosen.empty();
     if(out.applied){frames=std::move(chosen);report("OpenCV: joint ground registration accepted after independent texture and coverage checks");}
     else {out.newMissing=out.oldMissing;report("OpenCV: joint ground hypotheses rejected; retaining Build 230 fallback");}
-    std::ostringstream log;log<<"{\"applied\":"<<(out.applied?"true":"false")<<",\"method\":\"cycle_consistent_surface_projective_graph\","
+    std::string poleCheck=R"({"applied":false,"reason":"no_joint_plane"})";
+    if(out.applied){
+        report("OpenCV: checking floor pole against independent line continuations");
+        try{
+            auto candidate=frames;
+            poleCheck=pole_lines::refine(candidate);
+            Mat actual=realCoverage(candidate);
+            out.gain=countNonZero(actual&~old);out.lost=countNonZero(old&~actual);
+            out.newMissing=int(actual.total())-countNonZero(actual);
+            frames=std::move(candidate);
+        }catch(const std::exception&){poleCheck=R"({"applied":false,"reason":"line_check_failed"})";}
+    }
+    std::ostringstream log;log<<"{\"poleLineCheck\":"<<poleCheck<<",\"applied\":"<<(out.applied?"true":"false")<<",\"method\":\"cycle_consistent_surface_projective_graph\","
         <<"\"reason\":\""<<(out.applied?"validated":"no_safe_candidate")<<"\",\"groups\":"<<groups.size()
         <<",\"selectedAiGuidance\":"<<(selectedAi?"true":"false")<<",\"ringLinks\":8,\"poleNeighbors\":"<<poleNeighbors<<",\"middleAnchors\":"<<anchors.size()
         <<",\"validationPatchScales\":[0.018,0.024],\"oldMissing\":"<<out.oldMissing<<",\"newMissing\":"<<out.newMissing<<",\"gained\":"<<out.gain<<",\"lost\":"<<out.lost

@@ -237,6 +237,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     const bool joint=std::any_of(frames.begin(),frames.end(),[](const Frame& f){return f.jointGround;});
     auto baseline=frames;for(auto& f:baseline)f.jointGround=false;
     result.gains=exposure(baseline);
+    if(joint)joint_ground::pole_lines::balance(frames,result.gains);
     result.local=alignLocal(baseline,report);
     // Strong, localized parallax between middle views can pull a straight
     // facade into an S. Protect the full height of the affected column.
