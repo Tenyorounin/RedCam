@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <array>
+#include <set>
 #include <map>
 #include <sstream>
 #include <cstdint>
@@ -1261,7 +1262,7 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -1296,6 +1297,16 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             double scale=std::min(1.0,1200.0/std::max(image.cols,image.rows));
             if(scale<1.0)resize(image,image,Size(),scale,scale,INTER_AREA);
             images.push_back(image);
+        }
+        // Optional AI depth maps follow original image order and orientation.
+        std::vector<Mat> aiDepth(n);
+        constexpr int ds=sphere_render::joint_ground::depthSize;
+        if(jointSurfaceRequested&&relativeDepthMaps&&env->GetArrayLength(relativeDepthMaps)==n*ds*ds){
+            for(int i=0;i<n;++i){
+                Mat d(ds,ds,CV_32F);env->GetFloatArrayRegion(relativeDepthMaps,i*ds*ds,ds*ds,d.ptr<jfloat>());
+                if(env->ExceptionCheck())return;
+                if(d.at<float>(0,0)>=0&&cv::checkRange(d,true,nullptr,0.,1.00001))aiDepth[i]=std::move(d);
+            }
         }
         // Always consider every possible pair from the start. The expected
         // overlap layout remains a validation/recovery hint, not a mask.
@@ -1528,11 +1539,27 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             refinement.accepted=0;renderFrames=baseFrames;planeCoveragePixels=originalCoveragePixels;after=before.clone();
         }
         const int beforeFloorExpansionCoverage=planeCoveragePixels;
+        sphere_render::joint_ground::Result jointResult;
+        if(jointSurfaceRequested){
+            try{
+                auto candidateFrames=renderFrames;
+                jointResult=sphere_render::joint_ground::solve(candidateFrames,groundModel,included,aiDepth,reportStage);
+                if(jointResult.applied){
+                    Mat candidateCoverage=sphere_render::coverage(candidateFrames,diagnosticWidth);
+                    renderFrames=std::move(candidateFrames);after=std::move(candidateCoverage);
+                    planeCoveragePixels=cv::countNonZero(after);
+                }
+            }catch(const std::exception&){jointResult=sphere_render::joint_ground::Result();
+                jointResult.diagnostics="{\"applied\":false,\"reason\":\"solver_exception\"}";
+                reportStage("OpenCV: joint floor solve unavailable; retaining Build 230 fallback");
+            }
+        }else jointResult.diagnostics="{\"applied\":false,\"reason\":\"disabled\"}";
         // Keep the geometry-driven pole projection as a single original
         // footprint. Coverage is measured, never used to stretch it.
         sphere_render::FloorExpansion floorExpansion;
         sphere_render::floor_recovery::Result poleRecovery;
-        try{
+        if(jointResult.applied) poleRecovery.diagnostics="{\"applied\":false,\"reason\":\"joint_surface_selected\"}";
+        else try{
             auto candidateFrames=renderFrames;
             poleRecovery=sphere_render::floor_recovery::solve(candidateFrames,lowerProposal,reportStage);
             if(poleRecovery.applied){
@@ -1581,6 +1608,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"floorFootprintAnchorPoints\":"<<floorExpansion.anchorPoints<<",\"floorFootprintAnchorMedianShift\":"<<floorExpansion.anchorMedianShift
              <<",\"floorFootprintRecoverableBefore\":"<<floorExpansion.missingBefore<<",\"floorFootprintRecovered\":"<<floorExpansion.recovered
              <<",\"floorRecovery\":"<<poleRecovery.diagnostics
+              <<",\"jointGroundCorrection\":"<<jointResult.diagnostics
              <<",\"primaryCoverageBeforeFloorExpansion\":"<<beforeFloorExpansionCoverage
              <<",\"verifiedEdgeNormalMeasurements\":"<<localDiagnostics.edgeMeasurements.size()
              <<",\"coherentForegroundBands\":"<<localDiagnostics.bands.size()
@@ -1613,6 +1641,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<",\"originalProjectionFallbackPixels\":"<<fallback[i]
                  <<",\"projectionMatrix\":[";
                 for(int k=0;k<9;++k){if(k)f<<",";f<<renderFrames[i].projection.val[k];}
+                f<<"],\"jointGroundApplied\":"<<(renderFrames[i].jointGround?"true":"false")<<",\"jointProjectionMatrix\":[";
+                for(int k=0;k<9;++k){if(k)f<<",";f<<renderFrames[i].jointProjection.val[k];}
                 f<<"],\"originalProjectionMatrix\":[";
                 for(int k=0;k<9;++k){if(k)f<<",";f<<renderFrames[i].original.val[k];}
                 f<<"],\"sourceSize\":["<<images[id].cols<<","<<images[id].rows<<"]}";

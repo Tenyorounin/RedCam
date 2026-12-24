@@ -62,7 +62,10 @@ inline Vec3f localRay(float x,float y){
 inline bool projectLocal(const Frame& f,int id,const LocalAlignment& local,const Vec3f& ray,
                           float u,float v,float& x,float& y,float& score){
     if(!project(f,ray,x,y,score))return false;
-    const auto d=local.offset(id,u,v);
+    // Avoid a second local floor warp where the joint plane is active,
+    // but keep previously accepted architecture offsets outside that area.
+    Vec2f d=local.offset(id,u,v);
+    if(f.jointGround)d*=1.f-jointWeight(f,ray);
     if(std::abs(d[0])+std::abs(d[1])>.03f){
         float px,py,ps;
         if(project(f,localRay(u+d[0],v+d[1]),px,py,ps)){x=px;y=py;score=ps;}

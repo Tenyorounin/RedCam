@@ -10,6 +10,11 @@ struct Frame {
     int target=-1;
     float invW=0,invH=0;
     bool ground=false;
+    // New floor transform is evaluated as a single continuous sample map,
+    // never a second independently composited copy of the nadir.
+    bool jointGround=false;
+    Matx33f jointProjection=Matx33f::eye();
+    Mat jointSupport; // 128x128 soft plane confidence in X/Y,Z/Y chart.
 };
 static std::vector<Frame> makeFrames(const std::vector<Mat>& images,
         const std::vector<detail::CameraParams>& cameras,const std::vector<int>& included,
@@ -48,9 +53,36 @@ struct Rays {
 struct Sample {int index=-1;float x=0,y=0,score=-2;};
 inline float clamp01(float a){return std::max(0.f,std::min(1.f,a));}
 inline float smooth(float a){a=clamp01(a);return a*a*(3.f-2.f*a);}
+constexpr int jointSupportSize=128;
+constexpr float jointChartRadius=3.2f;
+inline float jointWeight(const Frame& f,const Vec3f& ray){
+    if(!f.jointGround||ray[1]<=1e-5f)return 0.f;
+    if(f.target==0)return 1.f; // one coherent pole mapping everywhere
+    float a=ray[0]/ray[1],b=ray[2]/ray[1],r2=a*a+b*b;
+    // Taper out before distant architecture; all steep floor stays available.
+    float w=smooth((7.f-r2)/(7.f-1.2f));
+    if(w<.001f||f.jointSupport.empty())return w;
+    float x=(a/jointChartRadius+1.f)*.5f*(jointSupportSize-1),
+          y=(b/jointChartRadius+1.f)*.5f*(jointSupportSize-1);
+    if(x<0||x>=jointSupportSize-1||y<0||y>=jointSupportSize-1)return w;
+    int i=int(x),j=int(y);float dx=x-i,dy=y-j;
+    const float* m=f.jointSupport.ptr<float>(j),*n=f.jointSupport.ptr<float>(j+1);
+    float g=(1-dy)*((1-dx)*m[i]+dx*m[i+1])+dy*((1-dx)*n[i]+dx*n[i+1]);
+    return w*clamp01(g);
+}
+inline Vec3f projectedHomogeneous(const Frame& f,const Vec3f& ray,bool original=false){
+    if(original)return f.original*ray;
+    Vec3f h=f.projection*ray;
+    if(f.jointGround){
+        float w=jointWeight(f,ray);
+        if(w>=.9999f)return f.jointProjection*ray;
+        if(w>.0001f)h=h*(1.f-w)+(f.jointProjection*ray)*w;
+    }
+    return h;
+}
 inline bool project(const Frame& f,const Vec3f& ray,float& x,float& y,float& score,bool original=false){
     if(f.ground&&!original&&ray[1]<=1e-5f)return false;
-    const auto h=(original?f.original:f.projection)*ray;
+    const auto h=projectedHomogeneous(f,ray,original);
     if(h[2]<=1e-7f||!std::isfinite(h[2]))return false;
     // Test homogeneous coordinates before division for rays outside the lens.
     if(h[0]<0||h[1]<0||h[0]>h[2]*(f.image->cols-1)||h[1]>h[2]*(f.image->rows-1))return false;
@@ -180,6 +212,7 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 #include "sphere_ceiling.hpp"
 #include "sphere_upper.hpp"
 #include "sphere_floor_recovery.hpp"
+#include "sphere_joint_ground.hpp"
 inline float peak(const Vec3f& v){return std::max(v[0],std::max(v[1],v[2]));}
 // Smooth shoulder for upward exposure corrections. Preserve channel ratios,
 // and never create a saturated channel from previously unclipped detail.
@@ -199,9 +232,13 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
     Rays rays(width,height);
     report("OpenCV: matching brightness and colour across overlapping original photographs");
-    result.gains=exposure(frames);
-    result.local=alignLocal(frames,report);
-    alignEdgeProfiles(frames,result.local,report);
+    // Keep the validated Build 230 middle/ceiling registration and exposure.
+    // New joint floor geometry must not seed a second independent floor warp.
+    const bool joint=std::any_of(frames.begin(),frames.end(),[](const Frame& f){return f.jointGround;});
+    auto baseline=frames;for(auto& f:baseline)f.jointGround=false;
+    result.gains=exposure(baseline);
+    result.local=alignLocal(baseline,report);
+    alignEdgeProfiles(baseline,result.local,report);
     const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // Retain the complete Build 221 geometry, even if subject detection
     // or the optional model is unavailable.
@@ -217,7 +254,8 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     catch(const std::exception&){result.sharedUpper.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
     // Ground residuals use the identical solver in a mirrored chart. The pole
     // itself remains the single coherent projection selected before composition.
-    try{result.sharedLower=upper::validate(lowerProposal,frames,result.local,seams.labels,result.overhead,report,1);}
+    try{if(!joint)result.sharedLower=upper::validate(lowerProposal,frames,result.local,seams.labels,result.overhead,report,1);
+        else result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"joint_geometry_already_validated\"}";}
     catch(const std::exception&){result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's

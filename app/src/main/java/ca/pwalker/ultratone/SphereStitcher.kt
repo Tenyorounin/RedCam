@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=false,val boundedOpenCvSolve:Boolean=true,val groupedOpenCv:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=false,val boundedOpenCvSolve:Boolean=true,val groupedOpenCv:Boolean=true,val jointSurfaceOpenCv:Boolean=true,val aiSurfaceOpenCv:Boolean=true)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -918,6 +918,58 @@ object SphereStitcher {
         }
         return data
     }
+    // Uses the existing bundled on-device depth model. Depth values are relative
+    // per source; no inferred distance is treated as a calibrated camera pose.
+    private const val SPHERE_DEPTH_SIZE=128
+    private fun sphereSurfaceDepth(files:List<File>,targetIds:IntArray,context:android.content.Context?,
+                                  progress:(String)->Unit,report:JSONObject):FloatArray {
+        if(context==null||targetIds.size!=files.size)return FloatArray(0)
+        val side=SPHERE_DEPTH_SIZE
+        val result=FloatArray(files.size*side*side){-1f}
+        var inferred=0
+        val start=android.os.SystemClock.elapsedRealtime()
+        try {
+            RelativeDepthEstimator(context).use { estimator ->
+                val lower=files.indices.filter{targetIds[it] in 0..8}
+                for((count,i) in lower.withIndex()){
+                    progress("AI: analysing ground surface ${count+1}/${lower.size}")
+                    var raw:Bitmap?=null
+                    var upright:Bitmap?=null
+                    try {
+                        val exif=ExifInterface(files[i].path)
+                        val orientation=exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL)
+                        val angle=when(orientation){
+                            ExifInterface.ORIENTATION_UNDEFINED,ExifInterface.ORIENTATION_NORMAL->0f
+                            ExifInterface.ORIENTATION_ROTATE_90->90f
+                            ExifInterface.ORIENTATION_ROTATE_180->180f
+                            ExifInterface.ORIENTATION_ROTATE_270->270f
+                            else->continue // A mirrored/unrecognized JPEG must not misalign the depth map.
+                        }
+                        val bitmap=BitmapFactory.decodeFile(files[i].path,BitmapFactory.Options().apply{inSampleSize=8}) ?: continue
+                        raw=bitmap
+                        val oriented=if(angle==0f)bitmap else Bitmap.createBitmap(bitmap,0,0,bitmap.width,bitmap.height,
+                            android.graphics.Matrix().apply{postRotate(angle)},true)
+                        upright=oriented
+                        val depth=estimator.estimate(oriented)
+                        if(depth.width<2||depth.height<2||depth.values.any{!it.isFinite()})continue
+                        for(y in 0 until side)for(x in 0 until side){
+                            val sx=((x+.5f)*depth.width/side-.5f).coerceIn(0f,(depth.width-1).toFloat())
+                            val sy=((y+.5f)*depth.height/side-.5f).coerceIn(0f,(depth.height-1).toFloat())
+                            val x0=sx.toInt();val y0=sy.toInt();val x1=min(depth.width-1,x0+1);val y1=min(depth.height-1,y0+1)
+                            val dx=sx-x0;val dy=sy-y0
+                            val a=depth.values[y0*depth.width+x0]*(1f-dx)+depth.values[y0*depth.width+x1]*dx
+                            val b=depth.values[y1*depth.width+x0]*(1f-dx)+depth.values[y1*depth.width+x1]*dx
+                            result[i*side*side+y*side+x]=(a*(1f-dy)+b*dy).coerceIn(0f,1f)
+                        }
+                        inferred++
+                    }catch(t:Exception){android.util.Log.w("UltraToneSphere","Optional depth inference failed for target ${targetIds[i]}",t)}
+                    finally{if(upright!==raw)upright?.recycle();raw?.recycle()}
+                }
+            }
+        }catch(t:Exception){android.util.Log.w("UltraToneSphere","Optional depth model unavailable",t)}
+        report.put("surfaceAiInferredFrames",inferred).put("surfaceAiInferenceMs",android.os.SystemClock.elapsedRealtime()-start)
+        return if(inferred>0)result else FloatArray(0)
+    }
     private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,context:android.content.Context?,progress:(String)->Unit){
         val diagnostics=File(dir,"sphere-diagnostics").apply{deleteRecursively();mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
@@ -970,7 +1022,10 @@ object SphereStitcher {
                 }
             }.getOrDefault("")
             report.put("subjectDetectorAvailable",subjectModel.isNotEmpty())
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,subjectModel,SphereNative.StageReporter{message->progress(message)})
+            report.put("jointSurfaceRequested",options.jointSurfaceOpenCv).put("surfaceAiRequested",options.jointSurfaceOpenCv&&options.aiSurfaceOpenCv)
+            val depthMaps=if(options.jointSurfaceOpenCv&&options.aiSurfaceOpenCv)
+                sphereSurfaceDepth(files,targetLabels,context,progress,report) else FloatArray(0)
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,subjectModel,options.jointSurfaceOpenCv,depthMaps,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
