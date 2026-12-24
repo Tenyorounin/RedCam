@@ -242,9 +242,11 @@ static bool renderedChart(const Frame& f,Point2d src,Point2d initial,Point2d& q)
     }return false;
 }
 struct Metrics {int n=0,good=0,bad=0,patches=0,positive=0,conflictResolved=0;double before=0,after=0,photoBefore=0,photoAfter=0;bool valid=false;std::string edges="[]";};
-static double patch(const Frame& a,const Frame& b,Point2d p){
+static double patch(const Frame& a,const Frame& b,Point2d p,double scale){
     float A[7][7],B[7][7];
-    const double spacing=.006*std::max(1.,norm(p)*.6);
+    // Check structural detail at two scales, rather than mistaking fine
+    // repeating grain or slight blur for an entire misplaced tile.
+    const double spacing=scale*std::max(1.,norm(p)*.6);
     for(int y=0;y<7;++y)for(int x=0;x<7;++x){
         Vec3f r(float(p.x+(x-3)*spacing),1.f,float(p.y+(y-3)*spacing));
         float u,v,s,t,w,z;if(!project(a,r,u,v,s)||!project(b,r,t,w,z))return -2;
@@ -267,9 +269,11 @@ static Metrics validate(const std::vector<Frame>& base,const std::vector<Frame>&
             Point2d center=(a+b)*.5;
             int x=int(std::floor(center.x/.042)),y=int(std::floor(center.y/.042));
             if(kk>=22||!checked.emplace(x,y).second)continue;++kk;
-            double s=patch(candidate[g.a],candidate[g.b],center);
-            double old=patch(base[g.a],base[g.b],(q.a+q.b)*.5);
-            if(s>=-1){pc.push_back(s);if(old>=-1){pb.push_back(old);photoOld.push_back(old);photoNew.push_back(s);}}
+            for(double scale:{.018,.024}){
+                double s=patch(candidate[g.a],candidate[g.b],center,scale);
+                double old=patch(base[g.a],base[g.b],(q.a+q.b)*.5,scale);
+                if(s>=-1){pc.push_back(s);if(old>=-1){pb.push_back(old);photoOld.push_back(old);photoNew.push_back(s);}}
+            }
         }
         if(after.size()<3)continue;
         double be=ground::median(before),af=ground::median(after),
@@ -299,6 +303,33 @@ static Metrics validate(const std::vector<Frame>& base,const std::vector<Frame>&
     }
     if(largeConflict&&m.conflictResolved==0)m.valid=false;
     return m;
+}
+// Also test the *actual* tapered mapping between source points. The fitted
+// homography alone cannot detect a fold introduced in the transition to the
+// unchanged architecture or by a spatial AI support mask.
+static bool safeRendered(const Frame& base,const Frame& candidate){
+    auto sample=[](const Frame& f,Point2d xy,Point2d& p){
+        Vec3f h=projectedHomogeneous(f,Vec3f(float(xy.x),1.f,float(xy.y)));
+        if(h[2]<=1e-6f)return false;
+        p={h[0]/h[2],h[1]/h[2]};return finitePoint(p);
+    };
+    for(int y=-32;y<=32;++y)for(int x=-32;x<=32;++x){
+        Point2d q(.1*x,.1*y);
+        if(norm(q)>3.2)continue;
+        Point2d a,b,ax,ay,bx,by;
+        if(!sample(candidate,q,a)||a.x<0||a.y<0||a.x>candidate.image->cols-1||a.y>candidate.image->rows-1)continue;
+        if(!sample(base,q,b)||!sample(candidate,q+Point2d(.001,0),ax)||!sample(candidate,q+Point2d(0,.001),ay)||
+           !sample(base,q+Point2d(.001,0),bx)||!sample(base,q+Point2d(0,.001),by))continue;
+        ax-=a;ay-=a;bx-=b;by-=b;
+        const double d=bx.x*by.y-bx.y*by.x;
+        if(std::abs(d)<1e-8)continue;
+        Matx22d A(ax.x,ay.x,ax.y,ay.y),B(by.y/d,-by.x/d,-bx.y/d,bx.x/d),C=A*B;
+        const double det=C(0,0)*C(1,1)-C(0,1)*C(1,0);
+        double trace=0;for(double v:C.val)trace+=v*v;
+        double delta=std::sqrt(std::max(0.,trace*trace-4*det*det));
+        double hi=std::sqrt(std::max(0.,(trace+delta)*.5)),lo=std::sqrt(std::max(0.,(trace-delta)*.5));
+        if(!std::isfinite(det)||det<=0||lo<.33||hi>1.9||hi/lo>2.3)return false;
+    }return true;
 }
 static Mat realCoverage(const std::vector<Frame>& frames){
     constexpr int w=1024,h=512;Mat out(h,w,CV_8U,Scalar(0));Rays rays(w,h);
@@ -360,6 +391,7 @@ static Result solve(std::vector<Frame>& frames,const ground::Model& model,const 
             auto& f=temp[i];Matx33d P;for(int k=0;k<9;++k)P.val[k]=f.projection.val[k];
             Matx33d M=P*S*T[i].inv()*S;for(int k=0;k<9;++k)f.jointProjection.val[k]=float(M.val[k]);
             f.jointGround=true;f.jointSupport=config.ai?supportMap(guides[i],f):Mat();
+            if(!safeRendered(frames[i],f)){ok=false;break;}
         }
         if(comma)trials<<",";comma=true;
         trials<<"{\"degrees\":"<<config.degrees<<",\"anchorWeight\":"<<config.anchor<<",\"aiGuided\":"<<(config.ai&&usable>0?"true":"false");
@@ -388,7 +420,7 @@ static Result solve(std::vector<Frame>& frames,const ground::Model& model,const 
     std::ostringstream log;log<<"{\"applied\":"<<(out.applied?"true":"false")<<",\"method\":\"cycle_consistent_surface_projective_graph\","
         <<"\"reason\":\""<<(out.applied?"validated":"no_safe_candidate")<<"\",\"groups\":"<<groups.size()
         <<",\"selectedAiGuidance\":"<<(selectedAi?"true":"false")<<",\"ringLinks\":8,\"poleNeighbors\":"<<poleNeighbors<<",\"middleAnchors\":"<<anchors.size()
-        <<",\"oldMissing\":"<<out.oldMissing<<",\"newMissing\":"<<out.newMissing<<",\"gained\":"<<out.gain<<",\"lost\":"<<out.lost
+        <<",\"validationPatchScales\":[0.018,0.024],\"oldMissing\":"<<out.oldMissing<<",\"newMissing\":"<<out.newMissing<<",\"gained\":"<<out.gain<<",\"lost\":"<<out.lost
         <<",\"aiRelativeDepth\":"<<(inferred?"true":"false")<<",\"depthInferred\":"<<inferred<<",\"depthReliablePlanes\":"<<usable
         <<",\"depthWeightedPoints\":"<<weighted<<",\"depthFrames\":[";
     bool first=true;for(int i=0;i<int(frames.size());++i)if(vars[i]>=0){if(!first)log<<",";first=false;
