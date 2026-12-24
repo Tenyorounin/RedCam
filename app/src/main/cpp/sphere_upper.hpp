@@ -17,17 +17,19 @@ struct Region {
     std::string reason="not_checked";
 };
 struct Plan {
+    int side=-1; // -1 upper, +1 lower; the same physical-plane chart
     bool accepted=false;
     std::string diagnostics="{\"applied\":false}";
     long long rendered=0;
     std::vector<Region> regions;
 };
-inline Point2d chart(const Vec3f& ray){
-    return {ray[0]/(-ray[1]),ray[2]/(-ray[1])};
+inline Point2d chart(const Vec3f& ray,int side){
+    return {ray[0]/(side*ray[1]),ray[2]/(side*ray[1])};
 }
-inline Point2f spherical(Point2d p){
+inline Point2f spherical(Point2d p,int side){
+    const double theta=std::atan(norm(p))*localH/CV_PI;
     return {float((std::atan2(p.x,p.y)+CV_PI)*localW/(2*CV_PI)-.5),
-        float(std::atan(norm(p))*localH/CV_PI-.5)};
+        float((side<0?theta:localH-theta)-.5)};
 }
 inline float wrap(float d){while(d>localW/2)d-=localW;while(d< -localW/2)d+=localW;return d;}
 inline bool baseline(const std::vector<Frame>& frames,const LocalAlignment& local,
@@ -40,14 +42,14 @@ inline bool baseline(const std::vector<Frame>& frames,const LocalAlignment& loca
 // and roof offsets. Match observations must live in that mapping, not just
 // in the sensor-estimated pose. Verify the resulting source pixel.
 static bool sourceChart(const std::vector<Frame>& frames,const LocalAlignment& local,
-        const ceiling::Plan& previous,const std::vector<Matx33f>& inv,int i,Point2d pixel,Point2d& q){
+        const ceiling::Plan& previous,const std::vector<Matx33f>& inv,int i,Point2d pixel,Point2d& q,int side){
     Vec3f ray=inv[i]*Vec3f(float(pixel.x),float(pixel.y),1.f);
-    float len=float(norm(ray));if(len<1e-8f||ray[1]/len>=-.30f)return false;
-    auto uv=spherical(chart(ray));Sample p;
+    float len=float(norm(ray));if(len<1e-8f||side*ray[1]/len<=.30f)return false;
+    auto uv=spherical(chart(ray,side),side);Sample p;
     for(int k=0;k<6;++k){
         if(!baseline(frames,local,previous,i,uv.x,uv.y,p))return false;
         Point2d e(pixel.x-p.x,pixel.y-p.y);
-        if(norm(e)<1.2){q=chart(localRay(uv.x,uv.y));return norm(q)<3.05;}
+        if(norm(e)<1.2){q=chart(localRay(uv.x,uv.y),side);return norm(q)<3.05;}
         Sample a,b;
         if(!baseline(frames,local,previous,i,uv.x+.5f,uv.y,a)||!baseline(frames,local,previous,i,uv.x,uv.y+.5f,b))return false;
         double ax=2*(a.x-p.x),ay=2*(a.y-p.y),bx=2*(b.x-p.x),by=2*(b.y-p.y),det=ax*by-ay*bx;
@@ -55,7 +57,7 @@ static bool sourceChart(const std::vector<Frame>& frames,const LocalAlignment& l
         double dx=(by*e.x-bx*e.y)/det,dy=(ax*e.y-ay*e.x)/det;
         if(!std::isfinite(dx)||!std::isfinite(dy)||std::hypot(dx,dy)>18)return false;
         uv.x+=float(dx);uv.y+=float(dy);
-        if(uv.y<0||uv.y>localH*.41f)return false;
+        if(uv.y<0||uv.y>=localH||(side<0?uv.y>localH*.41f:uv.y<localH*.59f))return false;
     }
     return false;
 }
@@ -68,13 +70,13 @@ inline float supportWeight(const Region& r,Point2d p){
         fy*((1-fx)*r.support.at<float>(y+1,x)+fx*r.support.at<float>(y+1,x+1)));
 }
 inline bool refineRegion(const Region& r,const std::vector<Frame>& frames,const LocalAlignment& local,
-        const ceiling::Plan& previous,const Vec3f& ray,float u,float v,Sample& p){
-    if(ray[1]>=-.30f||r.source!=p.index)return false;
-    Point2d c=chart(ray);float w=supportWeight(r,c);if(w<.001f)return false;
+        const ceiling::Plan& previous,const Vec3f& ray,float u,float v,Sample& p,int side){
+    if(side*ray[1]<=.30f||r.source!=p.index)return false;
+    Point2d c=chart(ray,side);float w=supportWeight(r,c);if(w<.001f)return false;
     Point2d q=ground::tracks::mapped(r.inverse,c);
     if(!std::isfinite(q.x)||!std::isfinite(q.y)||norm(q-c)>.10)return false;
     // Move only within the verified plane, not the whole photograph.
-    auto uv=spherical(q);float du=wrap(uv.x-u),dv=uv.y-v;
+    auto uv=spherical(q,side);float du=wrap(uv.x-u),dv=uv.y-v;
     if(std::abs(du)>12||std::abs(dv)>9)return false;
     du*=w;dv*=w;if(std::abs(du)+std::abs(dv)<.03f)return false;
     Sample shifted;
@@ -83,7 +85,7 @@ inline bool refineRegion(const Region& r,const std::vector<Frame>& frames,const 
 }
 inline bool refine(const Plan& plan,const std::vector<Frame>& frames,const LocalAlignment& local,
         const ceiling::Plan& previous,const Vec3f& ray,float u,float v,Sample& p){
-    for(const auto& r:plan.regions)if(r.source==p.index&&refineRegion(r,frames,local,previous,ray,u,v,p))return true;
+    for(const auto& r:plan.regions)if(r.source==p.index&&refineRegion(r,frames,local,previous,ray,u,v,p,plan.side))return true;
     return false;
 }
 struct Observation {
@@ -121,7 +123,7 @@ static bool checkSeams(Region& r,const Plan& accepted,const std::vector<SeamPatc
     std::map<int,Stats> stats;
     for(const auto& p:patches){
         if(p.a!=r.source&&p.b!=r.source)continue;
-        if(supportWeight(r,chart(localRay(p.uv.x,p.uv.y)))<.2f)continue;
+        if(supportWeight(r,chart(localRay(p.uv.x,p.uv.y),accepted.side))<.2f)continue;
         float v[4][7][7];bool valid=true,changed=false;
         for(int yy=0;yy<7&&valid;++yy)for(int xx=0;xx<7&&valid;++xx){
             float u=p.uv.x+2*(xx-3),y=p.uv.y+2*(yy-3);auto ray=localRay(u,y);
@@ -129,7 +131,7 @@ static bool checkSeams(Region& r,const Plan& accepted,const std::vector<SeamPatc
                 int id=k?p.b:p.a;Sample old;
                 if(!baseline(frames,local,previous,id,u,y,old)){valid=false;break;}
                 refine(accepted,frames,local,previous,ray,u,y,old);
-                Sample now=old;changed|=refineRegion(r,frames,local,previous,ray,u,y,now);
+                Sample now=old;changed|=refineRegion(r,frames,local,previous,ray,u,y,now,accepted.side);
                 v[k][yy][xx]=luminance(color(frames[id],old));v[k+2][yy][xx]=luminance(color(frames[id],now));
             }
         }
@@ -151,11 +153,12 @@ static bool checkSeams(Region& r,const Plan& accepted,const std::vector<SeamPatc
     return r.reason=="validated";
 }
 static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& frames,const LocalAlignment& local,
-                     const Mat& labels,const ceiling::Plan& previous,const std::function<void(const std::string&)>& report){
+                     const Mat& labels,const ceiling::Plan& previous,const std::function<void(const std::string&)>& report,int side=-1){
     using namespace ground::tracks;
-    Plan out;
+    Plan out;out.side=side;
+    auto movable=[&](int index){int target=frames[index].target;return side<0?target>=19:target>=1&&target<=8;};
     if(labels.empty()||proposal.evidence.empty())return out;
-    report("OpenCV: fitting separate verified upper surfaces in the existing projection");
+    report(side<0?"OpenCV: fitting separate verified upper surfaces in the existing projection":"OpenCV: fitting separate verified lower surfaces in the existing projection");
     const int n=int(frames.size());
     std::vector<Matx33f> inv;for(auto& f:frames)inv.push_back(f.projection.inv());
     // Merge rectified and verified feature evidence by actual frame pair,
@@ -165,14 +168,14 @@ static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& fr
         auto& o=obs[{e.a,e.b}];o.a=e.a;o.b=e.b;
         for(size_t k=0;k<e.pa.size();++k){
             Point2d a,b;
-            if(!sourceChart(frames,local,previous,inv,e.a,e.pa[k],a)||!sourceChart(frames,local,previous,inv,e.b,e.pb[k],b)||norm(a-b)>.12)continue;
+            if(!sourceChart(frames,local,previous,inv,e.a,e.pa[k],a,side)||!sourceChart(frames,local,previous,inv,e.b,e.pb[k],b,side)||norm(a-b)>.12)continue;
             bool duplicate=false;for(size_t j=0;j<o.pa.size();++j)if(norm(a-o.pa[j])<.0025&&norm(b-o.pb[j])<.003){duplicate=true;break;}
             if(!duplicate){o.pa.push_back(a);o.pb.push_back(b);}
         }
         for(auto l:e.lines){
             Segment a,b;
-            if(!sourceChart(frames,local,previous,inv,e.a,l.first.a,a.a)||!sourceChart(frames,local,previous,inv,e.a,l.first.b,a.b)||
-               !sourceChart(frames,local,previous,inv,e.b,l.second.a,b.a)||!sourceChart(frames,local,previous,inv,e.b,l.second.b,b.b))continue;
+            if(!sourceChart(frames,local,previous,inv,e.a,l.first.a,a.a,side)||!sourceChart(frames,local,previous,inv,e.a,l.first.b,a.b,side)||
+               !sourceChart(frames,local,previous,inv,e.b,l.second.a,b.a,side)||!sourceChart(frames,local,previous,inv,e.b,l.second.b,b.b,side))continue;
             Point2d u=a.b-a.a,v=b.b-b.a;if(norm(u)<.025||norm(v)<.025||std::abs(u.dot(v)/(norm(u)*norm(v)))<.97)continue;
             if(norm((a.a+a.b-b.a-b.b)*.5)>.30)continue;
             bool dup=false;for(auto k:o.lines)if(norm((k.first.a+k.first.b-a.a-a.b)*.5)<.018&&
@@ -181,10 +184,10 @@ static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& fr
         }
     }
     std::vector<SeamPatch> patches;std::map<std::pair<int,int>,std::vector<Point2f>> cells;
-    for(int y=2;y<labels.rows*.40f;++y)for(int x=0;x<labels.cols;++x){
+    for(int y=side<0?2:int(std::ceil(labels.rows*.60f));y<(side<0?int(std::ceil(labels.rows*.40f)):labels.rows-2);++y)for(int x=0;x<labels.cols;++x){
         int a=labels.at<short>(y,x);
         for(int b:{int(labels.at<short>(y,(x+1)%labels.cols)),int(labels.at<short>(y+1,x))}){
-            if(a<0||b<0||a==b||(frames[a].target<19&&frames[b].target<19))continue;
+            if(a<0||b<0||a==b||(!movable(a)&&!movable(b)))continue;
             cells[{std::min(a,b),std::max(a,b)}].emplace_back((x+.5f)*localW/labels.cols-.5f,(y+.5f)*localH/labels.rows-.5f);
         }
     }
@@ -196,7 +199,7 @@ static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& fr
     }
     std::vector<Region> candidates;int fitted=0,heldRejected=0;
     for(int i=0;i<n;++i){
-        if(frames[i].target<19)continue;
+        if(!movable(i))continue;
         // Cluster around real feature groups; nearby roof/panel lines
         // can share one fit, distant sky and walls cannot pull on it.
         std::vector<Point2d> centers;
@@ -264,7 +267,7 @@ static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& fr
             candidates.push_back(std::move(r));
         }
     }
-    report("OpenCV: validating "+std::to_string(candidates.size())+" independent upper surface hypotheses on actual seams");
+    report("OpenCV: validating "+std::to_string(candidates.size())+(side<0?" independent upper surface hypotheses on actual seams":" independent lower surface hypotheses on actual seams"));
     // Rank on changed seam patches, not on unaffected regions. Greedy
     // validation is repeated against the currently accepted composition.
     struct Ranked {Region r;double score;};
@@ -299,7 +302,7 @@ static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& fr
         for(int j=0;j<9;++j){if(j)log<<",";log<<r.inverse.val[j];}log<<"]}";
     }
     log<<"]}";out.diagnostics=log.str();
-    report(out.accepted?"OpenCV: accepted "+std::to_string(out.regions.size())+" independently validated upper surfaces":"OpenCV: no local upper correction passed validation; retaining prior geometry");
+    report(out.accepted?"OpenCV: accepted "+std::to_string(out.regions.size())+(side<0?" independently validated upper surfaces":" independently validated lower surfaces"):(side<0?"OpenCV: no local upper correction passed validation; retaining prior geometry":"OpenCV: no local lower correction passed validation; retaining prior geometry"));
     return out;
 }
 } // namespace upper

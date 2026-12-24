@@ -1497,6 +1497,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             ++refinement.accepted;
         }
         groundModel.save(groundReport,placements);
+        auto lowerProposal=pole::prepareLower(groundModel,included);
         pole::Proposal upperProposal;
         try{upperProposal=pole::prepareUpper(images,targetIds,calibration,expectedOverlap,cameras,included,sensor,verifiedCache.geometry,
             report.substr(0,report.find_last_of('/'))+"/opencv-upper-lines.json",reportStage);}
@@ -1530,7 +1531,26 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         // Keep the geometry-driven pole projection as a single original
         // footprint. Coverage is measured, never used to stretch it.
         sphere_render::FloorExpansion floorExpansion;
-        reportStage("OpenCV: preserving measured floor-pole scale without coverage stretch");
+        sphere_render::floor_recovery::Result poleRecovery;
+        try{
+            auto candidateFrames=renderFrames;
+            poleRecovery=sphere_render::floor_recovery::solve(candidateFrames,lowerProposal,reportStage);
+            if(poleRecovery.applied){
+                Mat candidateCoverage=sphere_render::coverage(candidateFrames,diagnosticWidth);
+                renderFrames=std::move(candidateFrames);
+                // Keep the stored source-to-world mapping in step with the
+                // exact projection used by all subsequent stages.
+                for(size_t i=0;i<renderFrames.size();++i)if(renderFrames[i].target==0){
+                    Matx33d P;for(int k=0;k<9;++k)P.val[k]=renderFrames[i].projection.val[k];
+                    placements[included[i]].sourceToWorld=Matx33d(1,0,0,0,0,1,0,1,0)*P.inv();
+                    placements[included[i]].scale*=poleRecovery.scale;
+                }
+                after=std::move(candidateCoverage);
+                planeCoveragePixels=cv::countNonZero(after);
+                floorExpansion.scale=poleRecovery.scale;floorExpansion.recovered=poleRecovery.gained;
+            }
+        }catch(const std::exception&){reportStage("OpenCV: pole recovery unavailable; retaining measured projection");}
+        reportStage("OpenCV: preserving a single verified floor-pole projection");
         groundModel.save(groundReport,placements);
         cv::imwrite(diagnosticRoot+"/coverage-before-blend.png",after);
         baseFrames.clear();before.release();
@@ -1547,7 +1567,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Vec3f> gains(cameras.size(),Vec3f(1,1,1));
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
-        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",highlightDiagnostics="{}";long long upperRendered=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
+        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}";long long upperRendered=0,lowerRendered=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
@@ -1560,6 +1580,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"floorCoverageStretchDisabled\":true,\"floorFootprintScale\":"<<floorExpansion.scale<<",\"floorFootprintAnchor\":["<<floorExpansion.anchorX<<","<<floorExpansion.anchorZ<<"]"
              <<",\"floorFootprintAnchorPoints\":"<<floorExpansion.anchorPoints<<",\"floorFootprintAnchorMedianShift\":"<<floorExpansion.anchorMedianShift
              <<",\"floorFootprintRecoverableBefore\":"<<floorExpansion.missingBefore<<",\"floorFootprintRecovered\":"<<floorExpansion.recovered
+             <<",\"floorRecovery\":"<<poleRecovery.diagnostics
              <<",\"primaryCoverageBeforeFloorExpansion\":"<<beforeFloorExpansionCoverage
              <<",\"verifiedEdgeNormalMeasurements\":"<<localDiagnostics.edgeMeasurements.size()
              <<",\"coherentForegroundBands\":"<<localDiagnostics.bands.size()
@@ -1625,7 +1646,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<"],\"extentB\":["<<m.leftB<<","<<m.rightB<<"],\"supports\":"<<m.supports
                  <<",\"heldOutBandImprovement\":"<<m.improvement<<",\"validatedBands\":"<<m.validatedBands<<"}";
             }
-            f<<"],\"sharedUpperProposal\":"<<upperProposal.diagnostics<<",\"sharedUpperValidation\":"<<upperValidation<<",\"sharedUpperRenderedPixels\":"<<upperRendered<<",\"highlightProtection\":"<<highlightDiagnostics<<",\"ceilingStructure\":"<<ceilingDiagnostics.diagnostics<<",\"ceilingRenderedPixels\":"<<ceilingDiagnostics.rendered
+            f<<"],\"sharedUpperProposal\":"<<upperProposal.diagnostics<<",\"sharedUpperValidation\":"<<upperValidation<<",\"sharedUpperRenderedPixels\":"<<upperRendered<<",\"sharedLowerValidation\":"<<lowerValidation<<",\"sharedLowerRenderedPixels\":"<<lowerRendered<<",\"highlightProtection\":"<<highlightDiagnostics<<",\"ceilingStructure\":"<<ceilingDiagnostics.diagnostics<<",\"ceilingRenderedPixels\":"<<ceilingDiagnostics.rendered
              <<",\"ceilingFallbackPixels\":"<<ceilingDiagnostics.fallback<<",\"subjectBlendExcludedContributions\":"<<subjectBlendExcluded
              <<",\"subjectSelection\":{\"status\":\"" <<subjectDiagnostics.status<<"\",\"geometryUntouched\":true,\"framesInferred\":"<<subjectDiagnostics.inferred
              <<",\"inferencePasses\":"<<subjectDiagnostics.passes<<",\"candidateRegions\":"<<subjectDiagnostics.regions
@@ -1652,8 +1673,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             f<<"]}}";
         };
         saveProjection("oriented");
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,reportStage);
-        upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;highlightDiagnostics=composed.highlightDiagnostics;
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage);
+        upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
         if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}
         if(!ceilingDiagnostics.labels.empty()){Mat ownership;ceilingDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/ceiling-ownership.png",ownership);ceilingDiagnostics.labels.release();}

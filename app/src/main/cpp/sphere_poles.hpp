@@ -106,4 +106,16 @@ static Proposal prepareUpper(const std::vector<Mat>& images,const std::vector<in
     if(active<3)for(auto& s:out.surfaces)s.support.release();
     return out;
 }
+// Reuse actual accepted ground feature/line identities without running a
+// second sensor matcher or changing camera estimation.
+static Proposal prepareLower(const ground::Model& model,const std::vector<int>& included){
+    Proposal out;int n=int(model.frames.size());std::vector<int> cameraIndex(n,-1);
+    for(int k=0;k<int(included.size());++k)if(included[k]>=0&&included[k]<n)cameraIndex[included[k]]=k;
+    for(const auto& e:model.edges)if((e.used||e.accepted)&&e.pa.size()>=8&&e.pa.size()==e.pb.size()&&
+        e.a>=0&&e.b>=0&&e.a<n&&e.b<n&&cameraIndex[e.a]>=0&&cameraIndex[e.b]>=0){
+        Evidence v;v.a=cameraIndex[e.a];v.b=cameraIndex[e.b];v.pa=e.pa;v.pb=e.pb;v.lines=e.linePairs;
+        v.rectified=e.method=="rectified_points_and_lines";out.evidence.push_back(std::move(v));
+    }
+    return out;
+}
 } // namespace pole

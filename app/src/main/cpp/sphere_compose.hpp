@@ -179,6 +179,7 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 #include "sphere_subjects.hpp"
 #include "sphere_ceiling.hpp"
 #include "sphere_upper.hpp"
+#include "sphere_floor_recovery.hpp"
 inline float peak(const Vec3f& v){return std::max(v[0],std::max(v[1],v[2]));}
 // Smooth shoulder for upward exposure corrections. Preserve channel ratios,
 // and never create a saturated channel from previously unclipped detail.
@@ -191,8 +192,8 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 }
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const std::function<void(const std::string&)>& report){
+struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
@@ -214,6 +215,10 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     catch(const std::exception&){result.overhead=ceiling::Plan();result.overhead.diagnostics="{\"applied\":false,\"reason\":\"surface_exception\"}";}
     try{result.sharedUpper=upper::validate(proposal,frames,result.local,seams.labels,result.overhead,report);}
     catch(const std::exception&){result.sharedUpper.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
+    // Ground residuals use the identical solver in a mirrored chart. The pole
+    // itself remains the single coherent projection selected before composition.
+    try{result.sharedLower=upper::validate(lowerProposal,frames,result.local,seams.labels,result.overhead,report,1);}
+    catch(const std::exception&){result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -251,7 +256,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     constexpr int strip=64;
     std::vector<std::vector<int>> supportRows(height,std::vector<int>(n,0)),selectedRows(height,std::vector<int>(n,0)),fallbackRows(height,std::vector<int>(n,0));
     std::vector<int> subjectFallbackRows(height,0),ceilingRows(height,0),ceilingFallbackRows(height,0);
-    std::vector<long long> excludedRows(height,0),upperRows(height,0);
+    std::vector<long long> excludedRows(height,0),upperRows(height,0),lowerRows(height,0);
     std::vector<HighlightStats> highlightRows(height);
     for(int start=0;start<height;start+=strip){
         const int stop=std::min(height,start+strip);
@@ -311,6 +316,12 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                         if(upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,a))++upperRows[y];
                         if(b.index>=0)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,b);
                         for(auto& p:candidates)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
+                    }
+                    if(!subjectOwned&&result.sharedLower.accepted&&ray[1]>.30f&& !candidates.empty()){
+                        float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
+                        if(upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,a))++lowerRows[y];
+                        if(b.index>=0)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,b);
+                        for(auto& p:candidates)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,p);
                     }
                     const Vec3f gain=result.gains[a.index];
                     const Vec3f raw=color(frames[a.index],a),unprotected=raw.mul(gain);
@@ -372,7 +383,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     }
     HighlightStats top,bottom;
     for(int y=0;y<height;++y){
-        result.sharedUpper.rendered+=upperRows[y];auto& h=y<height/2?top:bottom;
+        result.sharedUpper.rendered+=upperRows[y];result.sharedLower.rendered+=lowerRows[y];auto& h=y<height/2?top:bottom;
         h.sourceClipped+=highlightRows[y].sourceClipped;h.predictedClipped+=highlightRows[y].predictedClipped;
         h.newlyClipped+=highlightRows[y].newlyClipped;h.protectedPixels+=highlightRows[y].protectedPixels;
     }
