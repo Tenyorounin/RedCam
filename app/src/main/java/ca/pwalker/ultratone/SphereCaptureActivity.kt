@@ -23,10 +23,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var options=SphereStitcher.Options()
     private fun devPanel(){
         if(options.openCvOnly){
-            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)","Joint surface correction (uncheck for Build 230)","AI surface depth guidance")
-            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.boundedOpenCvSolve,options.groupedOpenCv,options.jointSurfaceOpenCv,options.aiSurfaceOpenCv)
+            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)","Joint surface correction (uncheck for Build 230)","AI surface depth guidance","AI visual pole-gap cleanup (experimental)")
+            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.boundedOpenCvSolve,options.groupedOpenCv,options.jointSurfaceOpenCv,options.aiSurfaceOpenCv,options.aiGapCleanup)
             android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV • OpenCV only").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
-                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=false,boundedOpenCvSolve=checked[3],groupedOpenCv=checked[4],jointSurfaceOpenCv=checked[5],aiSurfaceOpenCv=checked[6])}
+                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=false,boundedOpenCvSolve=checked[3],groupedOpenCv=checked[4],jointSurfaceOpenCv=checked[5],aiSurfaceOpenCv=checked[6],aiGapCleanup=checked[7])}
                 .setNegativeButton("Cancel",null).show()
             return
         }
@@ -435,6 +435,27 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val result=JSONObject().put("renderedBytes",output.length()).put("fileName",name).put("attempts",attempts)
         try {
             verifySphere(output)
+            // Older diagnostic ZIPs lack standard EXIF dates. Add them to a
+            // temporary copy and verify GPano survives before replacing it.
+            val originalExif=androidx.exifinterface.media.ExifInterface(output.absolutePath)
+            if(originalExif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL).isNullOrBlank()){
+                val updated=File.createTempFile("sphere-gallery-exif-",".jpg",output.parentFile)
+                try {
+                    output.copyTo(updated,overwrite=true)
+                    SphereStitcher.writeGalleryExif(updated)
+                    verifySphere(updated)
+                    check(updated.renameTo(output)){"Cannot install gallery metadata"}
+                    result.put("recoveryExifAdded",true)
+                    work?.let{w->val diag=File(w,"sphere-diagnostics/result.jpg");if(diag.isFile)output.copyTo(diag,overwrite=true)}
+                }catch(e:Exception){
+                    result.put("recoveryExifAdded",false).put("exifWarning",e.message?:e.javaClass.simpleName)
+                    // Keep the valid original on any metadata-only failure.
+                }finally{updated.delete()}
+            }
+            val exif=androidx.exifinterface.media.ExifInterface(output.absolutePath)
+            result.put("renderedBytes",output.length())
+                .put("exifDateTimeOriginal",exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)?:JSONObject.NULL)
+                .put("exifOffsetTimeOriginal",exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_OFFSET_TIME_ORIGINAL)?:JSONObject.NULL)
             val originalHash=digest(output.inputStream())
             val resultFolder=File(filesDir,"sphere-results").apply{mkdirs()}
             val savedCopy=File(resultFolder,name)
@@ -456,9 +477,11 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             result.put("privateCopyRetained",true).put("sha256",originalHash.joinToString(""){"%02x".format(it.toInt() and 255)})
             runOnUiThread{status.text="Sphere rendered • verifying Android gallery save…"}
             val published=if(android.os.Build.VERSION.SDK_INT>=29) {
-                val media=android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val media=android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 val downloads=android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
-                publishToCollection(savedCopy,originalHash,name,media,"Pictures/UltraTone/",attempts)
+                // Same filename format and Pictures path as ordinary photos.
+                val galleryName="UltraTone-"+System.currentTimeMillis()+".jpg"
+                publishToCollection(savedCopy,originalHash,galleryName,media,"Pictures/UltraTone",attempts)
                     ?:publishToCollection(savedCopy,originalHash,name,downloads,"Download/UltraTone/PhotoSphere/",attempts)
             }else null
             val saved=published?:PublishedSphere(privateUri,"Rendered successfully • gallery save failed; recovery copy retained",name,false)
@@ -490,7 +513,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"image/jpeg")
                 put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,path)
                 put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
-                if(path.startsWith("Pictures/"))put(android.provider.MediaStore.Images.Media.DATE_TAKEN,System.currentTimeMillis())
+                // DATE_TAKEN is indexed from the JPEG EXIF, not written directly.
             }
             val uri=contentResolver.insert(collection,values)?:error("Android did not allocate an image")
             dest=uri;report.put("uri",uri.toString())
@@ -516,7 +539,47 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             val savedHash=digest(contentResolver.openInputStream(uri)?:error("Published image cannot be read"))
             check(savedHash.contentEquals(hash)){"Published image differs from the rendered JPEG"}
             report.put("status","verified").put("checksumMatches",true)
-            return PublishedSphere(uri,"Saved to "+path.trimEnd('/'),actualName,true)
+            // Index and file diagnostics must never cause a valid saved image
+            // to be removed. Check the exact query used by UltraTone's album.
+            runCatching {
+                val media=android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val id=android.content.ContentUris.parseId(uri)
+                val cols=arrayOf("_id","_data","datetaken","date_added","width","height","bucket_display_name")
+                var filePath:String?=null
+                contentResolver.query(uri,cols,null,null,null)?.use{row->
+                    if(row.moveToFirst()){
+                        filePath=row.getString(1)
+                        report.put("physicalPath",filePath?:JSONObject.NULL)
+                            .put("indexedDateTaken",if(row.isNull(2))JSONObject.NULL else row.getLong(2))
+                            .put("indexedDateAdded",row.getLong(3)).put("indexedWidth",row.getInt(4))
+                            .put("indexedHeight",row.getInt(5)).put("bucket",row.getString(6)?:JSONObject.NULL)
+                    }
+                }
+                if(path.startsWith("Pictures/")){
+                    val physical=filePath?.let{File(it)}
+                    report.put("physicalFileVisible",physical?.isFile==true)
+                    report.put("physicalFileSize",if(physical?.isFile==true)physical.length() else JSONObject.NULL)
+                    // Only rescan the exact verified physical file. No second
+                    // copy or second insert; refresh galleries using Android's
+                    // normal media scanner and record the callback.
+                    if(physical?.isFile==true&&physical.length()==source.length()){
+                        val latch=java.util.concurrent.CountDownLatch(1)
+                        val scanUri=java.util.concurrent.atomic.AtomicReference<android.net.Uri?>()
+                        android.media.MediaScannerConnection.scanFile(this,arrayOf(physical.absolutePath),arrayOf("image/jpeg")){_,scanned->
+                            scanUri.set(scanned);latch.countDown()
+                        }
+                        val finished=latch.await(6,java.util.concurrent.TimeUnit.SECONDS)
+                        report.put("scanCompleted",finished).put("scanUri",scanUri.get()?.toString()?:JSONObject.NULL)
+                    }
+                    val visible=contentResolver.query(media,arrayOf("_id"),
+                        "_id = ? AND relative_path IN (?, ?) AND is_pending = 0",
+                        arrayOf(id.toString(),"Pictures/UltraTone/","Pictures/UltraTone"),null)?.use{it.moveToFirst()}?:false
+                    report.put("visibleInUltraToneAlbumQuery",visible)
+                    contentResolver.notifyChange(media,null)
+                    contentResolver.notifyChange(uri,null)
+                }
+            }.onFailure{report.put("indexWarning",it.message?:it.javaClass.simpleName)}
+            return PublishedSphere(uri,"Saved to "+path.trimEnd('/')+"/"+actualName,actualName,true)
         }catch(e:Exception){
             report.put("status","failed").put("error",e.message?:e.javaClass.simpleName)
             android.util.Log.e("UltraToneSphere","Sphere publication failed in $path",e)

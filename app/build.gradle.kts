@@ -67,7 +67,46 @@ val downloadSphereSubjectModel by tasks.registering {
         }
     }
 }
-tasks.named("preBuild").configure { dependsOn(downloadPortraitDepthModel,downloadSphereSubjectModel) }
+
+// Offline, optional generative pole-gap repair. Pinned MIT-licensed MI-GAN
+// pipeline; no cloud inference or runtime download. An unavailable model
+// must not prevent building the non-AI camera and gallery fixes.
+val sphereInpaintModel=layout.projectDirectory.file("src/main/assets/sphere_migan_pipeline_v2.onnx")
+val sphereInpaintSha256="6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b"
+val downloadSphereInpaintModel by tasks.registering {
+    inputs.property("sha256",sphereInpaintSha256)
+    outputs.file(sphereInpaintModel)
+    doLast {
+        val file=sphereInpaintModel.asFile
+        fun verified(f:java.io.File):Boolean {
+            if(!f.isFile)return false
+            val digest=MessageDigest.getInstance("SHA-256")
+            f.inputStream().use{input->
+                val buffer=ByteArray(32*1024)
+                while(true){val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)}
+            }
+            return digest.digest().joinToString(""){"%02x".format(it.toInt() and 255)}==sphereInpaintSha256
+        }
+        if(!verified(file)){
+            file.delete()
+            file.parentFile.mkdirs()
+            val temp=file.resolveSibling(file.name+".download")
+            try{
+                val url=URL("https://huggingface.co/andraniksargsyan/migan/resolve/1538c135034b8cfe7a8472f34d09c8a5a45b17a7/migan_pipeline_v2.onnx")
+                val connection=url.openConnection()
+                connection.connectTimeout=20_000
+                connection.readTimeout=120_000
+                connection.getInputStream().use{input->temp.outputStream().use{output->input.copyTo(output)}}
+                check(verified(temp)){"MI-GAN model failed SHA-256 verification"}
+                check(temp.renameTo(file)){"Cannot install MI-GAN model"}
+                logger.lifecycle("Verified offline MI-GAN model bundled")
+            }catch(e:Exception){
+                logger.warn("Optional MI-GAN model unavailable; original Photo Sphere pipeline remains enabled: "+e.message)
+            }finally{temp.delete()}
+        }else logger.lifecycle("Verified cached offline MI-GAN model")
+    }
+}
+tasks.named("preBuild").configure { dependsOn(downloadPortraitDepthModel,downloadSphereSubjectModel,downloadSphereInpaintModel) }
 
 android {
     namespace = "ca.pwalker.ultratone"

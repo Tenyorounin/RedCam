@@ -8,7 +8,7 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
-    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=false,val boundedOpenCvSolve:Boolean=true,val groupedOpenCv:Boolean=true,val jointSurfaceOpenCv:Boolean=true,val aiSurfaceOpenCv:Boolean=true)
+    data class Options(val calibration:Boolean=true,val matching:Boolean=true,val joint:Boolean=true,val mesh:Boolean=true,val exposure:Boolean=true,val feather:Boolean=true,val color:Boolean=true,val seam:Boolean=true,val depth:Boolean=true,val distortion:Boolean=true,val features:Boolean=true,val multiband:Boolean=false,val occlusion:Boolean=true,val parallax:Boolean=true,val geometry3d:Boolean=true,val fastPreview:Boolean=false,val regionSelection:Boolean=true,val preserveDepth:Boolean=true,val diagnostics:Boolean=true,val rowAware:Boolean=true,val sensorOnly:Boolean=false,val denseFlow:Boolean=true,val openCvOnly:Boolean=true,val targetMatchingMask:Boolean=false,val boundedOpenCvSolve:Boolean=true,val groupedOpenCv:Boolean=true,val jointSurfaceOpenCv:Boolean=true,val aiSurfaceOpenCv:Boolean=true,val aiGapCleanup:Boolean=false)
     private data class Frame(val pixels:IntArray,val w:Int,val h:Int,val r:FloatArray,val fx:Double,val fy:Double,val cx:Double,val cy:Double,val distortion:DoubleArray)
     private fun load(file:File, options:Options):Frame {
         val j=JSONObject(file.resolveSibling(file.nameWithoutExtension+".json").readText())
@@ -1025,10 +1025,38 @@ object SphereStitcher {
             report.put("jointSurfaceRequested",options.jointSurfaceOpenCv).put("surfaceAiRequested",options.jointSurfaceOpenCv&&options.aiSurfaceOpenCv)
             val depthMaps=if(options.jointSurfaceOpenCv&&options.aiSurfaceOpenCv)
                 sphereSurfaceDepth(files,targetLabels,context,progress,report) else FloatArray(0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,subjectModel,options.jointSurfaceOpenCv,depthMaps,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,subjectModel,options.jointSurfaceOpenCv,depthMaps,options.jointSurfaceOpenCv&&options.aiGapCleanup&&context!=null,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
+            val visualRequested=options.jointSurfaceOpenCv&&options.aiGapCleanup
+            report.put("aiVisualCleanupRequested",visualRequested)
+            val baseline=File(diagnostics,"ai-baseline.png")
+            val coverage=File(diagnostics,"ai-coverage-full.png")
+            if(visualRequested&&context!=null){
+                val aiReport=JSONObject().put("model","MI-GAN").put("status","not_run")
+                report.put("aiVisualCleanup",aiReport)
+                val candidate=File(diagnostics,"ai-candidate.jpg")
+                try {
+                    if(baseline.isFile&&coverage.isFile){
+                        progress("Local AI: inspecting uncovered pole pixels")
+                        if(SphereInpainting.repair(context,baseline,coverage,candidate,aiReport,progress)){
+                            // Metadata on original and AI candidate is maintained independently.
+                            if(options.diagnostics){
+                                val before=File(diagnostics,"result-before-ai.jpg")
+                                out.copyTo(before,overwrite=true)
+                                writeSphereMetadata(before,width,height,used.length())
+                            }
+                            check(candidate.renameTo(out)){"Could not install AI repair"}
+                            aiReport.put("status","applied")
+                        }
+                    }else aiReport.put("status","no_full_resolution_holes_or_input_unavailable")
+                }catch(e:Exception){
+                    aiReport.put("status","fallback_original").put("error",e.message?:e.javaClass.simpleName)
+                }catch(e:OutOfMemoryError){
+                    aiReport.put("status","fallback_original").put("error","Insufficient memory for local AI")
+                }finally{baseline.delete();coverage.delete();candidate.delete()}
+            }
             writeSphereMetadata(out,width,height,used.length())
             if(options.diagnostics)out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)
             report.put("status","success")
@@ -1061,7 +1089,26 @@ object SphereStitcher {
             else diagnostics.deleteRecursively()
         }
     }
+    // Use the composite's creation time, not the orientation or timestamp of
+    // any one of the source frames. MediaStore derives DATE_TAKEN from EXIF.
+    internal fun writeGalleryExif(out:File){
+        val now=java.time.OffsetDateTime.now()
+        val stamp=now.format(java.time.format.DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss",java.util.Locale.ROOT))
+        val offset=if(now.offset.id=="Z")"+00:00" else now.offset.id
+        ExifInterface(out.absolutePath).apply {
+            setAttribute(ExifInterface.TAG_SOFTWARE,"UltraTone")
+            setAttribute(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL.toString())
+            setAttribute(ExifInterface.TAG_DATETIME,stamp)
+            setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,stamp)
+            setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED,stamp)
+            setAttribute(ExifInterface.TAG_OFFSET_TIME,offset)
+            setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL,offset)
+            setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED,offset)
+            saveAttributes()
+        }
+    }
     private fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int){
+        writeGalleryExif(out)
         val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" GPano:CaptureSoftware="UltraTone" GPano:StitchingSoftware="UltraTone" GPano:SourcePhotosCount="$count" GPano:InitialViewPitchDegrees="0" GPano:InitialViewRollDegrees="0" GPano:InitialHorizontalFOVDegrees="75" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
         val header="http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
         val payload=header+xmp.toByteArray(Charsets.UTF_8)
@@ -1081,6 +1128,7 @@ object SphereStitcher {
             check(temp.renameTo(out)) {"Cannot install panorama metadata"}
             val verified=ExifInterface(out.path).getAttribute(ExifInterface.TAG_XMP)
             check(verified?.contains("GPano:ProjectionType") == true) {"Panorama metadata verification failed"}
+            check(!ExifInterface(out.path).getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL).isNullOrBlank()) {"Capture date metadata verification failed"}
         } finally { temp.delete() }
     }
 }

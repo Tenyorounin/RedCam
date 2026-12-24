@@ -1262,7 +1262,7 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -1723,6 +1723,14 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         saveReport(2,static_cast<int>(Stitcher::OK),composed.image.cols,composed.image.rows);
         saveProjection("composed");
         reportStage("OpenCV: encoding upright 2:1 photo sphere");
+        // Only the true full-resolution coverage mask defines repairable
+        // holes. Never classify naturally dark source pixels as missing.
+        if(aiCleanupRequested && cv::countNonZero(composed.mask)<composed.mask.total()){
+            try{
+                cv::imwrite(diagnosticRoot+"/ai-coverage-full.png",composed.mask);
+                cv::imwrite(diagnosticRoot+"/ai-baseline.png",composed.image,{cv::IMWRITE_PNG_COMPRESSION,1});
+            }catch(const std::exception&){ /* optional AI must not block the original JPEG */ }
+        }
         Mat canvas=composed.image;
         std::vector<uchar> bytes;
         if(!imencode(".jpg",canvas,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed");
