@@ -66,7 +66,7 @@ internal object SphereInpainting {
                         if(poleCounts[pole]==0)continue
                         val north=pole==0
                         progress(if(north)"Local AI: repairing upper pole gaps" else "Local AI: repairing ground pole gaps")
-                        val repaired=repairPole(environment,session,pixels,holes,w,h,north)
+                        val repaired=repairPole(environment,session,pixels,holes,w,h,north,report)
                         report.put(if(north)"northSynthesized" else "southSynthesized",repaired)
                         filled+=repaired
                     }
@@ -84,11 +84,11 @@ internal object SphereInpainting {
     }
 
     private fun repairPole(env:OrtEnvironment,session:OrtSession,pixels:IntArray,holes:BooleanArray,
-                           w:Int,h:Int,north:Boolean):Int {
+                           w:Int,h:Int,north:Boolean,report:JSONObject):Int {
         val n=SIDE*SIDE
         val rgb=ByteBuffer.allocateDirect(3*n).order(ByteOrder.nativeOrder())
         val mask=ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder())
-        var chartHoles=0
+
         for(y in 0 until SIDE)for(x in 0 until SIDE){
             val u=(2.0*x/(SIDE-1)-1.0)*RADIUS
             val v=(2.0*y/(SIDE-1)-1.0)*RADIUS
@@ -105,7 +105,6 @@ internal object SphereInpainting {
             // only the allowed central polar region is copied back later.
             val bad=holes[y0*w+x0]||holes[y0*w+x1]||holes[y1*w+x0]||holes[y1*w+x1]
             val i=y*SIDE+x
-            if(bad)chartHoles++
             mask.put(i,if(bad)0.toByte() else 255.toByte())
             val color=if(bad)0 else interpolate(pixels[y0*w+x0],pixels[y0*w+x1],
                 pixels[y1*w+x0],pixels[y1*w+x1],sx-floor(sx),sy-y0)
@@ -113,7 +112,37 @@ internal object SphereInpainting {
             rgb.put(i+n,(color shr 8).toByte())
             rgb.put(i+2*n,color.toByte())
         }
-        if(chartHoles<8||chartHoles>n*0.15)return 0
+        // Longitude is periodic, including at the equirectangular wrap.
+        val begin=if(north)0 else 3*h/4
+        val end=if(north)h/4 else h
+        val sinLon=DoubleArray(w){sin((it+0.5)*2*PI/w-PI)}
+        val cosLon=DoubleArray(w){cos((it+0.5)*2*PI/w-PI)}
+        // Project each missing output pixel into the mask as well. An inverse
+        // chart lookup alone can skip thin gaps between adjacent chart samples.
+        for(y in begin until end){
+            val theta=(y+0.5)*PI/h
+            val r=tan(if(north)theta else PI-theta)
+            for(x in 0 until w)if(holes[y*w+x]){
+                val u=((r*sinLon[x]/RADIUS+1)*0.5*(SIDE-1)).roundToInt()
+                val v=((r*cosLon[x]/RADIUS+1)*0.5*(SIDE-1)).roundToInt()
+                mask.put(v*SIDE+u,0.toByte())
+            }
+        }
+        // Move MI-GAN's blending boundary into real context. Do not copy
+        // this margin back to the sphere. Only native holes are writable.
+        val gap=BooleanArray(n){mask.get(it).toInt()==0}
+        val pad=5
+        val rows=BooleanArray(n)
+        for(i in 0 until n)if(mask.get(i).toInt()==0){
+            val x=i%SIDE
+            for(j in max(-pad,-x)..min(pad,SIDE-1-x))rows[i+j]=true
+        }
+        for(i in 0 until n)if(rows[i]){
+            val y=i/SIDE
+            for(j in max(-pad,-y)..min(pad,SIDE-1-y))mask.put(i+j*SIDE,0.toByte())
+        }
+        val chartHoles=(0 until n).count{mask.get(it).toInt()==0}
+        if(chartHoles>n*0.15)return 0
         val chart=IntArray(n)
         OnnxTensor.createTensor(env,rgb,longArrayOf(1,3,SIDE.toLong(),SIDE.toLong()),OnnxJavaType.UINT8).use{input->
             OnnxTensor.createTensor(env,mask,longArrayOf(1,1,SIDE.toLong(),SIDE.toLong()),OnnxJavaType.UINT8).use{missing->
@@ -133,11 +162,7 @@ internal object SphereInpainting {
                 }
             }
         }
-        // Longitude is periodic, including at the equirectangular wrap.
-        val begin=if(north)0 else 3*h/4
-        val end=if(north)h/4 else h
-        val sinLon=DoubleArray(w){sin((it+0.5)*2*PI/w-PI)}
-        val cosLon=DoubleArray(w){cos((it+0.5)*2*PI/w-PI)}
+        if(!north)guideTexture(rgb,gap,chart,report)
         var filled=0
         for(y in begin until end){
             val theta=(y+0.5)*PI/h
@@ -158,6 +183,82 @@ internal object SphereInpainting {
             }
         }
         return filled
+    }
+
+    // Some floors contain a repeated texture that a free-form fill can
+    // rescale. Learn one translation from the measured rim. Require new
+    // samples to corroborate both directions and a second repetition.
+    private fun guideTexture(rgb:ByteBuffer,gap:BooleanArray,chart:IntArray,report:JSONObject){
+        val n=SIDE*SIDE
+        val near=BooleanArray(n)
+        val rim=BooleanArray(n)
+        for(i in 0 until n)if(gap[i]){
+            val x=i%SIDE
+            for(j in max(-20,-x)..min(20,SIDE-1-x))near[i+j]=true
+        }
+        for(i in 0 until n)if(near[i]){
+            val y=i/SIDE
+            for(j in max(-20,-y)..min(20,SIDE-1-y))rim[i+j*SIDE]=true
+        }
+        val points=IntArray(n)
+        val luma=IntArray(n)
+        var count=0
+        fun sample(i:Int)=rgb.get(i).toInt() and 255
+        for(i in 0 until n)if(!gap[i]){
+            luma[i]=sample(i)+2*sample(i+n)+sample(i+2*n)
+            if(rim[i]&&i%SIDE in 90 until SIDE-90&&i/SIDE in 90 until SIDE-90)points[count++]=i
+        }
+        if(count<2400)return
+        val stride=max(12,count/1800).let{it+it%2}
+        fun score(x:Int,y:Int,held:Boolean):Double{
+            var a=0.0;var b=0.0;var aa=0.0;var bb=0.0;var ab=0.0;var k=0
+            for(j in (if(held)stride/2 else 0) until count step stride){
+                val i=points[j];val t=i+y*SIDE+x
+                if(gap[t])continue
+                val u=luma[i].toDouble();val v=luma[t].toDouble()
+                a+=u;b+=v;aa+=u*u;bb+=v*v;ab+=u*v;k++
+            }
+            if(k*stride<count*.55)return -1.0
+            val va=aa-a*a/k;val vb=bb-b*b/k
+            if(min(va,vb)<k*1024.0)return -1.0
+            return (ab-a*b/k)/sqrt(va*vb)
+        }
+        var dx=0;var dy=0;var best=.45
+        for(x in 0..44)for(y in -44..44){
+            if(x*x+y*y !in 196..1936)continue
+            val c=score(x,y,false)
+            if(c>best){best=c;dx=x;dy=y}
+        }
+        if(dx==0&&dy==0)return
+        for(sign in intArrayOf(-1,1)){
+            if(score(sign*dx,sign*dy,true)<.42||score(sign*2*dx,sign*2*dy,true)<.36)return
+        }
+        // Reject smooth gradients with no distinct repeat peak.
+        if(max(score(dx/2,dy/2,true),score(-dx/2,-dy/2,true))>best-.025)return
+        fun refine(x:Int,y:Int):Double{
+            val left=score(dx-x,dy-y,false);val right=score(dx+x,dy+y,false)
+            return ((right-left)*.5/max(.001,2*best-left-right)).coerceIn(-.5,.5)
+        }
+        val u=dx+refine(1,0);val v=dy+refine(0,1)
+        var guided=0
+        for(i in 0 until n)if(gap[i]){
+            val x=i%SIDE;val y=i/SIDE
+            for(j in 1..12){
+                val k=if(j%2==1)-(j+1)/2 else j/2
+                val a=x+(k*u).roundToInt();val b=y+(k*v).roundToInt()
+                if(a !in 0 until SIDE||b !in 0 until SIDE)continue
+                val t=b*SIDE+a
+                if(gap[t])continue
+                // Do not borrow unrelated objects or a different surface.
+                val ai=chart[i]
+                fun channel(band:Int,shift:Int)=(78*sample(t+band*n)+22*((ai ushr shift) and 255)+50)/100
+                val brightness=((ai ushr 16) and 255)+2*((ai ushr 8) and 255)+(ai and 255)
+                if(abs(luma[t]-brightness)>240)continue
+                chart[i]=0xff000000.toInt() or (channel(0,16) shl 16) or (channel(1,8) shl 8) or channel(2,0)
+                guided++;break
+            }
+        }
+        report.put("textureStepX",u).put("textureStepY",v).put("textureGuidedChartSamples",guided)
     }
 
     private fun interpolate(a:Int,b:Int,c:Int,d:Int,x:Double,y:Double):Int {

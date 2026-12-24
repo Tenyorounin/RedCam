@@ -23,7 +23,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var options=SphereStitcher.Options()
     private fun devPanel(){
         if(options.openCvOnly){
-            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)","Joint surface correction (uncheck for Build 230)","AI surface depth guidance","AI visual pole-gap cleanup (experimental)")
+            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)","Joint surface correction (uncheck for Build 230)","AI surface depth guidance","Local AI gap fill (requires Joint surface correction)")
             val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.boundedOpenCvSolve,options.groupedOpenCv,options.jointSurfaceOpenCv,options.aiSurfaceOpenCv,options.aiGapCleanup)
             android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV • OpenCV only").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
                 .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=false,boundedOpenCvSolve=checked[3],groupedOpenCv=checked[4],jointSurfaceOpenCv=checked[5],aiSurfaceOpenCv=checked[6],aiGapCleanup=checked[7])}
@@ -636,7 +636,17 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     }
     private fun openCvFrameSummary(work:File):String? = runCatching{
         val data=org.json.JSONObject(File(work,"sphere-diagnostics/report.json").readText())
-        if(data.optString("engine")!="OpenCV-only")null else "OpenCV connected ${data.getInt("connectedFrames")}/${data.getInt("frames")} frames"
+        if(data.optString("engine")!="OpenCV-only")return@runCatching null
+        val ai=data.optJSONObject("aiVisualCleanup")
+        val fill=when {
+            !data.optBoolean("aiVisualCleanupRequested") -> "AI fill off"
+            ai==null -> "AI fill unavailable"
+            ai.optString("status")=="applied" -> "AI filled ${ai.optInt("synthesizedPixels")} px, ${ai.optInt("remainingNativeHoles")} missing"
+            ai.optInt("nativeMissingPixels",-1)==0 -> "No gaps"
+            ai.optString("status")=="fallback_original" -> "AI fill failed, kept original"
+            else -> "AI fill skipped"
+        }
+        "$fill • OpenCV connected ${data.getInt("connectedFrames")}/${data.getInt("frames")} frames"
     }.getOrNull()
     private fun exportSphereDiagnostics(work:File):String?{
         val folder=File(work,"sphere-diagnostics");if(!folder.isDirectory)return null

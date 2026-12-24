@@ -238,6 +238,45 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     auto baseline=frames;for(auto& f:baseline)f.jointGround=false;
     result.gains=exposure(baseline);
     result.local=alignLocal(baseline,report);
+    // Strong, localized parallax between middle views can pull a straight
+    // facade into an S. Protect the full height of the affected column.
+    // On the upper ring avoid spreading cap-only offsets down into beams.
+    if(joint)for(int i=0;i<n;++i){
+        auto& m=result.local.field[i];
+        if(m.empty())continue;
+        const int target=frames[i].target;
+        std::vector<Point2f> peaks;
+        for(auto& q:result.local.measurements)if(q.a==i||q.b==i){
+            const int other=frames[q.a==i?q.b:q.a].target;
+            if(target>=9&&target<=18&&other>=9&&other<=18&&std::abs(q.d.x)>=6)
+                peaks.push_back(q.p+q.d*.5f);
+            if(target>=19&&target<=26&&other==27&&std::abs(q.d.x)>=5)
+                peaks.push_back(q.p+q.d*.5f);
+        }
+        if(peaks.size()<3)continue;
+        for(int x=0;x<m.cols;++x)for(int y=0;y<m.rows;++y){
+            float protect=0;
+            for(auto p:peaks){
+                float dx=std::abs(x*localStep-p.x);dx=std::min(dx,localW-dx);
+                float dy=std::abs(y*localStep-p.y);
+                protect=std::max(protect,smooth((92.f-dx)/44.f)*smooth((148.f-dy)/62.f));
+            }
+            auto& d=m.at<Vec2f>(y,x);
+            float orig=d[0];d[0]*=1.f-protect;
+            if(target>=19)d[1]*=1.f-protect;
+            // Retain lateral parallax alignment at the actual middle seam,
+            // taper it away from the seam instead of bending both views.
+            else {
+                float u=x*localStep,v=y*localStep;
+                float sx,sy,score,other=-2;
+                if(!project(frames[i],localRay(u,v),sx,sy,score))continue;
+                for(int j=0;j<n;++j)if(j!=i&&frames[j].target>=9&&frames[j].target<=18){
+                    float s;if(project(frames[j],localRay(u,v),sx,sy,s))other=std::max(s,other);
+                }
+                d[0]=orig*(1.f-protect*smooth((std::abs(score-other)-.012f)/.13f));
+            }
+        }
+    }
     alignEdgeProfiles(baseline,result.local,report);
     const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // Retain the complete Build 221 geometry, even if subject detection

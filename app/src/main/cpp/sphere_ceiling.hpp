@@ -318,6 +318,7 @@ static std::vector<Correction> planeCandidates(const Correction& base,const std:
 static Plan fit(const std::vector<Frame>& frames,const std::vector<Vec3f>& gains,
         const Mat& ownership,const LocalAlignment& local,const std::function<void(const std::string&)>& report){
     Plan out;int n=int(frames.size());
+    const bool joint=std::any_of(frames.begin(),frames.end(),[](const Frame& f){return f.jointGround;});
     if(ownership.empty())return out;
     report("OpenCV: checking roof outlines and full structural edge sequences on the existing seams");
     std::vector<Seam> seams;
@@ -372,7 +373,7 @@ static Plan fit(const std::vector<Frame>& frames,const std::vector<Vec3f>& gains
     // source. Candidate must improve the silhouette *and* internal lines
     // against both adjacent seams, using held-out columns. Zero remains the
     // default. No changed pixels are allowed at unmeasured lower latitudes.
-    struct Choice{Correction c;float score=0,before=0,after=0;int held=0,edges=0,tracks=0;float outlineBefore=0,outlineAfter=0;};
+    struct Choice{bool beam=false;Correction c;float score=0,before=0,after=0;int held=0,edges=0,tracks=0;float outlineBefore=0,outlineAfter=0;};
     std::vector<Choice> choices;
     for(int i=0;i<n;++i){
         bool upper=frames[i].target>=19&&frames[i].target<=26;
@@ -511,12 +512,85 @@ static Plan fit(const std::vector<Frame>& frames,const std::vector<Vec3f>& gains
         accepted.push_back(c);out.corrections.push_back(c.c);occupied[i]=1;
         for(auto& s:seams)if((!s.profiles.empty()||!s.outline.empty())&&(s.a==i||s.b==i))occupied[s.a==i?s.b:s.a]=1;
     }
+    // Bright panel roofs often have no sky silhouette. Register a dark
+    // beam by its paired falling/rising edges on the actual overlap.
+    // Estimate on alternate columns, then check the same shift on the rest.
+    if(joint)for(const auto& seam:seams){
+        if(frames[seam.a].target<19||occupied[seam.a]||occupied[seam.b])continue;
+        for(int y=60;y<=184;y+=4){
+            float x=seam.x(y);if(x<0)continue;
+            auto stripe=[&](int id,float u,float v,float& edge){
+                float lo=255,top=0,bottom=0;
+                int at=0;
+                for(int k=-20;k<=20;++k){
+                    Vec3f rgb;if(!rawSample(frames,local,id,u,v+k,rgb))return false;
+                    float l=luminance(rgb);
+                    if(l<lo){lo=l;at=k;}
+                    if(k<=-15)top+=l/6;
+                    if(k>=15)bottom+=l/6;
+                }
+                if(std::abs(at)>9||std::min(top,bottom)<165||std::min(top,bottom)-lo<95)return false;
+                // Subpixel lower edge, where the beam meets the bright panel.
+                float level=(bottom+lo)*.5f,prev=lo;
+                for(int k=at+1;k<=13;++k){
+                    Vec3f rgb;if(!rawSample(frames,local,id,u,v+k,rgb))return false;
+                    float l=luminance(rgb);
+                    if(l>=level){edge=v+k-1+(level-prev)/(l-prev);return true;}
+                    prev=l;
+                }
+                return false;
+            };
+            std::vector<float> train,held;
+            for(int j=-12;j<=12;++j){
+                float a,b;
+                if(stripe(seam.a,x+j,y,a)&&stripe(seam.b,x+j,y,b))
+                    (j%2?held:train).push_back(b-a);
+            }
+            if(train.size()<8||held.size()<8)continue;
+            std::sort(train.begin(),train.end());
+            float d=train[train.size()/2];
+            if(std::abs(d)<.8f||std::abs(d)>4.5f||train[train.size()-3]-train[2]>1.1f)continue;
+            float before=0,after=0;
+            for(float q:held){before+=std::abs(q);after+=std::abs(q-d);}
+            before/=held.size();after/=held.size();
+            if(after>.55f||after>before*.4f)continue;
+            bool clash=false;
+            for(auto& c:out.corrections)if(c.source==seam.a||c.source==seam.b){
+                float dx=std::abs(x-c.center);dx=std::min(dx,localW-dx);
+                if(dx<c.halfWidth+76&&y>c.top-29&&y<c.bottom+15)clash=true;
+            }
+            if(clash)continue;
+            for(int id:{seam.a,seam.b}){
+                Choice q;auto& c=q.c;c.source=id;c.center=x;c.halfWidth=76;
+                c.top=y-8;c.bottom=y+30;c.dy=(id==seam.a?-.5f:.5f)*d;
+                q.held=int(held.size());q.edges=1;q.outlineBefore=before;q.outlineAfter=after;
+                q.beam=true;accepted.push_back(q);out.corrections.push_back(c);
+            }
+        }
+    }
+    // Where both sides of one view agree on an elevated beam, anchor
+    // that entire central beam to its own source and shift its neighbours.
+    // Preserve the validated relative displacement across each seam.
+    for(size_t i=0;i+1<accepted.size();++i)if(accepted[i].beam){
+        auto& a=accepted[i].c;
+        for(size_t j=i+1;j<accepted.size();++j)if(accepted[j].beam){
+            auto& b=accepted[j].c;
+            if(a.source!=b.source||std::abs(a.top-b.top)>8||a.dy*b.dy<=0)continue;
+            for(auto k:{i,j}){
+                auto& c=accepted[k].c;
+                for(auto& q:accepted)if(q.beam&&q.c.center==c.center&&q.c.top==c.top&&q.c.source!=c.source)q.c.dy-=c.dy;
+                c.dy=0;
+            }
+        }
+    }
+    out.corrections.clear();
+    for(auto& q:accepted)if(!q.beam||q.c.dy!=0)out.corrections.push_back(q.c);
     log<<(accepted.empty()?"false":"true")<<",\"reason\":\"actual_seam_residual_validation\",\"verifiedOutlines\":"<<outlines<<",\"profileMeasurements\":"<<measurements<<",\"roofAttempts\":"<<attempts.str()<<",\"outlinePairs\":[";
     bool firstOutline=true;for(const auto& seam:seams)if(frames[seam.a].target>=19){if(!firstOutline)log<<",";firstOutline=false;std::vector<double> delta;for(auto p:seam.outline)delta.push_back(p.yb-p.ya);log<<"{\"a\":"<<seam.a<<",\"b\":"<<seam.b<<",\"candidateColumns\":"<<seam.outlineCandidates<<",\"columns\":"<<seam.outline.size()<<",\"signedOffset\":"<<seam.outlineMedian<<"}";}log<<"],\"members\":[";
     for(size_t k=0;k<accepted.size();++k){if(k)log<<",";auto q=accepted[k];
         log<<"{\"source\":"<<q.c.source<<",\"surface\":\""<<(frames[q.c.source].target>=19?"overhead":"foreground_steps")<<"\",\"center\":"<<q.c.center<<",\"top\":"<<q.c.top<<",\"bottom\":"<<q.c.bottom
            <<",\"dy\":"<<q.c.dy<<",\"slope\":"<<q.c.slope<<",\"xSlope\":"<<q.c.xSlope<<",\"anchor\":"<<q.c.anchor<<",\"heldOutProfiles\":"<<q.held
-           <<",\"outlineChecks\":"<<q.edges<<",\"correlationBefore\":"<<q.before<<",\"correlationAfter\":"<<q.after<<",\"model\":\""<<(q.c.plane?"shared_plane_line_tracks":"bounded_residual")<<"\",\"planeTracks\":"<<q.tracks<<",\"outlineErrorBefore\":"<<q.outlineBefore<<",\"outlineErrorAfter\":"<<q.outlineAfter;
+           <<",\"outlineChecks\":"<<q.edges<<",\"correlationBefore\":"<<q.before<<",\"correlationAfter\":"<<q.after<<",\"model\":\""<<(q.beam?"paired_beam_edges":q.c.plane?"shared_plane_line_tracks":"bounded_residual")<<"\",\"planeTracks\":"<<q.tracks<<",\"outlineErrorBefore\":"<<q.outlineBefore<<",\"outlineErrorAfter\":"<<q.outlineAfter;
         if(q.c.plane){log<<",\"inversePlane\":[";for(int j=0;j<9;++j){if(j)log<<",";log<<q.c.inversePlane.val[j];}log<<"]";}log<<"}";
     }
     log<<"]}";out.diagnostics=log.str();
@@ -526,7 +600,7 @@ static Plan fit(const std::vector<Frame>& frames,const std::vector<Vec3f>& gains
 inline bool refine(const Plan& plan,const std::vector<Frame>& frames,const LocalAlignment& local,
         float u,float v,Sample& p){
     for(const auto& c:plan.corrections)if(c.source==p.index){
-        auto d=c.offset(u,v);if(std::abs(d.x)+std::abs(d.y)<.03f)return false;
+        auto d=c.offset(u,v);if(std::abs(d.x)+std::abs(d.y)<.03f)continue;
         float sx,sy,s;
         if(projectLocal(frames[p.index],p.index,local,localRay(u+d.x,v+d.y),u+d.x,v+d.y,sx,sy,s)){
             p.x=sx;p.y=sy;return true; // preserve ownership score

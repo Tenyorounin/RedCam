@@ -25,3 +25,8 @@ Bokeh blur estimates relative depth rather than measured distance. Hair, thin ob
 The established GitHub Actions workflow builds a non-debuggable arm64 release APK named `UltraTone-V1.0.3-build-<number>-arm64-v8a.apk`. Android version name is `1.0.3`, version code `67`. The existing signing identity and application ID `ca.pwalker.ultratone` are preserved so this release installs over previous builds. This is a sideloadable APK; it has not been published to Google Play. The workflow downloads and bundles the depth model, so Bokeh blur works offline after installation; the first build needs network access.
 
 Model attribution is listed in [MODEL_NOTICES.md](MODEL_NOTICES.md).
+
+## Photo Sphere branch changes
+
+- After Build 234, joint correction limits localized bending on vertical structures and checks beam alignment directly against both roof views. Turning off joint correction keeps the earlier stitching path.
+- Local AI pole-gap fill defaults on with joint correction. The native coverage mask limits generated pixels. Where a repeat passes independent checks, nearby texture guides the ground fill. The completion message reports the fill outcome. Diagnostics include both JPEGs when repair succeeds.
