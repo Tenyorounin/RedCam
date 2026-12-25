@@ -2033,8 +2033,25 @@ extern "C" JNIEXPORT jint JNICALL Java_ca_pwalker_ultratone_SphereNative_benchma
         if(mode!=3&&matches.size()<12)
             matches=sphere_benchmark::descriptorMatches(a,b);
         if(matches.size()<12)return -2;
-        cv::Mat result=sphere_benchmark::render(a,b,matches,mode==3?0:int(mode));
-        if(!cv::imwrite(str(env,output),result))return -3;
+        const std::string target=str(env,output);
+        cv::Mat result=sphere_benchmark::render(a,b,matches,mode==3?0:int(mode),false);
+        if(!cv::imwrite(target,result))return -3;
+        const auto dot=target.find_last_of('.');
+        const std::string prefix=dot==std::string::npos?target:target.substr(0,dot);
+        cv::Mat overlay=sphere_benchmark::render(a,b,matches,mode==3?0:int(mode),true);
+        cv::imwrite(prefix+"-overlay.jpg",overlay);
+        cv::Mat diagnostics;
+        std::vector<cv::KeyPoint> keyA,keyB;
+        std::vector<cv::DMatch> links;
+        for(size_t i=0;i<matches.size();++i){
+            keyA.emplace_back(matches[i].a,4.f);
+            keyB.emplace_back(matches[i].b,4.f);
+            links.emplace_back(int(i),int(i),0.f);
+        }
+        cv::drawMatches(a,keyA,b,keyB,links,diagnostics,
+            cv::Scalar::all(-1),cv::Scalar::all(-1),std::vector<char>(),
+            cv::DrawMatchesFlags::NOT_DRAW_SINGLE_POINTS);
+        cv::imwrite(prefix+"-matches.jpg",diagnostics);
         return int(matches.size());
     }catch(const cv::Exception&){return -4;}
     catch(const std::exception&){return -5;}
