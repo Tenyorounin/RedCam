@@ -667,6 +667,108 @@ protected:
     }
 };
 
+
+namespace sphere_parallax {
+// Pairwise, held-out geometric diagnosis. A camera rotation moves all bearing
+// rays rigidly. Translation through a scene with varying depths produces
+// spatially inconsistent residuals that cannot be fixed by one rotation.
+// This module deliberately does NOT alter cameras or warp pixels.
+struct Sample {cv::Vec3d a,b;cv::Point2f pixel;int cell;};
+inline double angle(const cv::Vec3d& a,const cv::Vec3d& b){
+    return std::acos(std::clamp(a.dot(b),-1.,1.));
+}
+inline double median(std::vector<double> x){
+    if(x.empty())return 0.;
+    size_t m=x.size()/2;std::nth_element(x.begin(),x.begin()+m,x.end());
+    return x[m];
+}
+inline void diagnose(const std::vector<cv::detail::ImageFeatures>& features,
+                     const std::vector<cv::detail::MatchesInfo>& pairs,
+                     const std::vector<cv::detail::CameraParams>& cameras,
+                     const std::function<void(const std::string&)>& report){
+    const int n=int(cameras.size());
+    if(n<2||int(features.size())!=n||int(pairs.size())!=n*n)return;
+    int registration=0,parallax=0,uncertain=0,analyzed=0;
+    std::vector<std::pair<double,std::string>> ranked;
+    for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
+        const auto& match=pairs[i*n+j];
+        if(match.inliers_mask.size()!=match.matches.size()||match.num_inliers<24)continue;
+        const auto& ca=cameras[i],&cb=cameras[j];
+        if(ca.focal<=0||cb.focal<=0)continue;
+        cv::Mat ma,mb;ca.R.convertTo(ma,CV_64F);cb.R.convertTo(mb,CV_64F);
+        cv::Matx33d Ra(ma),Rb(mb);
+        std::vector<Sample> train,hold;
+        const auto& fa=features[i],&fb=features[j];
+        const double w=std::max(1,fa.img_size.width),h=std::max(1,fa.img_size.height);
+        for(size_t k=0;k<match.matches.size();++k){
+            if(!match.inliers_mask[k])continue;
+            const auto& m=match.matches[k];
+            if(m.queryIdx<0||m.trainIdx<0||m.queryIdx>=int(fa.keypoints.size())||m.trainIdx>=int(fb.keypoints.size()))continue;
+            cv::Point2f p=fa.keypoints[m.queryIdx].pt,q=fb.keypoints[m.trainIdx].pt;
+            cv::Vec3d a((p.x-ca.ppx)/ca.focal,(p.y-ca.ppy)/ca.focal,1.),
+                      b((q.x-cb.ppx)/cb.focal,(q.y-cb.ppy)/cb.focal,1.);
+            a=Ra*(a/cv::norm(a));b=Rb*(b/cv::norm(b));
+            int cell=std::clamp(int(p.x/w*4),0,3)+4*std::clamp(int(p.y/h*3),0,2);
+            Sample sample{a,b,p,cell};
+            // Deterministic spatially interleaved holdout, not a random seed.
+            if((k%5)==0)hold.push_back(sample);else train.push_back(sample);
+        }
+        if(train.size()<20||hold.size()<8)continue;
+        // Estimate the single rigid rotation which best explains all training
+        // rays (orthogonal Procrustes). This is a DIAGNOSTIC only.
+        cv::Mat H=cv::Mat::zeros(3,3,CV_64F);
+        for(const auto& p:train){
+            for(int y=0;y<3;++y)for(int x=0;x<3;++x)
+                H.at<double>(y,x)+=p.a[y]*p.b[x];
+        }
+        cv::SVD svd(H,cv::SVD::FULL_UV);
+        cv::Mat Q=svd.u*svd.vt;
+        if(cv::determinant(Q)<0){
+            cv::Mat U=svd.u.clone();U.col(2)*=-1;Q=U*svd.vt;
+        }
+        cv::Matx33d rotation(Q);
+        auto score=[&](const std::vector<Sample>& data,bool fitted){
+            std::vector<double> errors;errors.reserve(data.size());
+            for(const auto& p:data)errors.push_back(angle(p.a,fitted?rotation*p.b:p.b));
+            return median(std::move(errors));
+        };
+        double before=score(hold,false),after=score(hold,true);
+        std::array<std::vector<double>,12> cells;
+        for(const auto& p:hold)cells[p.cell].push_back(angle(p.a,rotation*p.b));
+        std::vector<double> medians;
+        for(const auto& c:cells)if(c.size()>=2)medians.push_back(median(c));
+        if(medians.size()<3)continue;
+        ++analyzed;
+        const double spatialSpread=*std::max_element(medians.begin(),medians.end())-
+                                   *std::min_element(medians.begin(),medians.end());
+        const double globalGain=before-after;
+        // Classify only when a meaningful signal survives held-out testing.
+        // Rotation-correctable errors have a coherent global rigid solution;
+        // depth-dependent parallax retains heterogeneous local residuals.
+        std::string kind="uncertain";
+        if(globalGain>.0026&&after<before*.70&&spatialSpread<.009){
+            kind="registration";++registration;
+        }else if(after>.0044&&spatialSpread>.006&&globalGain<spatialSpread*.75){
+            kind="parallax_candidate";++parallax;
+        }else ++uncertain;
+        double severity=after+spatialSpread;
+        ranked.push_back({severity,"pair="+std::to_string(i)+":"+std::to_string(j)+
+            " kind="+kind+" heldout="+std::to_string(hold.size())+
+            " rigidBeforeDeg="+std::to_string(before*180/CV_PI)+
+            " rigidAfterDeg="+std::to_string(after*180/CV_PI)+
+            " spatialSpreadDeg="+std::to_string(spatialSpread*180/CV_PI)});
+    }
+    std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+    report("ParallaxDiagnosis: analyzed="+std::to_string(analyzed)+
+        " rotationCandidates="+std::to_string(registration)+
+        " parallaxCandidates="+std::to_string(parallax)+
+        " uncertain="+std::to_string(uncertain)+
+        " (diagnostic only; no unvalidated local warps)");
+    for(size_t k=0;k<std::min<size_t>(ranked.size(),12);++k)
+        report("ParallaxDiagnosis: "+ranked[k].second);
+}
+}
+
 class ReportingBundleAdjuster : public cv::detail::BundleAdjusterRay {
     StageReporter report_;
     const std::vector<cv::Mat>& sourceImages_;
@@ -762,6 +864,10 @@ protected:
             try{sphere_line_registration::refine(sourceImages_,features,pairs,cameras,report_);}
             catch(const cv::Exception& e){report_(std::string("StructuralRegistration: OpenCV error, baseline retained: ")+e.what());}
             catch(const std::exception& e){report_(std::string("StructuralRegistration: error, baseline retained: ")+e.what());}
+        }
+        if(ok){
+            try{sphere_parallax::diagnose(features,pairs,cameras,report_);}
+            catch(const cv::Exception& e){report_(std::string("ParallaxDiagnosis: skipped: ")+e.what());}
         }
         report_("OpenCV: camera optimization complete");
         return ok;
