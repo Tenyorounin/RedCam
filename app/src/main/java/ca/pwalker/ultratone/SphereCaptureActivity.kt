@@ -147,9 +147,35 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
                     results.put(entry)
                 }
+                // Independent pairwise geometry experiments. Outputs are
+                // overlays, not full spherical panoramas.
+                val pairTests=listOf(
+                    "04-apap-moving-dlt" to 1,
+                    "05-regularized-elastic-baseline" to 2,
+                    "06-klt-line-tracking" to 3
+                )
+                for((name,mode) in pairTests){
+                    val entry=JSONObject().put("name",name).put("scope","pairwise diagnostic")
+                    val dir=File(root,name).apply{mkdirs()}
+                    val started=android.os.SystemClock.elapsedRealtime()
+                    val comparisons=org.json.JSONArray()
+                    for(i in 0 until minOf(frames.size-1,8)){
+                        val output=File(dir,"pair-${i+1}.jpg")
+                        val matched=SphereNative.benchmarkPair(frames[i].absolutePath,
+                            frames[i+1].absolutePath,output.absolutePath,mode)
+                        comparisons.put(JSONObject().put("pair",i).put("matches",matched)
+                            .put("status",if(matched>=12)"executed" else "failed"))
+                    }
+                    entry.put("status",if((0 until comparisons.length()).any{
+                        comparisons.getJSONObject(it).optString("status")=="executed"
+                    })"executed" else "failed")
+                    entry.put("pairs",comparisons)
+                    entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
+                    results.put(entry)
+                }
                 manifest.put("results",results)
                 manifest.put("notImplemented",org.json.JSONArray(listOf(
-                    "Hugin","APAP","Robust Elastic Warping","SOFIMA","UDIS++","KLT line matcher","global optical flow solver"
+                    "Hugin","original Robust Elastic Warping solver","SOFIMA","UDIS++","global optical flow solver"
                 )))
                 File(root,"manifest.json").writeText(manifest.toString(2))
                 val archive=File(cacheDir,"ultratone-benchmark-"+System.currentTimeMillis()+".zip")
