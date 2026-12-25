@@ -260,6 +260,11 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val output=File(work,"result.tmp")
                 SphereStitcher.stitch(work,output,options,applicationContext){msg->runOnUiThread{status.text=msg}}
                 val saved=publishSphere(output,"UltraTone-sphere-reprocessed-"+System.currentTimeMillis()+".jpg",work)
+                val rew=File(output.absolutePath+".rew.jpg")
+                if(rew.isFile){
+                    val rewSaved=publishSphere(rew,"UltraTone-Sphere-REW-"+System.currentTimeMillis()+".jpg",work)
+                    android.util.Log.i("UltraToneSphere","REW saved: "+rewSaved.location)
+                }
                 retained=true
                 val summary=openCvFrameSummary(work) ?: "Reprocessed ${frames.size} images"
                 runOnUiThread{status.text="$summary • ${saved.location} • More > Open last sphere"}
@@ -526,7 +531,12 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 var saved:PublishedSphere?=null
                 try {
                     SphereStitcher.stitch(directory,output,options,applicationContext){ msg -> runOnUiThread { status.text=msg } }
-                    saved=publishSphere(output,"UltraTone-"+directory.name+".jpg",directory)
+                    saved=publishSphere(output,"UltraTone-"+directory.name+"-Baseline.jpg",directory)
+                    val rew=File(output.absolutePath+".rew.jpg")
+                    if(rew.isFile){
+                        val rewSaved=publishSphere(rew,"UltraTone-"+directory.name+"-REW.jpg",directory)
+                        android.util.Log.i("UltraToneSphere","REW saved: "+rewSaved.location)
+                    }
                 } catch(e:Exception){stitchError=e.message ?: "Unknown stitching or saving error"}
                 finally { if(saved!=null)output.delete() }
                 val diagnostic=runCatching{exportSphereDiagnostics(directory)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
