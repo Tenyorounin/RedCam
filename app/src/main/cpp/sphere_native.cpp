@@ -1108,11 +1108,28 @@ static Matx33d minimalTurn(Vec3d a,Vec3d b){
 static void fitMesh(LocalMesh& mesh,const std::vector<MeshObservation>& obs,const LocalProjection& base,
                     const LocalProjection* guide,const LocalMesh* previous=nullptr){
     mesh.evidence=static_cast<int>(obs.size());
-    if(obs.size()<12)return;
+    if(obs.size()<18)return;
+    // Spatially stratified, deterministic independent validation. Held-out
+    // correspondences are never used to fit the mesh or ground-plane Jacobian.
+    // This prevents an attractive but incorrect local warp from validating
+    // against the very matches that created it.
+    std::vector<MeshObservation> training,validation;
+    training.reserve(obs.size());validation.reserve(obs.size()/4+1);
+    for(const auto& o:obs){
+        const int cx=std::clamp(int(o.q.x*8),0,7);
+        const int cy=std::clamp(int(o.q.y*8),0,7);
+        const int hx=std::clamp(int(o.p.x*8),0,7);
+        const int hy=std::clamp(int(o.p.y*8),0,7);
+        const unsigned key=unsigned(cx*71+cy*37+hx*19+hy*13+o.reference*11);
+        if(key%5==0)validation.push_back(o);else training.push_back(o);
+    }
+    if(training.size()<12||validation.size()<4)return;
     std::vector<double> errors;
-    for(const auto& o:obs)errors.push_back(cv::norm(o.p-o.q));
-    mesh.before=medianValue(errors);
-    const auto scaleConstraints=groundPerspective(obs,mesh.groundPlaneSupports);
+    for(const auto& o:validation)errors.push_back(cv::norm(o.p-o.q));
+    const double validationBefore=medianValue(errors);
+    for(const auto& o:training)errors.push_back(cv::norm(o.p-o.q));
+    mesh.before=validationBefore;
+    const auto scaleConstraints=groundPerspective(training,mesh.groundPlaneSupports);
     mesh.groundDifferentials=static_cast<int>(scaleConstraints.size());
     mesh.groundScaleBefore=groundScaleError(LocalMesh(),scaleConstraints);
     const double previousScale=previous?groundScaleError(*previous,scaleConstraints):mesh.groundScaleBefore;
@@ -1148,7 +1165,7 @@ static void fitMesh(LocalMesh& mesh,const std::vector<MeshObservation>& obs,cons
             if(x+1<LocalMesh::G)smooth(k+1);
             if(y+1<LocalMesh::G)smooth(k+LocalMesh::G);
         }
-        for(const auto& o:obs){
+        for(const auto& o:training){
             int ids[4];double w[4];trial.weights(o.q,ids,w);
             const double residual=pass?cv::norm(trial.source(o.q)-o.p):0;
             const double robust=residual>0.02?0.02/residual:1.0;
@@ -1172,9 +1189,26 @@ static void fitMesh(LocalMesh& mesh,const std::vector<MeshObservation>& obs,cons
         for(int k=0;k<LocalMesh::N;++k)trial.delta[k]=original[k]*scale;
         if(!trial.regular())continue;
         errors.clear();
-        for(const auto& o:obs)errors.push_back(cv::norm(trial.source(o.q)-o.p));
+        for(const auto& o:validation)errors.push_back(cv::norm(trial.source(o.q)-o.p));
         const double med=medianValue(errors);
-        if(med>std::max(0.006,mesh.before*1.02+0.002)||med>0.035)continue;
+        // The independent median must improve by at least 5%, unless the
+        // original residual is already below 0.15% of image dimensions.
+        if(med>=validationBefore*0.95 || med>0.035)continue;
+        // A median alone can hide a few badly damaged architectural edges.
+        // Guard the 80th percentile and the number of worsened held-out points.
+        std::vector<double> beforeErrors,afterErrors;
+        int damaged=0;
+        for(const auto& o:validation){
+            double old=cv::norm(o.p-o.q),now=cv::norm(trial.source(o.q)-o.p);
+            beforeErrors.push_back(old);afterErrors.push_back(now);
+            if(now>old+0.006 && now>old*1.25)++damaged;
+        }
+        auto percentile80=[](std::vector<double>& v){
+            const size_t k=std::min(v.size()-1,size_t(v.size()*0.8));
+            std::nth_element(v.begin(),v.begin()+k,v.end());return v[k];
+        };
+        if(damaged>int(validation.size()/8)||
+           percentile80(afterErrors)>std::max(0.007,percentile80(beforeErrors)*1.05))continue;
         trial.groundScaleAfter=groundScaleError(trial,scaleConstraints);
         // Do not trade worse tile size/angle for position alignment.
         if(previousScale>=0&&trial.groundScaleAfter>std::max(0.04,previousScale*1.05+0.005))continue;
