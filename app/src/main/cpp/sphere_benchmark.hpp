@@ -6,14 +6,20 @@ struct Match {cv::Point2f a,b;};
 inline std::vector<Match> correspondences(const cv::Mat& a,const cv::Mat& b,bool lineGuided){
     cv::Mat ga,gb;cv::cvtColor(a,ga,cv::COLOR_BGR2GRAY);cv::cvtColor(b,gb,cv::COLOR_BGR2GRAY);
     std::vector<cv::Point2f> pts;
+    std::vector<int> lineIds;
     if(lineGuided){
         auto detector=cv::createLineSegmentDetector(cv::LSD_REFINE_STD);
         std::vector<cv::Vec4f> lines;detector->detect(ga,lines);
+        int id=0;
         for(const auto& l:lines){
             cv::Point2f p(l[0],l[1]),q(l[2],l[3]);
             float length=cv::norm(q-p);
-            if(length<25)continue;
-            for(float t=.15f;t<.95f;t+=.17f)pts.push_back(p+(q-p)*t);
+            if(length<30)continue;
+            for(float t=.12f;t<.96f;t+=.12f){
+                pts.push_back(p+(q-p)*t);lineIds.push_back(id);
+            }
+            ++id;
+            if(pts.size()>=1800)break;
         }
     }else cv::goodFeaturesToTrack(ga,pts,1200,.008,8);
     if(pts.size()>2000)pts.resize(2000);
@@ -27,6 +33,32 @@ inline std::vector<Match> correspondences(const cv::Mat& a,const cv::Mat& b,bool
         if(ok[i]&&okBack[i]&&cv::norm(back[i]-pts[i])<1.5&&
            next[i].x>=0&&next[i].y>=0&&next[i].x<b.cols&&next[i].y<b.rows)
             matches.push_back({pts[i],next[i]});
+    if(lineGuided){
+        // Accept whole lines only when several tracked samples preserve
+        // their ordering and remain collinear in the destination.
+        std::map<int,std::vector<int>> grouped;
+        for(size_t i=0;i<pts.size();++i)if(ok[i]&&okBack[i]&&
+            cv::norm(back[i]-pts[i])<1.5f)grouped[lineIds[i]].push_back(int(i));
+        std::vector<Match> structural;
+        for(const auto& group:grouped){
+            const auto& ids=group.second;
+            if(ids.size()<4)continue;
+            const auto p0=next[ids.front()],p1=next[ids.back()];
+            const auto axis=p1-p0;float length=cv::norm(axis);
+            if(length<15)continue;
+            float maxDeviation=0;bool monotonic=true;float previous=-1e8f;
+            for(int idx:ids){
+                auto d=next[idx]-p0;
+                maxDeviation=std::max(maxDeviation,std::abs(d.x*axis.y-d.y*axis.x)/length);
+                float projection=d.dot(axis)/length;
+                if(projection+2<previous)monotonic=false;
+                previous=projection;
+            }
+            if(maxDeviation>2.5f||!monotonic)continue;
+            for(int idx:ids)structural.push_back({pts[idx],next[idx]});
+        }
+        matches.swap(structural);
+    }
     if(matches.size()<12)return {};
     std::vector<cv::Point2f> p,q;for(auto& m:matches){p.push_back(m.a);q.push_back(m.b);}
     cv::Mat inliers;cv::findHomography(q,p,cv::RANSAC,3,inliers);
