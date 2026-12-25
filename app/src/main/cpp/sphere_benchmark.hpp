@@ -155,11 +155,11 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
             if(std::abs(cv::determinant(candidate))>1e-7)transform=candidate;
 
         }
-        cv::Matx33d inverse(transform.inv());
+        cv::Mat inverse=transform.inv();
         for(int yy=region.y;yy<region.y+region.height;++yy){
             auto* dest=warped.ptr<cv::Vec3b>(yy);
             for(int xx=region.x;xx<region.x+region.width;++xx){
-                cv::Vec3d v=inverse*cv::Vec3d(xx,yy,1);
+                cv::Vec3d v(inverse.at<double>(0,0)*xx+inverse.at<double>(0,1)*yy+inverse.at<double>(0,2),inverse.at<double>(1,0)*xx+inverse.at<double>(1,1)*yy+inverse.at<double>(1,2),inverse.at<double>(2,0)*xx+inverse.at<double>(2,1)*yy+inverse.at<double>(2,2));
                 if(std::abs(v[2])<1e-8)continue;
                 double u0=v[0]/v[2],t0=v[1]/v[2];
                 if(elastic){auto d=elastic->displacement(xx,yy);u0+=d.x;t0+=d.y;}
