@@ -365,7 +365,6 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     result.gains=exposure(baseline);
     if(joint)joint_ground::pole_lines::balance(frames,result.gains);
     result.local=alignLocal(baseline,report);
-    if(useRew)applyRew(result.local,baseline,report);
     // Strong, localized parallax between middle views can pull a straight
     // facade into an S. Protect the full height of the affected column.
     // On the upper ring avoid spreading cap-only offsets down into beams.
@@ -406,6 +405,9 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         }
     }
     alignEdgeProfiles(baseline,result.local,report);
+    // REW runs after the legacy line/column geometry modifiers so they cannot
+    // overwrite its field before seam planning and final source sampling.
+    if(useRew)applyRew(result.local,baseline,report);
     const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // Retain the complete Build 221 geometry, even if subject detection
     // or the optional model is unavailable.
