@@ -82,6 +82,95 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private val importZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
         if(uri!=null && !active && !busy && !processing) reprocess(uri)
     }
+    private val benchmarkZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
+        if(uri!=null && !active && !busy && !processing) benchmarkSphere(uri)
+    }
+    // Run each available, genuinely distinct native pipeline in its own
+    // directory. This is a diagnostic benchmark, not a claim to execute
+    // Hugin, APAP, SOFIMA, REW or UDIS++ libraries.
+    private fun benchmarkSphere(uri:android.net.Uri){
+        processing=true
+        Thread {
+            val root=File(cacheDir,"sphere-benchmark-"+System.currentTimeMillis()).apply{mkdirs()}
+            val manifest=org.json.JSONObject().put("schema",1).put("kind","ultratone-native-ablation")
+            val results=org.json.JSONArray()
+            try {
+                val source=File(root,"source").apply{mkdirs()}
+                var bytes=0L;var count=0
+                java.util.zip.ZipInputStream(contentResolver.openInputStream(uri) ?: error("Cannot open dataset")).use { input ->
+                    while(true){
+                        val entry=input.nextEntry ?: break
+                        require(++count<=100){"Too many entries"}
+                        if(!entry.isDirectory && entry.name.matches(Regex("frame-[0-9]+\\.(jpg|json)"))){
+                            File(source,entry.name).outputStream().use{out->
+                                val buffer=ByteArray(65536)
+                                while(true){
+                                    val n=input.read(buffer)
+                                    if(n<0)break
+                                    bytes+=n
+                                    require(bytes<=600_000_000L){"Dataset too large"}
+                                    out.write(buffer,0,n)
+                                }
+                            }
+                        }
+                        input.closeEntry()
+                    }
+                }
+                val frames=source.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.name} ?: emptyList()
+                require(frames.size>=2){"No usable JPEG frames"}
+                manifest.put("frames",frames.size)
+                val variants=listOf(
+                    Triple("01-current",true,true),
+                    Triple("02-no-joint-surfaces",true,false),
+                    Triple("03-ungrouped-no-joint",false,false)
+                )
+                for((name,grouped,joint) in variants){
+                    val entry=JSONObject().put("name",name).put("grouped",grouped).put("jointSurfaces",joint)
+                    val dir=File(root,name).apply{mkdirs()}
+                    frames.forEach{file->file.copyTo(File(dir,file.name),overwrite=true)}
+                    source.listFiles()?.filter{it.extension=="json"}?.forEach{file->file.copyTo(File(dir,file.name),overwrite=true)}
+                    val out=File(dir,"result.jpg")
+                    val started=android.os.SystemClock.elapsedRealtime()
+                    try{
+                        runOnUiThread{status.text="Benchmark: $name"}
+                        SphereStitcher.stitch(dir,out,SphereStitcher.Options(openCvOnly=true,fastPreview=true,
+                            diagnostics=true,groupedOpenCv=grouped,jointSurfaceOpenCv=joint,
+                            aiSurfaceOpenCv=false,aiGapCleanup=false),applicationContext){message->
+                                runOnUiThread{status.text="$name: $message"}
+                            }
+                        entry.put("status","executed").put("resultBytes",out.length())
+                    }catch(e:Exception){
+                        entry.put("status","failed").put("error",e.message?:e.javaClass.simpleName)
+                    }catch(e:OutOfMemoryError){
+                        entry.put("status","failed").put("error","Out of memory")
+                    }
+                    entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
+                    results.put(entry)
+                }
+                manifest.put("results",results)
+                manifest.put("notImplemented",org.json.JSONArray(listOf(
+                    "Hugin","APAP","Robust Elastic Warping","SOFIMA","UDIS++","KLT line matcher","global optical flow solver"
+                )))
+                File(root,"manifest.json").writeText(manifest.toString(2))
+                val archive=File(cacheDir,"ultratone-benchmark-"+System.currentTimeMillis()+".zip")
+                java.util.zip.ZipOutputStream(archive.outputStream()).use{zip->
+                    root.walkTopDown().filter{it.isFile && !it.name.matches(Regex("frame-[0-9]+\\.(jpg|json)"))}
+                        .forEach{file->
+                            zip.putNextEntry(java.util.zip.ZipEntry(file.relativeTo(root).invariantSeparatorsPath))
+                            file.inputStream().use{it.copyTo(zip)}
+                            zip.closeEntry()
+                        }
+                }
+                saveDataset(archive)
+                runOnUiThread{status.text="Benchmark ZIP saved: ${archive.name}"}
+            }catch(e:Exception){
+                runOnUiThread{status.text="Benchmark failed: "+(e.message?:e.javaClass.simpleName)}
+            }finally{
+                root.deleteRecursively()
+                runOnUiThread{processing=false}
+            }
+        }.start()
+    }
     private val recoverZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
         if(uri!=null && !active && !busy && !processing) recoverSphere(uri)
     }
@@ -237,12 +326,13 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         button("Undo") { if (!busy && !processing && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); tileRotations.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
         button("Finish") { if (!busy && !processing) { active=false; assist.visibility=View.GONE; exportDataset() } }
         button("DEV") { if(!active && !busy && !processing) devPanel() }
-        button("More") { if(!active && !busy && !processing) android.app.AlertDialog.Builder(this).setItems(arrayOf("Reprocess ZIP","Open last sphere","Recover sphere from diagnostics ZIP","Share dataset","Choose folder")){_,i->when(i){
+        button("More") { if(!active && !busy && !processing) android.app.AlertDialog.Builder(this).setItems(arrayOf("Reprocess ZIP","Open last sphere","Recover sphere from diagnostics ZIP","Share dataset","Choose folder","Benchmark dataset ZIP")){_,i->when(i){
             0->importZip.launch(arrayOf("application/zip","application/octet-stream"))
             1->openLastSphere()
             2->recoverZip.launch(arrayOf("application/zip","application/octet-stream"))
             3->lastZip?.let{shareDataset(it)}
             4->chooseDocuments.launch(android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments"))
+            5->benchmarkZip.launch(arrayOf("application/zip","application/octet-stream"))
         }}.show() }
         button("Back") { if (!busy && !processing) finish() }
         controls.addView(buttons)
