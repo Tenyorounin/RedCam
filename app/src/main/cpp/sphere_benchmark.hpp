@@ -35,6 +35,91 @@ inline std::vector<Match> correspondences(const cv::Mat& a,const cv::Mat& b,bool
     for(int i=0;i<inliers.rows;++i)if(inliers.at<uchar>(i))verified.push_back(matches[i]);
     return verified;
 }
+// Robust Elastic Warping: thin-plate spline fitted to the residuals of a
+// global projective transform, iteratively removing high-influence matches.
+// Follows the published REW formulation and the independently available
+// Python reference's TPS kernel, regularization and 3-sigma weight rejection.
+struct ElasticTPS {
+    cv::Mat coefficients;
+    std::vector<cv::Point2d> centers;
+    double lambda=0,falloff=1;
+    cv::Rect2d support;
+    static double kernel(double r2){return r2<1e-8?0:.5*r2*std::log(r2);}
+    cv::Point2d displacement(double x,double y)const{
+        double dx=coefficients.at<double>(int(centers.size()),0)*x+
+                  coefficients.at<double>(int(centers.size())+1,0)*y+
+                  coefficients.at<double>(int(centers.size())+2,0);
+        double dy=coefficients.at<double>(int(centers.size()),1)*x+
+                  coefficients.at<double>(int(centers.size())+1,1)*y+
+                  coefficients.at<double>(int(centers.size())+2,1);
+        for(size_t i=0;i<centers.size();++i){
+            const double u=x-centers[i].x,v=y-centers[i].y;
+            const double k=kernel(u*u+v*v);
+            dx+=coefficients.at<double>(int(i),0)*k;
+            dy+=coefficients.at<double>(int(i),1)*k;
+        }
+        const double distance=std::max({0.,support.x-x,x-(support.x+support.width),
+            support.y-y,y-(support.y+support.height)});
+        const double eta=std::clamp(1.-distance/falloff,0.,1.);
+        return {dx*eta,dy*eta};
+    }
+};
+inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H){
+    std::vector<cv::Point2d> centers,residuals;
+    std::vector<cv::Point2f> q,pred;
+    for(const auto& m:matches)q.push_back(m.a);
+    cv::perspectiveTransform(q,pred,H);
+    // Unique rounded source/target points prevent singular TPS systems.
+    std::set<std::array<int,4>> seen;
+    for(size_t i=0;i<matches.size();++i){
+        const auto& m=matches[i];
+        std::array<int,4> key{int(std::round(pred[i].x)),int(std::round(pred[i].y)),
+                              int(std::round(m.b.x)),int(std::round(m.b.y))};
+        if(!seen.insert(key).second)continue;
+        centers.emplace_back(pred[i]);residuals.emplace_back(cv::Point2d(m.b-pred[i]));
+        if(centers.size()==240)break;
+    }
+    if(centers.size()<8)throw std::runtime_error("Insufficient TPS control points");
+    double xmin=1e10,ymin=1e10,xmax=-1e10,ymax=-1e10,maxBias=0;
+    for(size_t i=0;i<centers.size();++i){
+        xmin=std::min(xmin,centers[i].x);xmax=std::max(xmax,centers[i].x);
+        ymin=std::min(ymin,centers[i].y);ymax=std::max(ymax,centers[i].y);
+        maxBias=std::max(maxBias,std::max(std::abs(residuals[i].x),std::abs(residuals[i].y)));
+    }
+    ElasticTPS model;model.lambda=.001*640.*640.;
+    model.support=cv::Rect2d(xmin,ymin,xmax-xmin,ymax-ymin);
+    model.falloff=std::max(1.,5.*maxBias);
+    // REW's Bayesian refinement removes correspondences whose TPS radial
+    // weights are more than three standard deviations from the mean.
+    for(int iteration=0;iteration<10;++iteration){
+        const int n=int(centers.size());
+        cv::Mat A=cv::Mat::zeros(n+3,n+3,CV_64F),rhs=cv::Mat::zeros(n+3,2,CV_64F);
+        for(int i=0;i<n;++i){
+            for(int j=0;j<n;++j){
+                double dx=centers[i].x-centers[j].x,dy=centers[i].y-centers[j].y;
+                A.at<double>(i,j)=i==j?model.lambda*8.*CV_PI:ElasticTPS::kernel(dx*dx+dy*dy);
+            }
+            A.at<double>(i,n)=A.at<double>(n,i)=centers[i].x;
+            A.at<double>(i,n+1)=A.at<double>(n+1,i)=centers[i].y;
+            A.at<double>(i,n+2)=A.at<double>(n+2,i)=1.;
+            rhs.at<double>(i,0)=residuals[i].x;rhs.at<double>(i,1)=residuals[i].y;
+        }
+        cv::Mat weights;
+        if(!cv::solve(A,rhs,weights,cv::DECOMP_SVD))throw std::runtime_error("TPS solve failed");
+        model.coefficients=weights;model.centers=centers;
+        if(n<12)break;
+        cv::Scalar mean,stddev;cv::meanStdDev(weights.rowRange(0,n),mean,stddev);
+        std::vector<cv::Point2d> keepCenters,keepResiduals;
+        for(int i=0;i<n;++i){
+            if(std::abs(weights.at<double>(i,0)-mean[0])>3.*std::max(1e-10,stddev[0])||
+               std::abs(weights.at<double>(i,1)-mean[1])>3.*std::max(1e-10,stddev[1]))continue;
+            keepCenters.push_back(centers[i]);keepResiduals.push_back(residuals[i]);
+        }
+        if(keepCenters.size()==centers.size()||keepCenters.size()<8)break;
+        centers.swap(keepCenters);residuals.swap(keepResiduals);
+    }
+    return model;
+}
 inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>& matches,int mode){
     if(matches.size()<12)throw std::runtime_error("Insufficient verified correspondences");
     std::vector<cv::Point2f> p,q;for(auto& m:matches){p.push_back(m.a);q.push_back(m.b);}
@@ -43,6 +128,8 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
     H.convertTo(H,CV_64F);
     cv::Mat warped(a.size(),CV_8UC3,cv::Scalar(0,0,0));
     const int tile=24;
+    std::unique_ptr<ElasticTPS> elastic;
+    if(mode==2)elastic.reset(new ElasticTPS(fitElastic(matches,H)));
     for(int y=0;y<a.rows;y+=tile)for(int x=0;x<a.cols;x+=tile){
         cv::Rect region(x,y,std::min(tile,a.cols-x),std::min(tile,a.rows-y));
         cv::Mat transform=H;
@@ -66,19 +153,7 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
             cv::Mat N=(cv::Mat_<double>(3,3)<<sx,0,-1,0,sy,-1,0,0,1);
             cv::Mat candidate=N.inv()*h*N;
             if(std::abs(cv::determinant(candidate))>1e-7)transform=candidate;
-        }else if(mode==2){
-            // Elastic local translation, regularized toward the global warp.
-            // This is a REW-inspired baseline, NOT the original REW solver.
-            cv::Point2d delta(0,0);double weight=0;
-            for(const auto& m:matches){
-                std::vector<cv::Point2f> src{m.b},dst;cv::perspectiveTransform(src,dst,H);
-                double dx=m.a.x-(x+region.width*.5),dy=m.a.y-(y+region.height*.5);
-                double w=std::exp(-(dx*dx+dy*dy)/(2.*110.*110.));
-                delta+=cv::Point2d(m.a-dst[0])*w;weight+=w;
-            }
-            delta*=1./(weight+8.); // Regularization limits local distortion.
-            transform=H.clone();transform.at<double>(0,2)+=delta.x;
-            transform.at<double>(1,2)+=delta.y;
+
         }
         cv::Matx33d inverse(transform.inv());
         for(int yy=region.y;yy<region.y+region.height;++yy){
@@ -86,7 +161,9 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
             for(int xx=region.x;xx<region.x+region.width;++xx){
                 cv::Vec3d v=inverse*cv::Vec3d(xx,yy,1);
                 if(std::abs(v[2])<1e-8)continue;
-                int u=int(std::round(v[0]/v[2])),t=int(std::round(v[1]/v[2]));
+                double u0=v[0]/v[2],t0=v[1]/v[2];
+                if(elastic){auto d=elastic->displacement(xx,yy);u0+=d.x;t0+=d.y;}
+                int u=int(std::round(u0)),t=int(std::round(t0));
                 if(u>=0&&t>=0&&u<b.cols&&t<b.rows)dest[xx]=b.at<cv::Vec3b>(t,u);
             }
         }
