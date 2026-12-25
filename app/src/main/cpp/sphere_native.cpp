@@ -1992,6 +1992,44 @@ extern "C" JNIEXPORT jint JNICALL Java_ca_pwalker_ultratone_SphereNative_benchma
         cv::resize(a,a,cv::Size(),scale,scale);
         cv::resize(b,b,a.size());
         auto matches=sphere_benchmark::correspondences(a,b,mode==3);
+        if(mode==3&&matches.size()<12){
+            // Wide-angle ring neighbors can exceed LK's convergence basin.
+            // Seed pyramidal KLT with descriptor-discovered displacement,
+            // then verify the forward/backward optical-flow tracks.
+            auto seeds=sphere_benchmark::descriptorMatches(a,b);
+            if(seeds.size()>=12){
+                cv::Mat ga,gb;
+                cv::cvtColor(a,ga,cv::COLOR_BGR2GRAY);
+                cv::cvtColor(b,gb,cv::COLOR_BGR2GRAY);
+                std::vector<cv::Point2f> first,second,back;
+                for(const auto& m:seeds){first.push_back(m.a);second.push_back(m.b);}
+                std::vector<uchar> ok,reverseOk;
+                std::vector<float> error,reverseError;
+                cv::calcOpticalFlowPyrLK(ga,gb,first,second,ok,error,
+                    cv::Size(31,31),4,
+                    cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,40,.01),
+                    cv::OPTFLOW_USE_INITIAL_FLOW);
+                cv::calcOpticalFlowPyrLK(gb,ga,second,back,reverseOk,reverseError,
+                    cv::Size(31,31),4);
+                std::vector<sphere_benchmark::Match> tracked;
+                for(size_t i=0;i<first.size();++i)
+                    if(ok[i]&&reverseOk[i]&&cv::norm(first[i]-back[i])<2.0f&&
+                       second[i].x>=0&&second[i].y>=0&&
+                       second[i].x<b.cols&&second[i].y<b.rows)
+                        tracked.push_back({first[i],second[i]});
+                if(tracked.size()>=12){
+                    std::vector<cv::Point2f> p,q;
+                    for(const auto& m:tracked){p.push_back(m.a);q.push_back(m.b);}
+                    cv::Mat mask;
+                    cv::findHomography(q,p,cv::RANSAC,3.,mask,2000,.995);
+                    if(!mask.empty()){
+                        matches.clear();
+                        for(int i=0;i<mask.rows;++i)
+                            if(mask.at<uchar>(i))matches.push_back(tracked[i]);
+                    }
+                }
+            }
+        }
         if(mode!=3&&matches.size()<12)
             matches=sphere_benchmark::descriptorMatches(a,b);
         if(matches.size()<12)return -2;
