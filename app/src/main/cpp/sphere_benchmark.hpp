@@ -57,6 +57,49 @@ inline std::vector<Match> correspondences(const cv::Mat& a,const cv::Mat& b,bool
             if(maxDeviation>2.5f||!monotonic)continue;
             for(int idx:ids)structural.push_back({pts[idx],next[idx]});
         }
+        // Independently detect target-image segments and require each
+        // tracked source line to correspond to a plausible target line.
+        // Unique target assignments suppress repeated-beam ambiguity.
+        auto targetDetector=cv::createLineSegmentDetector(cv::LSD_REFINE_STD);
+        std::vector<cv::Vec4f> targetLines;targetDetector->detect(gb,targetLines);
+        struct Candidate{int source,target;double cost;};
+        std::vector<Candidate> candidates;
+        for(const auto& group:grouped){
+            const auto& ids=group.second;
+            if(ids.size()<4)continue;
+            const cv::Point2f start=next[ids.front()],end=next[ids.back()];
+            const cv::Point2f axis=end-start;
+            const double length=cv::norm(axis);
+            if(length<15)continue;
+            const cv::Point2f mid=(start+end)*.5f;
+            for(size_t j=0;j<targetLines.size();++j){
+                const auto& line=targetLines[j];
+                cv::Point2f p(line[0],line[1]),q(line[2],line[3]),d=q-p;
+                double len=cv::norm(d);
+                if(len<20)continue;
+                double cosine=std::abs(axis.dot(d)/(length*len));
+                if(cosine<.97)continue;
+                double perpendicular=std::abs((mid-p).x*d.y-(mid-p).y*d.x)/len;
+                if(perpendicular>4.)continue;
+                double along=(mid-p).dot(d)/(len*len);
+                if(along<-.2||along>1.2)continue;
+                candidates.push_back({group.first,int(j),perpendicular+8.*(1.-cosine)});
+            }
+        }
+        std::sort(candidates.begin(),candidates.end(),
+                  [](const Candidate& a,const Candidate& b){return a.cost<b.cost;});
+        std::set<int> usedSources,usedTargets;
+        std::set<int> acceptedLines;
+        for(const auto& c:candidates)
+            if(usedSources.insert(c.source).second){
+                if(usedTargets.insert(c.target).second)acceptedLines.insert(c.source);
+                else usedSources.erase(c.source);
+            }
+        structural.clear();
+        for(const auto& group:grouped){
+            if(!acceptedLines.count(group.first)||group.second.size()<4)continue;
+            for(int idx:group.second)structural.push_back({pts[idx],next[idx]});
+        }
         matches.swap(structural);
     }
     if(matches.size()<12)return {};
