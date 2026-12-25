@@ -80,7 +80,7 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
             transform=H.clone();transform.at<double>(0,2)+=delta.x;
             transform.at<double>(1,2)+=delta.y;
         }
-        cv::Mat inverse=transform.inv();
+        cv::Matx33d inverse(transform.inv());
         for(int yy=region.y;yy<region.y+region.height;++yy){
             auto* dest=warped.ptr<cv::Vec3b>(yy);
             for(int xx=region.x;xx<region.x+region.width;++xx){
