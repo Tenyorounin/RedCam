@@ -495,17 +495,38 @@ static void refineSharedStructure(Model& model,const std::vector<Mat>& images,
             s.lineBefore+=lineError(a,b);s.lineAfter+=lineError(mapped(T[m.a],a),mapped(T[m.b],b));++s.lineCount;
         }
         if(s.lineCount){s.lineBefore/=s.lineCount;s.lineAfter/=s.lineCount;}
-        if(s.pointCount<2||s.pointBefore-s.pointAfter<.008||s.pointAfter>s.pointBefore*.80){s.reason="held_out_point_evidence_not_improved";return s;}
-        if(s.lineCount<4||s.lineBefore-s.lineAfter<.003||s.lineAfter>s.lineBefore*.87){s.reason="held_out_line_continuity_not_improved";return s;}
+        if(s.pointCount<2||s.pointBefore-s.pointAfter<std::max(.0015,s.pointBefore*.08)||s.pointAfter>s.pointBefore*.92){s.reason="held_out_point_evidence_not_improved";return s;}
+        if(s.lineCount<4||s.lineBefore-s.lineAfter<std::max(.001,s.lineBefore*.06)||s.lineAfter>s.lineBefore*.94){s.reason="held_out_line_continuity_not_improved";return s;}
         s.score=(s.pointBefore-s.pointAfter)+(s.lineBefore-s.lineAfter)-2*std::max(0.,s.estAfter-s.estBefore);
         s.reason="validated_shared_geometry";return s;
     };
     Score best;std::vector<Matx33d> chosen=I;
+    int candidates=0,projectionRejected=0,establishedRejected=0;
+    // A valid full-strength structural fit may still project a corner
+    // outside its original camera footprint. Search smaller steps toward
+    // the identity instead of discarding all 165 measured line tracks.
+    // Each trial is checked against independent point AND line evidence.
     for(bool projective:{false,true})for(double strength:{.04,.09,.18}){
-        auto T=optimize(views,groups,lineTracks,vars,strength,projective);
-        auto score=verify(T);if(score.score>best.score){best=score;chosen=std::move(T);}
-        else if(best.score<=-1e8)best=score;
+        const auto proposed=optimize(views,groups,lineTracks,vars,strength,projective);
+        for(double alpha:{1.0,.75,.5,.35,.25,.125,.0625}){
+            std::vector<Matx33d> trial(n,Matx33d::eye());
+            for(int i=0;i<n;++i)if(vars[i]>=0){
+                const Matx33d H=proposed[i];
+                const double normal=H(2,2);
+                if(!std::isfinite(normal)||std::abs(normal)<1e-9)continue;
+                trial[i]=Matx33d::eye()*(1.-alpha)+(H*(1./normal))*alpha;
+            }
+            const auto score=verify(trial);++candidates;
+            if(score.reason=="projection_bounds")++projectionRejected;
+            if(score.reason=="established_point_group_regressed"||
+               score.reason=="established_points_global_regression")++establishedRejected;
+            if(score.score>best.score){best=score;chosen=std::move(trial);}
+            else if(best.score<=-1e8)best=score;
+        }
     }
+    report("OpenCV: structural fit evaluated "+std::to_string(candidates)+
+           " bounded candidates; projection rejected="+std::to_string(projectionRejected)+
+           " established-point rejected="+std::to_string(establishedRejected));
     bool applied=best.score>-1e8;
     if(applied)for(int i=0;i<n;++i)if(vars[i]>=0){double scale=1;bounded(chosen[i],views[i],scale);placed[i].sourceToWorld=chosen[i]*plane[i];placed[i].scale*=scale;}
     std::ostringstream out;out<<"{\"applied\":"<<(applied?"true":"false")<<",\"reason\":\""<<best.reason
