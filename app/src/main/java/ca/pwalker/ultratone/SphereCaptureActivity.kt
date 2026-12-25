@@ -150,15 +150,35 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     val started=android.os.SystemClock.elapsedRealtime()
                     val comparisons=org.json.JSONArray()
                     runOnUiThread{status.text="Benchmark: $name"}
-                    for(i in 0 until minOf(frames.size-1,8)){
-                        runOnUiThread{status.text="$name: pair ${i+1} of ${minOf(frames.size-1,8)}"}
-                        val output=File(dir,"pair-${i+1}.jpg")
-                        val matched=SphereNative.benchmarkPair(frames[i].absolutePath,
-                            frames[i+1].absolutePath,output.absolutePath,mode)
-                        val comparison=JSONObject().put("pair",i).put("matches",matched)
+                    // Capture targets: bottom pole 0, lower 1..8,
+                    // horizon 9..18, upper 19..26, top pole 27.
+                    // Choose neighbors in each ring, including wraparound.
+                    val rings=listOf(Triple("lower",1,8),Triple("middle",9,18),Triple("upper",19,26))
+                    val selected=mutableListOf<Triple<String,Int,Int>>()
+                    if(frames.size==28){
+                        for((ring,first,last) in rings)
+                            for(i in first..last)
+                                selected.add(Triple(ring,i,if(i==last)first else i+1))
+                        // At matching azimuths, compare adjacent elevation rings.
+                        for(i in 0 until 8){
+                            selected.add(Triple("lower-middle",1+i,9+((i*10+4)/8)%10))
+                            selected.add(Triple("middle-upper",9+((i*10+4)/8)%10,19+i))
+                        }
+                    }else{
+                        for(i in 0 until minOf(frames.size-1,8))
+                            selected.add(Triple("sequential",i,i+1))
+                    }
+                    for((index,pair) in selected.withIndex()){
+                        val (ring,first,second)=pair
+                        runOnUiThread{status.text="$name: $ring ${index+1}/${selected.size}"}
+                        val output=File(dir,"$ring-$first-$second.jpg")
+                        val matched=SphereNative.benchmarkPair(frames[first].absolutePath,
+                            frames[second].absolutePath,output.absolutePath,mode)
+                        val comparison=JSONObject().put("ring",ring).put("first",first)
+                            .put("second",second).put("matches",matched)
                             .put("status",if(matched>=12&&output.isFile)"executed" else "failed")
                         if(matched>=12&&output.isFile){
-                            val galleryName="UltraTone-$name-pair-${i+1}-${System.currentTimeMillis()}.jpg"
+                            val galleryName="UltraTone-$name-$ring-$first-$second-${System.currentTimeMillis()}.jpg"
                             try{
                                 val saved=saveBenchmarkImage(output,galleryName)
                                 comparison.put("galleryName",galleryName).put("galleryUri",saved.toString())
