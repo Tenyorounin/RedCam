@@ -134,7 +134,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                         input.closeEntry()
                     }
                 }
-                val frames=source.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.name} ?: emptyList()
+                val frames=source.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.nameWithoutExtension.substringAfter("frame-").toIntOrNull() ?: Int.MAX_VALUE} ?: emptyList()
                 require(frames.size>=2){"No usable JPEG frames"}
                 manifest.put("frames",frames.size)
                 // Independent pairwise geometry experiments. Outputs are
