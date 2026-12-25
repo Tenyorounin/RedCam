@@ -205,6 +205,29 @@ object SphereStitcher {
                     val accepted=candidates.filterIndexed{i,_->(shifts[i]-center).norm()<0.12}
                     if(accepted.size>=10&&accepted.size*2>=candidates.size){tracks.addAll(accepted);pairSupport[a][b]=accepted.size;pairSupport[b][a]=accepted.size}
                 }
+                // Evaluate the independent rotation graph against the same feature tracks.
+                // Diagnostic-only until held-out datasets confirm a reliable improvement.
+                // Production geometry and frame metadata remain unchanged.
+                runCatching {
+                    val matches = tracks.mapNotNull { track ->
+                        if (track.observations.size != 2) null else {
+                            val a = track.observations[0]
+                            val b = track.observations[1]
+                            SphereRotationGraph.Match(
+                                a.camera, b.camera,
+                                SphereRotationGraph.V(a.ray.x, a.ray.y, a.ray.z),
+                                SphereRotationGraph.V(b.ray.x, b.ray.y, b.ray.z)
+                            )
+                        }
+                    }
+                    val result = SphereRotationGraph.refine(files.size, matches)
+                    android.util.Log.i("UltraToneSphere",
+                        "RotationGraph diagnostic: matches=${result.matchCount} " +
+                        "initialDeg=${result.initialRmsDegrees} " +
+                        "finalDeg=${result.finalRmsDegrees} accepted=${result.accepted}")
+                }.onFailure {
+                    android.util.Log.w("UltraToneSphere", "RotationGraph diagnostic failed", it)
+                }
                 require(tracks.size>=60){"Insufficient 3D correspondences"}
                 val solved=SphereGeometry.solve(files.size,tracks)
                 val baseline=sqrt(tracks.map{val o=it.observations;(o[0].ray-o[1].ray).norm().pow(2)/4}.average())
