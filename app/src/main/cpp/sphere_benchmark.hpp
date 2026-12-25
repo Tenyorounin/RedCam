@@ -162,42 +162,64 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
     const int tile=24;
     std::unique_ptr<ElasticTPS> elastic;
     if(mode==2)elastic.reset(new ElasticTPS(fitElastic(matches,H)));
-    for(int y=0;y<a.rows;y+=tile)for(int x=0;x<a.cols;x+=tile){
-        cv::Rect region(x,y,std::min(tile,a.cols-x),std::min(tile,a.rows-y));
-        cv::Mat transform=H;
-        if(mode==1){
-            // APAP moving-DLT: Gaussian weighted normalized DLT in each cell.
-            // Homogeneous point coordinates are normalized to image dimensions.
+    // APAP: estimate a moving DLT at every mesh vertex, then interpolate
+    // source coordinates continuously inside each cell. No tile seams.
+    const int cols=(a.cols+tile-1)/tile+1,rows=(a.rows+tile-1)/tile+1;
+    std::vector<cv::Point2d> apap;
+    if(mode==1){
+        apap.resize(size_t(cols)*rows);
+        const double sx=2./a.cols,sy=2./a.rows;
+        const cv::Mat N=(cv::Mat_<double>(3,3)<<sx,0,-1,0,sy,-1,0,0,1);
+        for(int j=0;j<rows;++j)for(int i=0;i<cols;++i){
+            const double x=std::min(i*tile,a.cols-1),y=std::min(j*tile,a.rows-1);
             cv::Mat A(int(matches.size())*2,9,CV_64F,cv::Scalar(0));
-            const double sx=2./a.cols,sy=2./a.rows;
-            for(size_t i=0;i<matches.size();++i){
-                double u=matches[i].b.x*sx-1,v=matches[i].b.y*sy-1;
-                double X=matches[i].a.x*sx-1,Y=matches[i].a.y*sy-1;
-                double dx=matches[i].a.x-(x+region.width*.5);
-                double dy=matches[i].a.y-(y+region.height*.5);
-                double w=std::sqrt(std::max(.02,std::exp(-(dx*dx+dy*dy)/(2.*180.*180.))));
-                double* r=A.ptr<double>(int(i)*2);double* s=A.ptr<double>(int(i)*2+1);
-                r[0]=-u*w;r[1]=-v*w;r[2]=-w;r[6]=X*u*w;r[7]=X*v*w;r[8]=X*w;
-                s[3]=-u*w;s[4]=-v*w;s[5]=-w;s[6]=Y*u*w;s[7]=Y*v*w;s[8]=Y*w;
+            for(size_t k=0;k<matches.size();++k){
+                const double u=matches[k].b.x*sx-1,v=matches[k].b.y*sy-1;
+                const double X=matches[k].a.x*sx-1,Y=matches[k].a.y*sy-1;
+                const double dx=matches[k].a.x-x,dy=matches[k].a.y-y;
+                const double w=std::sqrt(std::max(.02,std::exp(-(dx*dx+dy*dy)/(2.*180.*180.))));
+                double* h=A.ptr<double>(int(k)*2);double* g=A.ptr<double>(int(k)*2+1);
+                h[0]=-u*w;h[1]=-v*w;h[2]=-w;h[6]=X*u*w;h[7]=X*v*w;h[8]=X*w;
+                g[3]=-u*w;g[4]=-v*w;g[5]=-w;g[6]=Y*u*w;g[7]=Y*v*w;g[8]=Y*w;
             }
             cv::SVD svd(A,cv::SVD::FULL_UV);
             cv::Mat h=svd.vt.row(8).reshape(1,3).clone();
-            cv::Mat N=(cv::Mat_<double>(3,3)<<sx,0,-1,0,sy,-1,0,0,1);
-            cv::Mat candidate=N.inv()*h*N;
-            if(std::abs(cv::determinant(candidate))>1e-7)transform=candidate;
-
+            cv::Mat T=N.inv()*h*N;
+            if(!cv::checkRange(T)||std::abs(cv::determinant(T))<1e-9)T=H;
+            cv::Mat inv=T.inv();
+            const double z=inv.at<double>(2,0)*x+inv.at<double>(2,1)*y+inv.at<double>(2,2);
+            cv::Point2d point(-1,-1);
+            if(std::abs(z)>1e-8)point={
+                (inv.at<double>(0,0)*x+inv.at<double>(0,1)*y+inv.at<double>(0,2))/z,
+                (inv.at<double>(1,0)*x+inv.at<double>(1,1)*y+inv.at<double>(1,2))/z};
+            apap[size_t(j)*cols+i]=point;
         }
-        cv::Mat inverse=transform.inv();
-        for(int yy=region.y;yy<region.y+region.height;++yy){
-            auto* dest=warped.ptr<cv::Vec3b>(yy);
-            for(int xx=region.x;xx<region.x+region.width;++xx){
-                cv::Vec3d v(inverse.at<double>(0,0)*xx+inverse.at<double>(0,1)*yy+inverse.at<double>(0,2),inverse.at<double>(1,0)*xx+inverse.at<double>(1,1)*yy+inverse.at<double>(1,2),inverse.at<double>(2,0)*xx+inverse.at<double>(2,1)*yy+inverse.at<double>(2,2));
-                if(std::abs(v[2])<1e-8)continue;
-                double u0=v[0]/v[2],t0=v[1]/v[2];
-                if(elastic){auto d=elastic->displacement(xx,yy);u0+=d.x;t0+=d.y;}
-                int u=int(std::round(u0)),t=int(std::round(t0));
-                if(u>=0&&t>=0&&u<b.cols&&t<b.rows)dest[xx]=b.at<cv::Vec3b>(t,u);
+    }
+    cv::Mat globalInverse=H.inv();
+    for(int y=0;y<a.rows;++y){
+        auto* dest=warped.ptr<cv::Vec3b>(y);
+        for(int x=0;x<a.cols;++x){
+            double u0=0,t0=0;
+            if(mode==1){
+                int ix=std::min(x/tile,cols-2),iy=std::min(y/tile,rows-2);
+                double fx=double(x-ix*tile)/tile,fy=double(y-iy*tile)/tile;
+                auto p00=apap[size_t(iy)*cols+ix],p10=apap[size_t(iy)*cols+ix+1];
+                auto p01=apap[size_t(iy+1)*cols+ix],p11=apap[size_t(iy+1)*cols+ix+1];
+                auto p=p00*((1-fx)*(1-fy))+p10*(fx*(1-fy))+
+                       p01*((1-fx)*fy)+p11*(fx*fy);
+                u0=p.x;t0=p.y;
+            }else{
+                const double z=globalInverse.at<double>(2,0)*x+
+                    globalInverse.at<double>(2,1)*y+globalInverse.at<double>(2,2);
+                if(std::abs(z)<1e-8)continue;
+                u0=(globalInverse.at<double>(0,0)*x+
+                    globalInverse.at<double>(0,1)*y+globalInverse.at<double>(0,2))/z;
+                t0=(globalInverse.at<double>(1,0)*x+
+                    globalInverse.at<double>(1,1)*y+globalInverse.at<double>(1,2))/z;
+                if(elastic){auto d=elastic->displacement(x,y);u0+=d.x;t0+=d.y;}
             }
+            int u=int(std::round(u0)),v=int(std::round(t0));
+            if(u>=0&&v>=0&&u<b.cols&&v<b.rows)dest[x]=b.at<cv::Vec3b>(v,u);
         }
     }
     cv::Mat composite;cv::addWeighted(a,.5,warped,.5,0,composite);return composite;
