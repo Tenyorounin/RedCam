@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <opencv2/dnn.hpp>
 #include "sphere_line_registration.hpp"
+#include "sphere_benchmark.hpp"
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -1981,3 +1982,20 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
 
 
 
+
+extern "C" JNIEXPORT jint JNICALL Java_ca_pwalker_ultratone_SphereNative_benchmarkPair(
+    JNIEnv* env,jobject,jstring first,jstring second,jstring output,jint mode){
+    try{
+        cv::Mat a=cv::imread(str(env,first)),b=cv::imread(str(env,second));
+        if(a.empty()||b.empty())return -1;
+        const double scale=std::min(1.,640./std::max(a.cols,a.rows));
+        cv::resize(a,a,cv::Size(),scale,scale);
+        cv::resize(b,b,a.size());
+        auto matches=sphere_benchmark::correspondences(a,b,mode==3);
+        if(matches.size()<12)return -2;
+        cv::Mat result=sphere_benchmark::render(a,b,matches,mode==3?0:int(mode));
+        if(!cv::imwrite(str(env,output),result))return -3;
+        return int(matches.size());
+    }catch(const cv::Exception&){return -4;}
+    catch(const std::exception&){return -5;}
+}
