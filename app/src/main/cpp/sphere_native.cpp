@@ -1992,6 +1992,8 @@ extern "C" JNIEXPORT jint JNICALL Java_ca_pwalker_ultratone_SphereNative_benchma
         cv::resize(a,a,cv::Size(),scale,scale);
         cv::resize(b,b,a.size());
         auto matches=sphere_benchmark::correspondences(a,b,mode==3);
+        if(mode!=3&&matches.size()<12)
+            matches=sphere_benchmark::descriptorMatches(a,b);
         if(matches.size()<12)return -2;
         cv::Mat result=sphere_benchmark::render(a,b,matches,mode==3?0:int(mode));
         if(!cv::imwrite(str(env,output),result))return -3;
