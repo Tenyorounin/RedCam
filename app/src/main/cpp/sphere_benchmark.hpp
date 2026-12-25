@@ -184,7 +184,7 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
         ymin=std::min(ymin,centers[i].y);ymax=std::max(ymax,centers[i].y);
         maxBias=std::max(maxBias,std::max(std::abs(residuals[i].x),std::abs(residuals[i].y)));
     }
-    ElasticTPS model;model.lambda=.001*640.*640.;
+    ElasticTPS model;model.lambda=.001*std::max(1.,(xmax-xmin)*(ymax-ymin));
     model.support=cv::Rect2d(xmin,ymin,xmax-xmin,ymax-ymin);
     model.falloff=std::max(1.,5.*maxBias);
     // REW's Bayesian refinement removes correspondences whose TPS radial
@@ -206,11 +206,13 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
         if(!cv::solve(A,rhs,weights,cv::DECOMP_SVD))throw std::runtime_error("TPS solve failed");
         model.coefficients=weights;model.centers=centers;
         if(n<12)break;
-        cv::Scalar mean,stddev;cv::meanStdDev(weights.rowRange(0,n),mean,stddev);
+        cv::Scalar meanX,stdX,meanY,stdY;
+        cv::meanStdDev(weights.col(0).rowRange(0,n),meanX,stdX);
+        cv::meanStdDev(weights.col(1).rowRange(0,n),meanY,stdY);
         std::vector<cv::Point2d> keepCenters,keepResiduals;
         for(int i=0;i<n;++i){
-            if(std::abs(weights.at<double>(i,0)-mean[0])>3.*std::max(1e-10,stddev[0])||
-               std::abs(weights.at<double>(i,1)-mean[1])>3.*std::max(1e-10,stddev[1]))continue;
+            if(std::abs(weights.at<double>(i,0)-meanX[0])>3.*std::max(1e-10,stdX[0])||
+               std::abs(weights.at<double>(i,1)-meanY[0])>3.*std::max(1e-10,stdY[0]))continue;
             keepCenters.push_back(centers[i]);keepResiduals.push_back(residuals[i]);
         }
         if(keepCenters.size()==centers.size()||keepCenters.size()<8)break;
@@ -221,7 +223,7 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
 inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>& matches,int mode,bool overlay=false){
     if(matches.size()<12)throw std::runtime_error("Insufficient verified correspondences");
     std::vector<cv::Point2f> p,q;for(auto& m:matches){p.push_back(m.a);q.push_back(m.b);}
-    cv::Mat H=cv::findHomography(q,p,0);
+    cv::Mat H=cv::findHomography(q,p,cv::RANSAC,3.);
     if(H.empty())throw std::runtime_error("Homography failed");
     H.convertTo(H,CV_64F);
     cv::Mat warped(a.size(),CV_8UC3,cv::Scalar(0,0,0));
