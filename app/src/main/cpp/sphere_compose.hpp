@@ -215,12 +215,72 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 #include "sphere_joint_ground.hpp"
 // REW ablation: regularized thin-plate spline on verified spherical
 // overlap residuals, with balanced spatial support and no extrapolation.
-static void applyRew(LocalAlignment& local,const std::function<void(const std::string&)>& report){
+// REW measures the entire shared spherical footprint, independently of
+// seam ownership. Bidirectional LK rejects unrepeatable feature tracks.
+static std::vector<LocalMatch> rewOverlapMatches(const std::vector<Frame>& frames,
+                                                 const std::function<void(const std::string&)>& report){
+    const int n=int(frames.size());
+    std::vector<ProjectedPatch> patches(n);
+    for(int i=0;i<n;++i)patches[i]=projectedPatch(frames[i]);
+    std::vector<LocalMatch> result;
+    int tested=0;
+    for(int a=0;a<n;++a)for(int b=a+1;b<n;++b){
+        const auto& pa=patches[a];const auto& pb=patches[b];
+        if(pa.high.empty()||pb.high.empty())continue;
+        Rect overlap=pa.roi&pb.roi&Rect(localPad,24,localW,localH-48);
+        if(overlap.area()<12000)continue;
+        ++tested;
+        Mat aa=Mat::zeros(overlap.size(),CV_8U),bb=Mat::zeros(overlap.size(),CV_8U);
+        Mat valid=Mat::zeros(overlap.size(),CV_8U);
+        for(int y=0;y<overlap.height;++y)for(int x=0;x<overlap.width;++x){
+            int u=x+overlap.x,v=y+overlap.y;
+            if(!pa.patch(u,v)||!pb.patch(u,v))continue;
+            aa.at<uchar>(y,x)=saturate_cast<uchar>(pa.high.at<float>(v-pa.roi.y,u-pa.roi.x)*6+128);
+            bb.at<uchar>(y,x)=saturate_cast<uchar>(pb.high.at<float>(v-pb.roi.y,u-pb.roi.x)*6+128);
+            valid.at<uchar>(y,x)=255;
+        }
+        std::vector<Point2f> features,forward,backward;
+        goodFeaturesToTrack(aa,features,700,.008,12,valid);
+        if(features.size()<12)continue;
+        std::vector<uchar> ok,reverse;std::vector<float> error,reverseError;
+        calcOpticalFlowPyrLK(aa,bb,features,forward,ok,error,Size(25,25),3);
+        calcOpticalFlowPyrLK(bb,aa,forward,backward,reverse,reverseError,Size(25,25),3);
+        std::vector<LocalMatch> candidates;
+        for(size_t i=0;i<features.size();++i){
+            if(!ok[i]||!reverse[i]||norm(backward[i]-features[i])>1.5f||
+               norm(forward[i]-features[i])>20.f)continue;
+            int x=cvRound(forward[i].x),y=cvRound(forward[i].y);
+            if(x<0||y<0||x>=valid.cols||y>=valid.rows||!valid.at<uchar>(y,x))continue;
+            Point2f p=features[i]+Point2f(float(overlap.x-localPad),float(overlap.y));
+            candidates.push_back({a,b,p,forward[i]-features[i],1.f});
+        }
+        if(candidates.size()<12)continue;
+        // Robust global translation is only a verification gate; the local
+        // residual variation is preserved for the elastic fit.
+        std::vector<float> dx,dy;
+        for(const auto& m:candidates){dx.push_back(m.d.x);dy.push_back(m.d.y);}
+        auto median=[](std::vector<float>& v){auto mid=v.begin()+v.size()/2;std::nth_element(v.begin(),mid,v.end());return *mid;};
+        float mx=median(dx),my=median(dy);
+        std::array<int,48> occupied{};
+        std::vector<LocalMatch> kept;
+        for(const auto& m:candidates){
+            if(norm(m.d-Point2f(mx,my))>7.f)continue;
+            int bx=std::clamp(int(m.p.x*8/localW),0,7),by=std::clamp(int(m.p.y*6/localH),0,5);
+            if(occupied[by*8+bx]++>=8)continue;
+            kept.push_back(m);
+        }
+        if(kept.size()>=12)result.insert(result.end(),kept.begin(),kept.end());
+    }
+    report("REW: "+std::to_string(result.size())+" verified tracks across "+std::to_string(tested)+" spherical overlaps");
+    return result;
+}
+static void applyRew(LocalAlignment& local,const std::vector<Frame>& frames,const std::function<void(const std::string&)>& report){
+    const auto distributed=rewOverlapMatches(frames,report);
     const int n=int(local.field.size()),gw=localW/localStep,gh=localH/localStep+1;
     int fitted=0;
     for(int id=0;id<n;++id){
         std::array<std::vector<std::pair<Point2f,Vec2f>>,48> bins;
-        for(const auto& m:local.measurements){
+        for(const auto& m:distributed){
             if(m.a!=id&&m.b!=id)continue;
             Point2f p=m.p+m.d*.5f;
             int bx=std::clamp(int(p.x*8/localW),0,7),by=std::clamp(int(p.y*6/localH),0,5);
@@ -305,7 +365,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     result.gains=exposure(baseline);
     if(joint)joint_ground::pole_lines::balance(frames,result.gains);
     result.local=alignLocal(baseline,report);
-    if(useRew)applyRew(result.local,report);
+    if(useRew)applyRew(result.local,baseline,report);
     // Strong, localized parallax between middle views can pull a straight
     // facade into an S. Protect the full height of the affected column.
     // On the upper ring avoid spreading cap-only offsets down into beams.
