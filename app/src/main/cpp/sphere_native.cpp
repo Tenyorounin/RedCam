@@ -2030,7 +2030,28 @@ extern "C" JNIEXPORT jint JNICALL Java_ca_pwalker_ultratone_SphereNative_benchma
                 }
             }
         }
-        if(mode!=3&&matches.size()<12)
+        if(mode==2){
+            // Merge independent feature families to improve spatial coverage.
+            auto extra=sphere_benchmark::descriptorMatches(a,b);
+            for(const auto& m:extra){
+                bool duplicate=false;
+                for(const auto& existing:matches)
+                    if(cv::norm(existing.a-m.a)<5.f){duplicate=true;break;}
+                if(!duplicate)matches.push_back(m);
+            }
+            if(matches.size()>=12){
+                std::vector<cv::Point2f> p,q;
+                for(const auto& m:matches){p.push_back(m.a);q.push_back(m.b);}
+                cv::Mat mask;
+                cv::findHomography(q,p,cv::RANSAC,4.,mask,3000,.995);
+                if(!mask.empty()){
+                    std::vector<sphere_benchmark::Match> consistent;
+                    for(int i=0;i<mask.rows;++i)
+                        if(mask.at<uchar>(i))consistent.push_back(matches[i]);
+                    matches.swap(consistent);
+                }
+            }
+        }else if(mode!=3&&matches.size()<12)
             matches=sphere_benchmark::descriptorMatches(a,b);
         if(matches.size()<12)return -2;
         const std::string target=str(env,output);
