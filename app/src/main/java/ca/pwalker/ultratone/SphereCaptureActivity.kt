@@ -88,6 +88,24 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     // Run each available, genuinely distinct native pipeline in its own
     // directory. This is a diagnostic benchmark, not a claim to execute
     // Hugin, APAP, SOFIMA, REW or UDIS++ libraries.
+    private fun saveBenchmarkImage(file:File,name:String):android.net.Uri {
+        require(file.isFile&&file.length()>0){"Benchmark image missing"}
+        val values=android.content.ContentValues().apply{
+            put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,name)
+            put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
+            put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,"Pictures/UltraTone/")
+            put(android.provider.MediaStore.Images.Media.IS_PENDING,1)
+        }
+        val uri=contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values)
+            ?:error("Cannot create UltraTone gallery image")
+        try{
+            contentResolver.openOutputStream(uri)?.use{out->file.inputStream().use{it.copyTo(out)}}
+                ?:error("Cannot write gallery image")
+            values.clear();values.put(android.provider.MediaStore.Images.Media.IS_PENDING,0)
+            contentResolver.update(uri,values,null,null)
+            return uri
+        }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+    }
     private fun benchmarkSphere(uri:android.net.Uri){
         processing=true
         Thread {
@@ -119,6 +137,44 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val frames=source.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.name} ?: emptyList()
                 require(frames.size>=2){"No usable JPEG frames"}
                 manifest.put("frames",frames.size)
+                // Independent pairwise geometry experiments. Outputs are
+                // overlays, not full spherical panoramas.
+                val pairTests=listOf(
+                    "04-apap-moving-dlt" to 1,
+                    "05-regularized-elastic-baseline" to 2,
+                    "06-klt-line-tracking" to 3
+                )
+                for((name,mode) in pairTests){
+                    val entry=JSONObject().put("name",name).put("scope","pairwise diagnostic")
+                    val dir=File(root,name).apply{mkdirs()}
+                    val started=android.os.SystemClock.elapsedRealtime()
+                    val comparisons=org.json.JSONArray()
+                    runOnUiThread{status.text="Benchmark: $name"}
+                    for(i in 0 until minOf(frames.size-1,8)){
+                        runOnUiThread{status.text="$name: pair ${i+1} of ${minOf(frames.size-1,8)}"}
+                        val output=File(dir,"pair-${i+1}.jpg")
+                        val matched=SphereNative.benchmarkPair(frames[i].absolutePath,
+                            frames[i+1].absolutePath,output.absolutePath,mode)
+                        val comparison=JSONObject().put("pair",i).put("matches",matched)
+                            .put("status",if(matched>=12&&output.isFile)"executed" else "failed")
+                        if(matched>=12&&output.isFile){
+                            val galleryName="UltraTone-$name-pair-${i+1}-${System.currentTimeMillis()}.jpg"
+                            try{
+                                val saved=saveBenchmarkImage(output,galleryName)
+                                comparison.put("galleryName",galleryName).put("galleryUri",saved.toString())
+                            }catch(e:Exception){
+                                comparison.put("galleryError",e.message?:e.javaClass.simpleName)
+                            }
+                        }
+                        comparisons.put(comparison)
+                    }
+                    entry.put("status",if((0 until comparisons.length()).any{
+                        comparisons.getJSONObject(it).optString("status")=="executed"
+                    })"executed" else "failed")
+                    entry.put("pairs",comparisons)
+                    entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
+                    results.put(entry)
+                }
                 val variants=listOf(
                     Triple("01-current",true,true),
                     Triple("02-no-joint-surfaces",true,false),
@@ -139,37 +195,15 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                                 runOnUiThread{status.text="$name: $message"}
                             }
                         entry.put("status","executed").put("resultBytes",out.length())
+                        if(out.isFile&&out.length()>0){
+                            try{entry.put("galleryUri",saveBenchmarkImage(out,"UltraTone-$name-${System.currentTimeMillis()}.jpg").toString())}
+                            catch(e:Exception){entry.put("galleryError",e.message?:e.javaClass.simpleName)}
+                        }
                     }catch(e:Exception){
                         entry.put("status","failed").put("error",e.message?:e.javaClass.simpleName)
                     }catch(e:OutOfMemoryError){
                         entry.put("status","failed").put("error","Out of memory")
                     }
-                    entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
-                    results.put(entry)
-                }
-                // Independent pairwise geometry experiments. Outputs are
-                // overlays, not full spherical panoramas.
-                val pairTests=listOf(
-                    "04-apap-moving-dlt" to 1,
-                    "05-regularized-elastic-baseline" to 2,
-                    "06-klt-line-tracking" to 3
-                )
-                for((name,mode) in pairTests){
-                    val entry=JSONObject().put("name",name).put("scope","pairwise diagnostic")
-                    val dir=File(root,name).apply{mkdirs()}
-                    val started=android.os.SystemClock.elapsedRealtime()
-                    val comparisons=org.json.JSONArray()
-                    for(i in 0 until minOf(frames.size-1,8)){
-                        val output=File(dir,"pair-${i+1}.jpg")
-                        val matched=SphereNative.benchmarkPair(frames[i].absolutePath,
-                            frames[i+1].absolutePath,output.absolutePath,mode)
-                        comparisons.put(JSONObject().put("pair",i).put("matches",matched)
-                            .put("status",if(matched>=12)"executed" else "failed"))
-                    }
-                    entry.put("status",if((0 until comparisons.length()).any{
-                        comparisons.getJSONObject(it).optString("status")=="executed"
-                    })"executed" else "failed")
-                    entry.put("pairs",comparisons)
                     entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
                     results.put(entry)
                 }
