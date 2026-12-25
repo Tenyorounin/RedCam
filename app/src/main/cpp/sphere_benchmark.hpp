@@ -141,7 +141,6 @@ struct ElasticTPS {
     cv::Mat coefficients;
     std::vector<cv::Point2d> centers;
     double lambda=0,falloff=1;
-    double maxCorrection=12.;
     cv::Rect2d support;
     static double kernel(double r2){return r2<1e-8?0:.5*r2*std::log(r2);}
     cv::Point2d displacement(double x,double y)const{
@@ -160,23 +159,54 @@ struct ElasticTPS {
         const double distance=std::max({0.,support.x-x,x-(support.x+support.width),
             support.y-y,y-(support.y+support.height)});
         const double eta=std::clamp(1.-distance/falloff,0.,1.);
-        const double length=std::hypot(dx,dy);
-        const double limit=length>maxCorrection?maxCorrection/length:1.;
-        return {dx*eta*limit,dy*eta*limit};
+        return {dx*eta,dy*eta};
     }
 };
-inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H){
+// Spread the control points across the actual overlap rather than letting
+// a high-texture roof or facade monopolize the TPS constraints.
+inline std::vector<Match> distributedMatches(const std::vector<Match>& input,
+                                               int width,int height,int maxCount=240){
+    constexpr int gx=8,gy=6;
+    std::array<std::vector<Match>,gx*gy> bins;
+    for(const auto& m:input){
+        int x=std::clamp(int(m.a.x*gx/std::max(1,width)),0,gx-1);
+        int y=std::clamp(int(m.a.y*gy/std::max(1,height)),0,gy-1);
+        bins[y*gx+x].push_back(m);
+    }
+    std::vector<Match> result;
+    const size_t perBin=std::max(size_t(1),size_t(maxCount)/(gx*gy));
+    for(auto& bin:bins){
+        if(bin.empty())continue;
+        // Deterministic even sampling, not first-N selection.
+        const size_t n=std::min(perBin,bin.size());
+        for(size_t j=0;j<n;++j)
+            result.push_back(bin[(j*bin.size()+bin.size()/2)/n]);
+    }
+    // Additional passes preserve coverage while using available constraints.
+    for(size_t pass=perBin;result.size()<size_t(maxCount);++pass){
+        bool added=false;
+        for(const auto& bin:bins){
+            if(pass>=bin.size())continue;
+            result.push_back(bin[pass]);added=true;
+            if(result.size()==size_t(maxCount))break;
+        }
+        if(!added)break;
+    }
+    return result;
+}
+inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H,int width,int height){
+    const auto spread=distributedMatches(matches,width,height);
     std::vector<cv::Point2d> centers,residuals;
     std::vector<cv::Point2f> q,pred;
-    for(const auto& m:matches)q.push_back(m.a);
+    for(const auto& m:spread)q.push_back(m.a);
     cv::perspectiveTransform(q,pred,H.inv());
     // TPS is evaluated in the reference image coordinate system. The inverse
     // global warp maps reference pixels to source pixels; residuals therefore
     // must be stored at reference points, not source points.
     // Unique rounded source/target points prevent singular TPS systems.
     std::set<std::array<int,4>> seen;
-    for(size_t i=0;i<matches.size();++i){
-        const auto& m=matches[i];
+    for(size_t i=0;i<spread.size();++i){
+        const auto& m=spread[i];
         std::array<int,4> key{int(std::round(pred[i].x)),int(std::round(pred[i].y)),
                               int(std::round(m.b.x)),int(std::round(m.b.y))};
         if(!seen.insert(key).second)continue;
@@ -193,7 +223,6 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
     ElasticTPS model;model.lambda=.001*std::max(1.,(xmax-xmin)*(ymax-ymin));
     model.support=cv::Rect2d(xmin,ymin,xmax-xmin,ymax-ymin);
     model.falloff=std::max(24.,5.*maxBias);
-    model.maxCorrection=std::clamp(3.*maxBias,3.,24.);
     // REW's Bayesian refinement removes correspondences whose TPS radial
     // weights are more than three standard deviations from the mean.
     for(int iteration=0;iteration<10;++iteration){
@@ -253,7 +282,7 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
     cv::Mat warped(a.size(),CV_8UC3,cv::Scalar(0,0,0));
     const int tile=24;
     std::unique_ptr<ElasticTPS> elastic;
-    if(mode==2)elastic.reset(new ElasticTPS(fitElastic(matches,H)));
+    if(mode==2)elastic.reset(new ElasticTPS(fitElastic(matches,H,a.cols,a.rows)));
     // APAP: estimate a moving DLT at every mesh vertex, then interpolate
     // source coordinates continuously inside each cell. No tile seams.
     const int cols=(a.cols+tile-1)/tile+1,rows=(a.rows+tile-1)/tile+1;
