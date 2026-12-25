@@ -141,6 +141,7 @@ struct ElasticTPS {
     cv::Mat coefficients;
     std::vector<cv::Point2d> centers;
     double lambda=0,falloff=1;
+    double maxCorrection=12.;
     cv::Rect2d support;
     static double kernel(double r2){return r2<1e-8?0:.5*r2*std::log(r2);}
     cv::Point2d displacement(double x,double y)const{
@@ -159,7 +160,9 @@ struct ElasticTPS {
         const double distance=std::max({0.,support.x-x,x-(support.x+support.width),
             support.y-y,y-(support.y+support.height)});
         const double eta=std::clamp(1.-distance/falloff,0.,1.);
-        return {dx*eta,dy*eta};
+        const double length=std::hypot(dx,dy);
+        const double limit=length>maxCorrection?maxCorrection/length:1.;
+        return {dx*eta*limit,dy*eta*limit};
     }
 };
 inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H){
@@ -167,6 +170,9 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
     std::vector<cv::Point2f> q,pred;
     for(const auto& m:matches)q.push_back(m.a);
     cv::perspectiveTransform(q,pred,H.inv());
+    // TPS is evaluated in the reference image coordinate system. The inverse
+    // global warp maps reference pixels to source pixels; residuals therefore
+    // must be stored at reference points, not source points.
     // Unique rounded source/target points prevent singular TPS systems.
     std::set<std::array<int,4>> seen;
     for(size_t i=0;i<matches.size();++i){
@@ -186,7 +192,8 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
     }
     ElasticTPS model;model.lambda=.001*std::max(1.,(xmax-xmin)*(ymax-ymin));
     model.support=cv::Rect2d(xmin,ymin,xmax-xmin,ymax-ymin);
-    model.falloff=std::max(1.,5.*maxBias);
+    model.falloff=std::max(24.,5.*maxBias);
+    model.maxCorrection=std::clamp(3.*maxBias,3.,24.);
     // REW's Bayesian refinement removes correspondences whose TPS radial
     // weights are more than three standard deviations from the mean.
     for(int iteration=0;iteration<10;++iteration){
@@ -217,6 +224,23 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
         }
         if(keepCenters.size()==centers.size()||keepCenters.size()<8)break;
         centers.swap(keepCenters);residuals.swap(keepResiduals);
+        // Refit after pruning, including when the final iteration prunes.
+        if(iteration==9){
+            const int n2=int(centers.size());
+            cv::Mat B=cv::Mat::zeros(n2+3,n2+3,CV_64F),R=cv::Mat::zeros(n2+3,2,CV_64F);
+            for(int i=0;i<n2;++i){
+                for(int j=0;j<n2;++j){
+                    double dx=centers[i].x-centers[j].x,dy=centers[i].y-centers[j].y;
+                    B.at<double>(i,j)=i==j?model.lambda*8.*CV_PI:ElasticTPS::kernel(dx*dx+dy*dy);
+                }
+                B.at<double>(i,n2)=B.at<double>(n2,i)=centers[i].x;
+                B.at<double>(i,n2+1)=B.at<double>(n2+1,i)=centers[i].y;
+                B.at<double>(i,n2+2)=B.at<double>(n2+2,i)=1.;
+                R.at<double>(i,0)=residuals[i].x;R.at<double>(i,1)=residuals[i].y;
+            }
+            cv::solve(B,R,model.coefficients,cv::DECOMP_SVD);
+            model.centers=centers;
+        }
     }
     return model;
 }
