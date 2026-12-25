@@ -53,10 +53,12 @@ inline void refine(const std::vector<cv::Mat>& images,
         if(link.num_inliers<12||link.confidence<.3)continue;
         // Require a real point-supported overlap before comparing lines.
         // A projected line normal alone is ambiguous on repeated architecture.
+        std::vector<unsigned char> used(lines[j].size(),0);
         for(size_t k=0;k<lines[i].size();++k){
             const auto& a=lines[i][k];cv::Vec3d wa=baseline[i]*a.normal;
             int best=-1;double bestErr=.035;
             for(size_t t=0;t<lines[j].size();++t){
+                if(used[t])continue;
                 const auto& b=lines[j][t];cv::Vec3d wb=baseline[j]*b.normal;
                 double error=std::acos(std::clamp(std::abs(wa.dot(wb)),-1.,1.));
                 if(error>=bestErr)continue;
@@ -68,11 +70,39 @@ inline void refine(const std::vector<cv::Mat>& images,
                 bestErr=error;best=int(t);
             }
             if(best<0)continue;
+            used[best]=1;
             const auto& b=lines[j][best];
             Constraint c{i,j,a.normal,b.normal,std::min(a.length,b.length)};
             if(((i*31+j*17+int(k))%5)==0)hold.push_back(c);else train.push_back(c);
         }
     }
+    // Robust line-pair consensus: reject large residuals relative to each
+    // overlap's own median and median absolute deviation. This is analogous
+    // in purpose to LightCycle's named rotation/outlier stages, not a copy
+    // of its undocumented thresholds or implementation.
+    const size_t rawTrain=train.size();
+    std::map<std::pair<int,int>,std::vector<double>> pairErrors;
+    for(const auto& c:train)pairErrors[{c.a,c.b}].push_back(residual(c,baseline));
+    auto median=[](std::vector<double> v){
+        if(v.empty())return 0.;
+        const size_t k=v.size()/2;
+        std::nth_element(v.begin(),v.begin()+k,v.end());return v[k];
+    };
+    std::map<std::pair<int,int>,double> limits;
+    for(const auto& item:pairErrors){
+        const double m=median(item.second);
+        std::vector<double> deviations;
+        for(double e:item.second)deviations.push_back(std::abs(e-m));
+        const double mad=median(std::move(deviations));
+        limits[item.first]=std::min(.035,std::max(.006,m+2.5*1.4826*mad));
+    }
+    train.erase(std::remove_if(train.begin(),train.end(),[&](const Constraint& c){
+        const auto key=std::make_pair(c.a,c.b);
+        return pairErrors[key].size()<4 || residual(c,baseline)>limits[key];
+    }),train.end());
+    report("StructuralRegistration: robust line consensus kept="+
+           std::to_string(train.size())+"/"+std::to_string(rawTrain)+
+           " pairs="+std::to_string(limits.size()));
     if(train.size()<size_t(n*3)||hold.size()<size_t(n)){
         report("StructuralRegistration: insufficient verified lines; preserving point BA");
         return;
