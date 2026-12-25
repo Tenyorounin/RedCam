@@ -3,6 +3,29 @@
 // spherical compositor. Each variant starts from the same two source images.
 namespace sphere_benchmark {
 struct Match {cv::Point2f a,b;};
+inline std::vector<Match> descriptorMatches(const cv::Mat& a,const cv::Mat& b){
+    cv::Mat ga,gb;cv::cvtColor(a,ga,cv::COLOR_BGR2GRAY);cv::cvtColor(b,gb,cv::COLOR_BGR2GRAY);
+    auto orb=cv::ORB::create(2200,1.2f,8,31,0,2,cv::ORB::HARRIS_SCORE,31,12);
+    std::vector<cv::KeyPoint> ka,kb;cv::Mat da,db;
+    orb->detectAndCompute(ga,cv::noArray(),ka,da);
+    orb->detectAndCompute(gb,cv::noArray(),kb,db);
+    if(da.empty()||db.empty())return {};
+    cv::BFMatcher matcher(cv::NORM_HAMMING);
+    std::vector<std::vector<cv::DMatch>> candidates;
+    matcher.knnMatch(da,db,candidates,2);
+    std::vector<Match> found;
+    for(const auto& c:candidates)
+        if(c.size()==2&&c[0].distance<.76f*c[1].distance)
+            found.push_back({ka[c[0].queryIdx].pt,kb[c[0].trainIdx].pt});
+    if(found.size()<12)return {};
+    std::vector<cv::Point2f> p,q;
+    for(const auto& m:found){p.push_back(m.a);q.push_back(m.b);}
+    cv::Mat mask;cv::findHomography(q,p,cv::RANSAC,4.,mask,2000,.995);
+    if(mask.empty())return {};
+    std::vector<Match> verified;
+    for(int i=0;i<mask.rows;++i)if(mask.at<uchar>(i))verified.push_back(found[i]);
+    return verified;
+}
 inline std::vector<Match> correspondences(const cv::Mat& a,const cv::Mat& b,bool lineGuided){
     cv::Mat ga,gb;cv::cvtColor(a,ga,cv::COLOR_BGR2GRAY);cv::cvtColor(b,gb,cv::COLOR_BGR2GRAY);
     std::vector<cv::Point2f> pts;
