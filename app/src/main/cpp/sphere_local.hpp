@@ -332,7 +332,9 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
     // model to actual adjacent middle-ring foreground overlaps.
     auto eligible=[&](int i,int j){
         int a=frames[i].target,b=frames[j].target;
-        return a>=9&&a<=18&&b>=9&&b<=18&&(std::abs(a-b)==1||std::abs(a-b)==9);
+        const bool middle=a>=9&&a<=18&&b>=9&&b<=18&&(std::abs(a-b)==1||std::abs(a-b)==9);
+        const bool upper=a>=19&&a<=26&&b>=19&&b<=26&&(std::abs(a-b)==1||std::abs(a-b)==7);
+        return middle||upper;
     };
     std::vector<ProjectedPatch> patches(n);std::vector<char> needed(n,0),used(n,0);
     for(const auto& p:out.pairs)if(eligible(p.a,p.b))needed[p.a]=needed[p.b]=1;
@@ -340,7 +342,12 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
     for(const auto& pair:out.pairs){
         int i=pair.a,j=pair.b;if(!eligible(i,j))continue;
         const auto& a=patches[i];const auto& b=patches[j];
-        Rect overlap=a.roi&b.roi&Rect(localPad,int(localH*.46f),localW,int(localH*.24f));
+        const bool upper=frames[i].target>=19&&frames[i].target<=26;
+        // Upper-ring architecture occupies the top of the sphere. Avoid
+        // fitting floor or moving pedestrian edges as ceiling beams.
+        Rect zone=upper?Rect(localPad,int(localH*.12f),localW,int(localH*.34f))
+                       :Rect(localPad,int(localH*.46f),localW,int(localH*.24f));
+        Rect overlap=a.roi&b.roi&zone;
         if(overlap.empty())continue;
         LocalPair stats{i,j};
         struct Key{float texture;Point p;};std::vector<Key> keys;
@@ -370,7 +377,7 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
         // similar matches on just one grout line cannot activate this.
         std::vector<LocalMatch> cluster;
         for(const auto& s:matches){
-            if(std::abs(s.d.y)<3||std::abs(s.d.y)>10)continue;
+            if(std::abs(s.d.y)<(upper?2.f:3.f)||std::abs(s.d.y)>(upper?14.f:10.f))continue;
             std::vector<LocalMatch> trial;
             for(const auto& m:matches)if(std::abs(m.d.y-s.d.y)<=1.5f&&
                     std::abs(m.p.x-s.p.x)<=48&&std::abs(m.p.y-s.p.y)<=90)trial.push_back(m);
@@ -387,7 +394,7 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
         std::vector<int> levels;
         for(const auto& m:cluster){int level=int((m.p.y+m.d.y*.5f)/12.f);
             if(std::find(levels.begin(),levels.end(),level)==levels.end())levels.push_back(level);}
-        if(levels.size()<4||xmax-xmin<16||bottom-top<28||bottom-top>105){out.edgePairs.push_back(stats);continue;}
+        if(levels.size()<4||xmax-xmin<16||bottom-top<28||bottom-top>(upper?160:105)){out.edgePairs.push_back(stats);continue;}
         EdgeBand model;model.a=i;model.b=j;model.x=(xmin+xmax)*.5f;model.top=top;model.bottom=bottom;
         // Fit just one affine progression of displacement with depth in
         // screen space. No separate step-by-step scale or local edge splats.
@@ -449,7 +456,7 @@ static void alignEdgeProfiles(const std::vector<Frame>& frames,LocalAlignment& o
         }
         out.edgePairs.push_back(stats);
     }
-    report("OpenCV: "+std::to_string(out.bands.size())+" validated coherent foreground bands spanning multiple structural levels");
+    report("OpenCV: "+std::to_string(out.bands.size())+" validated coherent structural bands (middle and upper rings)");
 }
 
 // Fixed-size seam optimization: prefer a source that can preserve continuity
