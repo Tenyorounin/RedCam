@@ -213,6 +213,72 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 #include "sphere_upper.hpp"
 #include "sphere_floor_recovery.hpp"
 #include "sphere_joint_ground.hpp"
+// REW ablation: regularized thin-plate spline on verified spherical
+// overlap residuals, with balanced spatial support and no extrapolation.
+static void applyRew(LocalAlignment& local,const std::function<void(const std::string&)>& report){
+    const int n=int(local.field.size()),gw=localW/localStep,gh=localH/localStep+1;
+    int fitted=0;
+    for(int id=0;id<n;++id){
+        std::array<std::vector<std::pair<Point2f,Vec2f>>,48> bins;
+        for(const auto& m:local.measurements){
+            if(m.a!=id&&m.b!=id)continue;
+            Point2f p=m.p+m.d*.5f;
+            int bx=std::clamp(int(p.x*8/localW),0,7),by=std::clamp(int(p.y*6/localH),0,5);
+            // Symmetric displacement is a global multi-image constraint.
+            Vec2f d(m.d.x*.5f,m.d.y*.5f);
+            if(m.a==id)d=-d;
+            bins[by*8+bx].push_back({p,d});
+        }
+        std::vector<Point2f> points;std::vector<Vec2f> displacements;
+        for(size_t pass=0;pass<8;++pass)for(const auto& bin:bins){
+            if(pass>=bin.size())continue;
+            points.push_back(bin[pass].first);displacements.push_back(bin[pass].second);
+        }
+        if(points.size()<12)continue;
+        int occupied=0;for(const auto& bin:bins)if(!bin.empty())++occupied;
+        if(occupied<4)continue;
+        const int k=int(points.size());
+        // Normalized coordinates improve the conditioning of the TPS solve.
+        Mat A=Mat::zeros(k+3,k+3,CV_64F),B=Mat::zeros(k+3,2,CV_64F);
+        auto kernel=[](double r2){return r2<1e-10?0.:.5*r2*std::log(r2);};
+        for(int i=0;i<k;++i){
+            double x=points[i].x/localW,y=points[i].y/localH;
+            for(int j=0;j<k;++j){
+                double dx=x-points[j].x/localW,dy=y-points[j].y/localH;
+                A.at<double>(i,j)=kernel(dx*dx+dy*dy);
+            }
+            A.at<double>(i,i)+=.002;
+            A.at<double>(i,k)=A.at<double>(k,i)=1.;
+            A.at<double>(i,k+1)=A.at<double>(k+1,i)=x;
+            A.at<double>(i,k+2)=A.at<double>(k+2,i)=y;
+            B.at<double>(i,0)=displacements[i][0];
+            B.at<double>(i,1)=displacements[i][1];
+        }
+        Mat coefficients;
+        if(!cv::solve(A,B,coefficients,DECOMP_SVD))continue;
+        Mat field=Mat::zeros(gh,gw,CV_32FC2);
+        for(int gy=0;gy<gh;++gy)for(int gx=0;gx<gw;++gx){
+            Point2f p(gx*localStep,gy*localStep);
+            double x=p.x/localW,y=p.y/localH;
+            double dx=coefficients.at<double>(k,0)+coefficients.at<double>(k+1,0)*x+coefficients.at<double>(k+2,0)*y;
+            double dy=coefficients.at<double>(k,1)+coefficients.at<double>(k+1,1)*x+coefficients.at<double>(k+2,1)*y;
+            double nearest=1e12;
+            for(int i=0;i<k;++i){
+                double u=x-points[i].x/localW,v=y-points[i].y/localH,r2=u*u+v*v;
+                nearest=std::min(nearest,r2);
+                double w=kernel(r2);
+                dx+=coefficients.at<double>(i,0)*w;
+                dy+=coefficients.at<double>(i,1)*w;
+            }
+            // A sparse area receives no invented displacement.
+            double support=std::clamp((.12-std::sqrt(nearest))/.07,0.,1.);
+            field.at<Vec2f>(gy,gx)=Vec2f(float(dx*support),float(dy*support));
+        }
+        local.field[id]=field;
+        ++fitted;
+    }
+    report("REW: fitted spatially supported TPS fields for "+std::to_string(fitted)+"/"+std::to_string(n)+" images");
+}
 inline float peak(const Vec3f& v){return std::max(v[0],std::max(v[1],v[2]));}
 // Smooth shoulder for upward exposure corrections. Preserve channel ratios,
 // and never create a saturated channel from previously unclipped detail.
@@ -226,7 +292,7 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
 struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report){
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew=false){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
@@ -239,6 +305,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     result.gains=exposure(baseline);
     if(joint)joint_ground::pole_lines::balance(frames,result.gains);
     result.local=alignLocal(baseline,report);
+    if(useRew)applyRew(result.local,report);
     // Strong, localized parallax between middle views can pull a straight
     // facade into an S. Protect the full height of the affected column.
     // On the upper ring avoid spreading cap-only offsets down into beams.
