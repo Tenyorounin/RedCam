@@ -68,7 +68,7 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
     std::vector<cv::Point2d> centers,residuals;
     std::vector<cv::Point2f> q,pred;
     for(const auto& m:matches)q.push_back(m.a);
-    cv::perspectiveTransform(q,pred,H);
+    cv::perspectiveTransform(q,pred,H.inv());
     // Unique rounded source/target points prevent singular TPS systems.
     std::set<std::array<int,4>> seen;
     for(size_t i=0;i<matches.size();++i){
@@ -76,7 +76,7 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
         std::array<int,4> key{int(std::round(pred[i].x)),int(std::round(pred[i].y)),
                               int(std::round(m.b.x)),int(std::round(m.b.y))};
         if(!seen.insert(key).second)continue;
-        centers.emplace_back(pred[i]);residuals.emplace_back(cv::Point2d(m.b-pred[i]));
+        centers.emplace_back(m.a);residuals.emplace_back(cv::Point2d(m.b-pred[i]));
         if(centers.size()==240)break;
     }
     if(centers.size()<8)throw std::runtime_error("Insufficient TPS control points");
