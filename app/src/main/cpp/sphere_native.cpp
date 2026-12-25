@@ -678,6 +678,84 @@ protected:
                   std::vector<cv::detail::CameraParams>& cameras) override {
         report_("OpenCV: optimizing camera alignment ("+std::to_string(cameras.size())+" cameras)");
         const bool ok=cv::detail::BundleAdjusterBase::estimate(features,pairs,cameras);
+        if(ok && cameras.size()==features.size() && cameras.size()>1){
+            // Experimental robust global rotation refinement, applied to the
+            // actual OpenCV camera solution. Retain the baseline unless both
+            // fitting and held-out feature rays improve.
+            struct RayPair {int a,b;cv::Vec3d u,v;double weight;};
+            std::vector<RayPair> training,heldOut;
+            const int n=static_cast<int>(cameras.size());
+            for(int a=0;a<n;++a)for(int b=a+1;b<n;++b){
+                const auto& pair=pairs[a*n+b];
+                const auto& correspondences=pair.matches;
+                const auto& mask=pair.inliers_mask;
+                if(mask.size()!=correspondences.size())continue;
+                int added=0;
+                for(size_t k=0;k<correspondences.size();++k){
+                    if(!mask[k] || (++added%3)!=0)continue;
+                    const auto& m=correspondences[k];
+                    if(m.queryIdx<0||m.trainIdx<0||
+                       m.queryIdx>=static_cast<int>(features[a].keypoints.size())||
+                       m.trainIdx>=static_cast<int>(features[b].keypoints.size()))continue;
+                    const auto& p=features[a].keypoints[m.queryIdx].pt;
+                    const auto& q=features[b].keypoints[m.trainIdx].pt;
+                    const auto& ca=cameras[a];const auto& cb=cameras[b];
+                    if(ca.focal<=0||cb.focal<=0)continue;
+                    cv::Vec3d u((p.x-ca.ppx)/ca.focal,(p.y-ca.ppy)/ca.focal,1);
+                    cv::Vec3d v((q.x-cb.ppx)/cb.focal,(q.y-cb.ppy)/cb.focal,1);
+                    u/=cv::norm(u);v/=cv::norm(v);
+                    RayPair item{a,b,u,v,1.0};
+                    if((k%5)==0)heldOut.push_back(item);else training.push_back(item);
+                }
+            }
+            if(training.size()>=static_cast<size_t>(n*5)&&heldOut.size()>=static_cast<size_t>(n)){
+                std::vector<cv::Matx33d> baseline(n);
+                for(int i=0;i<n;++i){cv::Mat rotation;cameras[i].R.convertTo(rotation,CV_64F);
+                    baseline[i]=rotation;}
+                auto score=[&](const std::vector<cv::Matx33d>& rotations,const std::vector<RayPair>& data){
+                    double sum=0;for(const auto& p:data){
+                        const cv::Vec3d u=rotations[p.a]*p.u,v=rotations[p.b]*p.v;
+                        const double angle=std::acos(std::clamp(u.dot(v),-1.0,1.0));
+                        sum+=angle*angle;
+                    }
+                    return std::sqrt(sum/std::max<size_t>(1,data.size()));
+                };
+                const double beforeTrain=score(baseline,training),beforeHeld=score(baseline,heldOut);
+                std::vector<cv::Matx33d> rotations=baseline;
+                std::vector<cv::Vec3d> corrections(n,cv::Vec3d(0,0,0));
+                for(int iteration=0;iteration<50;++iteration){
+                    std::vector<cv::Vec3d> gradients(n,cv::Vec3d(0,0,0));
+                    std::vector<double> weights(n,12.0);
+                    for(const auto& p:training){
+                        const cv::Vec3d u=rotations[p.a]*p.u,v=rotations[p.b]*p.v;
+                        const double angle=std::acos(std::clamp(u.dot(v),-1.0,1.0));
+                        const double w=std::min(1.0,0.02618/std::max(1e-8,angle));
+                        const cv::Vec3d g=u.cross(v)*w;
+                        gradients[p.a]+=g;gradients[p.b]-=g;
+                        weights[p.a]+=w;weights[p.b]+=w;
+                    }
+                    // Fix the first camera to eliminate the global rotation gauge.
+                    for(int i=1;i<n;++i){
+                        cv::Vec3d delta=gradients[i]*(0.12/weights[i]);
+                        cv::Vec3d next=corrections[i]+delta;
+                        const double magnitude=cv::norm(next);
+                        if(magnitude>0.05236)next*=0.05236/magnitude;
+                        corrections[i]=next;
+                        cv::Mat update;cv::Rodrigues(next,update);
+                        rotations[i]=cv::Matx33d(update)*baseline[i];
+                    }
+                }
+                const double afterTrain=score(rotations,training),afterHeld=score(rotations,heldOut);
+                const bool accepted=std::isfinite(afterTrain)&&std::isfinite(afterHeld)&&
+                    afterTrain<beforeTrain*0.98&&afterHeld<beforeHeld*0.98;
+                report_(std::string("RotationGraph: ")+(accepted?"applied":"rejected")+
+                    " train="+std::to_string(beforeTrain*180/CV_PI)+"->"+
+                    std::to_string(afterTrain*180/CV_PI)+" heldOut="+
+                    std::to_string(beforeHeld*180/CV_PI)+"->"+
+                    std::to_string(afterHeld*180/CV_PI));
+                if(accepted)for(int i=0;i<n;++i)cv::Mat(rotations[i]).convertTo(cameras[i].R,CV_32F);
+            }else report_("RotationGraph: insufficient independent inlier rays; baseline retained");
+        }
         report_("OpenCV: camera optimization complete");
         return ok;
     }
