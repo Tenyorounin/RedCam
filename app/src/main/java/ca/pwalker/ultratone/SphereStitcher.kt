@@ -1080,6 +1080,8 @@ object SphereStitcher {
                     aiReport.put("status","fallback_original").put("error","Insufficient memory for local AI")
                 }finally{baseline.delete();coverage.delete();candidate.delete()}
             }
+            val rewOutput=File(out.absolutePath+".rew.jpg")
+            if(rewOutput.isFile)writeSphereMetadata(rewOutput,width,height,used.length())
             writeSphereMetadata(out,width,height,used.length())
             if(options.diagnostics)out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)
             report.put("status","success")
