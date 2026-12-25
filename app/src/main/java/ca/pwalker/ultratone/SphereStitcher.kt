@@ -215,8 +215,8 @@ object SphereStitcher {
                             val b = track.observations[1]
                             SphereRotationGraph.Match(
                                 a.camera, b.camera,
-                                SphereRotationGraph.V(a.ray.x, a.ray.y, a.ray.z),
-                                SphereRotationGraph.V(b.ray.x, b.ray.y, b.ray.z)
+                                SphereRotationGraph.Vec(a.ray.x, a.ray.y, a.ray.z),
+                                SphereRotationGraph.Vec(b.ray.x, b.ray.y, b.ray.z)
                             )
                         }
                     }
