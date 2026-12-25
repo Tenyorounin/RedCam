@@ -195,38 +195,6 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
                     results.put(entry)
                 }
-                val variants=listOf(
-                    Triple("01-current",true,true),
-                    Triple("02-no-joint-surfaces",true,false),
-                    Triple("03-ungrouped-no-joint",false,false)
-                )
-                for((name,grouped,joint) in variants){
-                    val entry=JSONObject().put("name",name).put("grouped",grouped).put("jointSurfaces",joint)
-                    val dir=File(root,name).apply{mkdirs()}
-                    frames.forEach{file->file.copyTo(File(dir,file.name),overwrite=true)}
-                    source.listFiles()?.filter{it.extension=="json"}?.forEach{file->file.copyTo(File(dir,file.name),overwrite=true)}
-                    val out=File(dir,"result.jpg")
-                    val started=android.os.SystemClock.elapsedRealtime()
-                    try{
-                        runOnUiThread{status.text="Benchmark: $name"}
-                        SphereStitcher.stitch(dir,out,SphereStitcher.Options(openCvOnly=true,fastPreview=true,
-                            diagnostics=true,groupedOpenCv=grouped,jointSurfaceOpenCv=joint,
-                            aiSurfaceOpenCv=false,aiGapCleanup=false),applicationContext){message->
-                                runOnUiThread{status.text="$name: $message"}
-                            }
-                        entry.put("status","executed").put("resultBytes",out.length())
-                        if(out.isFile&&out.length()>0){
-                            try{entry.put("galleryUri",saveBenchmarkImage(out,"UltraTone-$name-${System.currentTimeMillis()}.jpg").toString())}
-                            catch(e:Exception){entry.put("galleryError",e.message?:e.javaClass.simpleName)}
-                        }
-                    }catch(e:Exception){
-                        entry.put("status","failed").put("error",e.message?:e.javaClass.simpleName)
-                    }catch(e:OutOfMemoryError){
-                        entry.put("status","failed").put("error","Out of memory")
-                    }
-                    entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
-                    results.put(entry)
-                }
                 manifest.put("results",results)
                 manifest.put("notImplemented",org.json.JSONArray(listOf(
                     "Hugin","original Robust Elastic Warping solver","SOFIMA","UDIS++","global optical flow solver"
