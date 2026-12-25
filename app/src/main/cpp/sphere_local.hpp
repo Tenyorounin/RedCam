@@ -514,7 +514,7 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
         }
         if(!changed)break;
     }
-    // On the ground only, optimize an entire continuous boundary at
+    // On ground, middle-ring storefronts and upper-ring beams, optimize an entire continuous boundary at
     // once. Independent cell updates cannot move a seam across several
     // pavers to a less visible path. This bounded DP never warps a source:
     // it chooses which already projected, genuinely covered pixel to use.
@@ -591,11 +591,18 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
     };
     for(int ia=0;ia<int(frames.size());++ia)for(int ib=0;ib<int(frames.size());++ib){
         const auto& a=frames[ia];const auto& b=frames[ib];
-        if(!a.ground||!b.ground||a.target<1||a.target>8||b.target<1||b.target>8||
-           (std::abs(a.target-b.target)!=1&&std::abs(a.target-b.target)!=7))continue;
+        const bool ground=a.ground&&b.ground&&a.target>=1&&a.target<=8&&b.target>=1&&b.target<=8;
+        const bool middle=a.target>=9&&a.target<=18&&b.target>=9&&b.target<=18;
+        const bool upper=a.target>=19&&a.target<=26&&b.target>=19&&b.target<=26;
+        if(!(ground||middle||upper))continue;
+        const int ringSize=ground||upper?8:10;
+        const int separation=std::abs(a.target-b.target);
+        if(separation!=1&&separation!=ringSize-1)continue;
         std::vector<Point> run;
         auto flush=[&](){solvePath(run,short(ia),short(ib));run.clear();};
-        for(int y=int(h*.57f);y<h-10;++y){
+        const int start=ground?int(h*.57f):upper?int(h*.10f):int(h*.36f);
+        const int end=ground?h-10:upper?int(h*.46f):int(h*.75f);
+        for(int y=start;y<end;++y){
             int cut=-1,count=0;
             for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)==ia&&plan.labels.at<short>(y,wrap(x+1))==ib){cut=x;++count;}
             if(count!=1){flush();continue;}
@@ -603,7 +610,7 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
             run.emplace_back(cut,y);
         }flush();
     }
-    if(plan.groundPaths)report("OpenCV: optimized "+std::to_string(plan.groundPaths)+" continuous paving seam paths");
+    if(plan.groundPaths)report("OpenCV: optimized "+std::to_string(plan.groundPaths)+" continuous structural seam paths");
     for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)!=cells[y*w+x].v[0].id)++plan.moved;
     return plan;
 }
