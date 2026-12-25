@@ -12,6 +12,7 @@
 #include <sstream>
 #include <cstdint>
 #include <opencv2/dnn.hpp>
+#include "sphere_line_registration.hpp"
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -668,8 +669,9 @@ protected:
 
 class ReportingBundleAdjuster : public cv::detail::BundleAdjusterRay {
     StageReporter report_;
+    const std::vector<cv::Mat>& sourceImages_;
 public:
-    ReportingBundleAdjuster(const StageReporter& report,int maxIterations):report_(report){
+    ReportingBundleAdjuster(const StageReporter& report,int maxIterations,const std::vector<cv::Mat>& images):report_(report),sourceImages_(images){
         if(maxIterations>0) setTermCriteria(cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,maxIterations,1e-6));
     }
 protected:
@@ -755,6 +757,11 @@ protected:
                     std::to_string(afterHeld*180/CV_PI));
                 if(accepted)for(int i=0;i<n;++i)cv::Mat(rotations[i]).convertTo(cameras[i].R,CV_32F);
             }else report_("RotationGraph: insufficient independent inlier rays; baseline retained");
+        }
+        if(ok){
+            try{sphere_line_registration::refine(sourceImages_,features,pairs,cameras,report_);}
+            catch(const cv::Exception& e){report_(std::string("StructuralRegistration: OpenCV error, baseline retained: ")+e.what());}
+            catch(const std::exception& e){report_(std::string("StructuralRegistration: error, baseline retained: ")+e.what());}
         }
         report_("OpenCV: camera optimization complete");
         return ok;
@@ -1514,7 +1521,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 groupedFallback=true;
                 reportStage("OpenCV: retrying with standard full-image camera initialization");
             }
-            stitcher->setBundleAdjuster(makePtr<ReportingBundleAdjuster>(reportStage,maxIterations));
+            stitcher->setBundleAdjuster(makePtr<ReportingBundleAdjuster>(reportStage,maxIterations,images));
             stitcher->setRegistrationResol(-1);
             stitcher->setCompositingResol(-1);
             stitcher->setWarper(makePtr<cv::SphericalWarper>());
