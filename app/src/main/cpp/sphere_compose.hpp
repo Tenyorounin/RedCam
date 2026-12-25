@@ -213,131 +213,261 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 #include "sphere_upper.hpp"
 #include "sphere_floor_recovery.hpp"
 #include "sphere_joint_ground.hpp"
-// REW ablation: regularized thin-plate spline on verified spherical
-// overlap residuals, with balanced spatial support and no extrapolation.
-// REW measures the entire shared spherical footprint, independently of
-// seam ownership. Bidirectional LK rejects unrepeatable feature tracks.
-static std::vector<LocalMatch> rewOverlapMatches(const std::vector<Frame>& frames,
-                                                 const std::function<void(const std::string&)>& report){
+// Structural REW: distributed, bidirectional corner tracks and independent
+// horizontal/vertical edge-normal profiles. A straight edge constrains only
+// its normal; it cannot invent a displacement along a featureless beam.
+struct RewMatch {
+    LocalMatch m;
+    bool x=true,y=true;
+};
+static float rewMedian(std::vector<float> values){
+    auto mid=values.begin()+values.size()/2;
+    std::nth_element(values.begin(),mid,values.end());return *mid;
+}
+static float rewWrap(float x){
+    while(x<0)x+=localW;while(x>=localW)x-=localW;return x;
+}
+static float rewDx(float x,float y){
+    float d=x-y;while(d>localW/2)d-=localW;while(d<-localW/2)d+=localW;return d;
+}
+static std::vector<RewMatch> rewOverlapMatches(const std::vector<Frame>& frames,
+        const std::function<void(const std::string&)>& report){
     const int n=int(frames.size());
     std::vector<ProjectedPatch> patches(n);
-    for(int i=0;i<n;++i)patches[i]=projectedPatch(frames[i]);
-    std::vector<LocalMatch> result;
-    int tested=0;
+    for(int i=0;i<n;++i)patches[i]=projectedPatch(frames[i],nullptr,-1,true);
+    std::vector<RewMatch> result;
+    int tested=0,cornerCount=0,edgeCount=0;
+    constexpr int cell=56;
     for(int a=0;a<n;++a)for(int b=a+1;b<n;++b){
         const auto& pa=patches[a];const auto& pb=patches[b];
         if(pa.high.empty()||pb.high.empty())continue;
-        Rect overlap=pa.roi&pb.roi&Rect(localPad,24,localW,localH-48);
-        if(overlap.area()<12000)continue;
+        Rect overlap=pa.roi&pb.roi&Rect(0,24,localW+2*localPad,localH-48);
+        if(overlap.area()<2400)continue;
+        Mat aa,bb,valid;
+        Rect ra(overlap.x-pa.roi.x,overlap.y-pa.roi.y,overlap.width,overlap.height);
+        Rect rb(overlap.x-pb.roi.x,overlap.y-pb.roi.y,overlap.width,overlap.height);
+        bitwise_and(pa.valid(ra),pb.valid(rb),valid);
+        if(countNonZero(valid)<1300)continue;
+        pa.high(ra).convertTo(aa,CV_8U,6.,128.);
+        pb.high(rb).convertTo(bb,CV_8U,6.,128.);
+        // Prevent the boundary of an invalid footprint from becoming a feature.
+        aa.setTo(128,valid==0);bb.setTo(128,valid==0);
         ++tested;
-        Mat aa=Mat::zeros(overlap.size(),CV_8U),bb=Mat::zeros(overlap.size(),CV_8U);
-        Mat valid=Mat::zeros(overlap.size(),CV_8U);
-        for(int y=0;y<overlap.height;++y)for(int x=0;x<overlap.width;++x){
-            int u=x+overlap.x,v=y+overlap.y;
-            if(!pa.patch(u,v)||!pb.patch(u,v))continue;
-            aa.at<uchar>(y,x)=saturate_cast<uchar>(pa.high.at<float>(v-pa.roi.y,u-pa.roi.x)*6+128);
-            bb.at<uchar>(y,x)=saturate_cast<uchar>(pb.high.at<float>(v-pb.roi.y,u-pb.roi.x)*6+128);
-            valid.at<uchar>(y,x)=255;
-        }
         std::vector<Point2f> features,forward,backward;
-        goodFeaturesToTrack(aa,features,700,.008,12,valid);
-        if(features.size()<12)continue;
-        std::vector<uchar> ok,reverse;std::vector<float> error,reverseError;
-        calcOpticalFlowPyrLK(aa,bb,features,forward,ok,error,Size(25,25),3);
-        calcOpticalFlowPyrLK(bb,aa,forward,backward,reverse,reverseError,Size(25,25),3);
-        std::vector<LocalMatch> candidates;
-        for(size_t i=0;i<features.size();++i){
-            if(!ok[i]||!reverse[i]||norm(backward[i]-features[i])>1.5f||
-               norm(forward[i]-features[i])>20.f)continue;
-            int x=cvRound(forward[i].x),y=cvRound(forward[i].y);
-            if(x<0||y<0||x>=valid.cols||y>=valid.rows||!valid.at<uchar>(y,x))continue;
-            Point2f p=features[i]+Point2f(float(overlap.x-localPad),float(overlap.y));
-            candidates.push_back({a,b,p,forward[i]-features[i],1.f});
+        std::vector<RewMatch> candidates;
+        for(int yy=0;yy<overlap.height;yy+=cell)for(int xx=0;xx<overlap.width;xx+=cell){
+            Rect tile(xx,yy,std::min(cell,overlap.width-xx),std::min(cell,overlap.height-yy));
+            if(tile.width<9||tile.height<9||countNonZero(valid(tile))<80)continue;
+            std::vector<Point2f> points;
+            goodFeaturesToTrack(aa(tile),points,14,.009,7.,valid(tile));
+            for(auto p:points)features.push_back(p+Point2f(float(xx),float(yy)));
+            // Up to two independent edge profiles per direction per tile.
+            // Corners alone miss smooth columns, grout and ceiling beams.
+            for(bool horizontal:{false,true}){
+                std::vector<std::pair<float,Point>> keys;
+                for(int y=tile.y+5;y<tile.br().y;y+=10)for(int x=tile.x+5;x<tile.br().x;x+=10){
+                    Point p(x+overlap.x,y+overlap.y);
+                    if(p.x<localPad||p.x>=localPad+localW||!valid.at<uchar>(y,x)||
+                       !profileValid(pb,p,horizontal))continue;
+                    float t=profileTexture(pa,p,horizontal);
+                    if(t>2.5f)keys.push_back({t,p});
+                }
+                std::sort(keys.begin(),keys.end(),[](const auto& l,const auto& r){return l.first>r.first;});
+                std::vector<Point> chosen;
+                int tried=0;
+                for(const auto& key:keys){
+                    if(++tried>8)break;
+                    bool close=false;for(auto p:chosen)if(norm(p-key.second)<18.)close=true;
+                    if(close)continue;
+                    Point q,back;float f1,f2;
+                    if(!profileMatch(pa,pb,key.second,horizontal,q,f1)||
+                       !profileMatch(pb,pa,q,horizontal,back,f2)||norm(back-key.second)>1.5)continue;
+                    Point d=q-key.second;
+                    candidates.push_back({{a,b,Point2f(float(key.second.x-localPad),float(key.second.y)),
+                        Point2f(float(d.x),float(d.y)),.75f*std::min(f1,f2)},!horizontal,horizontal});
+                    chosen.push_back(key.second);if(chosen.size()>=2)break;
+                }
+            }
         }
-        if(candidates.size()<12)continue;
-        // Robust global translation is only a verification gate; the local
-        // residual variation is preserved for the elastic fit.
-        std::vector<float> dx,dy;
-        for(const auto& m:candidates){dx.push_back(m.d.x);dy.push_back(m.d.y);}
-        auto median=[](std::vector<float>& v){auto mid=v.begin()+v.size()/2;std::nth_element(v.begin(),mid,v.end());return *mid;};
-        float mx=median(dx),my=median(dy);
-        std::array<int,48> occupied{};
-        std::vector<LocalMatch> kept;
-        for(const auto& m:candidates){
-            if(norm(m.d-Point2f(mx,my))>7.f)continue;
-            int bx=std::clamp(int(m.p.x*8/localW),0,7),by=std::clamp(int(m.p.y*6/localH),0,5);
-            if(occupied[by*8+bx]++>=8)continue;
-            kept.push_back(m);
+        if(!features.empty()){
+            std::vector<uchar> ok,reverse;std::vector<float> error,reverseError;
+            calcOpticalFlowPyrLK(aa,bb,features,forward,ok,error,Size(25,25),3);
+            calcOpticalFlowPyrLK(bb,aa,forward,backward,reverse,reverseError,Size(25,25),3);
+            for(size_t i=0;i<features.size();++i){
+                if(!ok[i]||!reverse[i]||norm(backward[i]-features[i])>1.5f||
+                   norm(forward[i]-features[i])>20.f||error[i]>32.f)continue;
+                Point2f p=features[i]+Point2f(float(overlap.x-localPad),float(overlap.y));
+                if(p.x<0||p.x>=localW)continue;
+                int x=cvRound(forward[i].x),y=cvRound(forward[i].y);
+                if(x<7||y<7||x>=valid.cols-7||y>=valid.rows-7||!valid.at<uchar>(y,x)||
+                   features[i].x<7||features[i].y<7||features[i].x>=aa.cols-7||features[i].y>=aa.rows-7)continue;
+                // Independently verify the actual matching image patches.
+                Mat u,v;getRectSubPix(aa,Size(11,11),features[i],u);
+                getRectSubPix(bb,Size(11,11),forward[i],v);
+                Mat correlation;matchTemplate(u,v,correlation,TM_CCOEFF_NORMED);
+                float c=correlation.at<float>(0,0);
+                if(!std::isfinite(c)||c<.64f)continue;
+                candidates.push_back({{a,b,p,forward[i]-features[i],c},true,true});
+            }
         }
-        if(kept.size()>=12)result.insert(result.end(),kept.begin(),kept.end());
+        // Different surfaces can have different motion: consensus is local,
+        // not one translation for the whole overlap. Repeated patterns and
+        // moving objects must have several independently verified neighbors.
+        std::vector<RewMatch> kept;
+        for(const auto& q:candidates){
+            std::vector<float> dx,dy;
+            for(const auto& k:candidates){
+                if(&q==&k||std::abs(rewDx(q.m.p.x,k.m.p.x))>70.f||
+                    std::abs(q.m.p.y-k.m.p.y)>70.f||norm(q.m.p-k.m.p)<7.f)continue;
+                if(k.x)dx.push_back(k.m.d.x);if(k.y)dy.push_back(k.m.d.y);
+            }
+            if(q.x&&(dx.size()<2||std::abs(q.m.d.x-rewMedian(dx))>5.f))continue;
+            if(q.y&&(dy.size()<2||std::abs(q.m.d.y-rewMedian(dy))>5.f))continue;
+            kept.push_back(q);
+        }
+        if(kept.size()<8)continue;
+        for(auto q:kept){if(q.x&&q.y)++cornerCount;else ++edgeCount;result.push_back(q);}
     }
-    report("REW: "+std::to_string(result.size())+" verified tracks across "+std::to_string(tested)+" spherical overlaps");
+    report("REW: "+std::to_string(cornerCount)+" corner tracks, "+std::to_string(edgeCount)+
+        " edge normals across "+std::to_string(tested)+" spherical overlaps");
     return result;
 }
 static void applyRew(LocalAlignment& local,const std::vector<Frame>& frames,const std::function<void(const std::string&)>& report){
     const auto distributed=rewOverlapMatches(frames,report);
     const int n=int(local.field.size()),gw=localW/localStep,gh=localH/localStep+1;
     int fitted=0;
+    local.rewApplied.assign(n,0);
+    int corners=0,edges=0;for(const auto& q:distributed){if(q.x&&q.y)++corners;else ++edges;}
+    // Fit independent TPS components so an edge normal never anchors its
+    // unknown tangential displacement. Use a wrapped local chart per image.
     for(int id=0;id<n;++id){
-        std::array<std::vector<std::pair<Point2f,Vec2f>>,48> bins;
-        for(const auto& m:distributed){
-            if(m.a!=id&&m.b!=id)continue;
-            Point2f p=m.p+m.d*.5f;
-            int bx=std::clamp(int(p.x*8/localW),0,7),by=std::clamp(int(p.y*6/localH),0,5);
-            // Symmetric displacement is a global multi-image constraint.
-            Vec2f d(m.d.x*.5f,m.d.y*.5f);
-            if(m.a==id)d=-d;
-            bins[by*8+bx].push_back({p,d});
+        double sinX=0,cosX=0;int total=0;
+        for(const auto& q:distributed)if(q.m.a==id||q.m.b==id){
+            double angle=(q.m.p.x+q.m.d.x*.5f)*2.*CV_PI/localW;
+            sinX+=std::sin(angle);cosX+=std::cos(angle);++total;
         }
-        std::vector<Point2f> points;std::vector<Vec2f> displacements;
-        for(size_t pass=0;pass<8;++pass)for(const auto& bin:bins){
-            if(pass>=bin.size())continue;
-            points.push_back(bin[pass].first);displacements.push_back(bin[pass].second);
-        }
-        if(points.size()<12)continue;
-        int occupied=0;for(const auto& bin:bins)if(!bin.empty())++occupied;
-        if(occupied<4)continue;
-        const int k=int(points.size());
-        // Normalized coordinates improve the conditioning of the TPS solve.
-        Mat A=Mat::zeros(k+3,k+3,CV_64F),B=Mat::zeros(k+3,2,CV_64F);
-        auto kernel=[](double r2){return r2<1e-10?0.:.5*r2*std::log(r2);};
-        for(int i=0;i<k;++i){
-            double x=points[i].x/localW,y=points[i].y/localH;
-            for(int j=0;j<k;++j){
-                double dx=x-points[j].x/localW,dy=y-points[j].y/localH;
-                A.at<double>(i,j)=kernel(dx*dx+dy*dy);
-            }
-            A.at<double>(i,i)+=.002;
-            A.at<double>(i,k)=A.at<double>(k,i)=1.;
-            A.at<double>(i,k+1)=A.at<double>(k+1,i)=x;
-            A.at<double>(i,k+2)=A.at<double>(k+2,i)=y;
-            B.at<double>(i,0)=displacements[i][0];
-            B.at<double>(i,1)=displacements[i][1];
-        }
-        Mat coefficients;
-        if(!cv::solve(A,B,coefficients,DECOMP_SVD))continue;
+        if(total<12)continue;
+        float center=rewWrap(float(std::atan2(sinX,cosX)*localW/(2.*CV_PI)));
         Mat field=Mat::zeros(gh,gw,CV_32FC2);
-        for(int gy=0;gy<gh;++gy)for(int gx=0;gx<gw;++gx){
-            Point2f p(gx*localStep,gy*localStep);
-            double x=p.x/localW,y=p.y/localH;
-            double dx=coefficients.at<double>(k,0)+coefficients.at<double>(k+1,0)*x+coefficients.at<double>(k+2,0)*y;
-            double dy=coefficients.at<double>(k,1)+coefficients.at<double>(k+1,1)*x+coefficients.at<double>(k+2,1)*y;
-            double nearest=1e12;
-            for(int i=0;i<k;++i){
-                double u=x-points[i].x/localW,v=y-points[i].y/localH,r2=u*u+v*v;
-                nearest=std::min(nearest,r2);
-                double w=kernel(r2);
-                dx+=coefficients.at<double>(i,0)*w;
-                dy+=coefficients.at<double>(i,1)*w;
+        bool any=false;
+        for(int axis=0;axis<2;++axis){
+            struct Observation{Point2f p;double d,w;};
+            std::array<std::vector<Observation>,192> bins;
+            for(const auto& q:distributed){
+                const auto& m=q.m;
+                if((m.a!=id&&m.b!=id)||(axis==0?!q.x:!q.y))continue;
+                Point2f p=m.p+m.d*.5f;p.x=rewDx(p.x,center)+localW*.5f;
+                int bx=std::clamp(int(p.x*16/localW),0,15),by=std::clamp(int(p.y*12/localH),0,11);
+                double d=(axis==0?m.d.x:m.d.y)*.5*(m.a==id?-1.:1.);
+                bins[by*16+bx].push_back({p,d,m.confidence});
             }
-            // A sparse area receives no invented displacement.
-            double support=std::clamp((.12-std::sqrt(nearest))/.07,0.,1.);
-            field.at<Vec2f>(gy,gx)=Vec2f(float(dx*support),float(dy*support));
+            std::vector<Observation> points;int occupied=0;
+            for(auto& bin:bins){
+                if(!bin.empty())++occupied;
+                std::sort(bin.begin(),bin.end(),[](const auto& a,const auto& b){return a.w>b.w;});
+                std::vector<Point2f> chosen;
+                for(const auto& p:bin){
+                    bool close=false;for(auto v:chosen)if(norm(v-p.p)<9.)close=true;
+                    if(close)continue;
+                    points.push_back(p);chosen.push_back(p.p);if(chosen.size()>=4)break;
+                }
+            }
+            if(points.size()<10||occupied<3)continue;
+            const int k=int(points.size());
+            Mat A=Mat::zeros(k+3,k+3,CV_64F),B=Mat::zeros(k+3,1,CV_64F);
+            auto kernel=[](double r2){return r2<1e-10?0.:.5*r2*std::log(r2);};
+            for(int i=0;i<k;++i){
+                double x=points[i].p.x/localW,y=points[i].p.y/localH;
+                for(int j=0;j<k;++j){
+                    double dx=x-points[j].p.x/localW,dy=y-points[j].p.y/localH;
+                    A.at<double>(i,j)=kernel(dx*dx+dy*dy);
+                }
+                A.at<double>(i,i)+=.0015/std::max(.3,points[i].w);
+                A.at<double>(i,k)=A.at<double>(k,i)=1.;
+                A.at<double>(i,k+1)=A.at<double>(k+1,i)=x;
+                A.at<double>(i,k+2)=A.at<double>(k+2,i)=y;
+                B.at<double>(i)=points[i].d;
+            }
+            Mat coefficients;
+            if(!cv::solve(A,B,coefficients,DECOMP_SVD)||!checkRange(coefficients))continue;
+            for(int gy=0;gy<gh;++gy)for(int gx=0;gx<gw;++gx){
+                double x=(rewDx(float(gx*localStep),center)+localW*.5f)/localW,y=double(gy*localStep)/localH;
+                double d=coefficients.at<double>(k)+coefficients.at<double>(k+1)*x+coefficients.at<double>(k+2)*y;
+                double nearest=1e12;
+                for(int i=0;i<k;++i){
+                    double u=x-points[i].p.x/localW,v=y-points[i].p.y/localH,r2=u*u+v*v;
+                    nearest=std::min(nearest,r2);d+=coefficients.at<double>(i)*kernel(r2);
+                }
+                double support=std::clamp((.105-std::sqrt(nearest))/.065,0.,1.);
+                field.at<Vec2f>(gy,gx)[axis]=float(std::clamp(d,-12.,12.)*support);
+            }
+            any=true;
         }
-        local.field[id]=field;
-        ++fitted;
+        if(any){local.field[id]=field;local.rewApplied[id]=1;++fitted;}
     }
-    report("REW: fitted spatially supported TPS fields for "+std::to_string(fitted)+"/"+std::to_string(n)+" images");
+    // Jointly reconcile overlapping views, rather than independently asking
+    // each frame to move halfway toward every neighbor. Damped residual
+    // updates use only observed axes and a compact, bounded support radius.
+    for(int pass=0;pass<3;++pass){
+        std::vector<Mat> delta(n),weights(n);
+        for(int i=0;i<n;++i){delta[i]=Mat::zeros(gh,gw,CV_32FC2);weights[i]=Mat::zeros(gh,gw,CV_32FC2);}
+        for(const auto& q:distributed){
+            const auto& m=q.m;Point2f p=m.p+m.d*.5f;
+            Vec2f a=local.baseOffset(m.a,p.x,p.y),b=local.baseOffset(m.b,p.x,p.y);
+            Vec2f residual=Vec2f(m.d.x,m.d.y)-(b-a);
+            if(norm(residual)>15.f)continue;
+            int cx=int(std::floor(p.x/localStep)),cy=int(std::floor(p.y/localStep));
+            for(int oy=-3;oy<=3;++oy)for(int ox=-3;ox<=3;++ox){
+                int y=cy+oy;if(y<0||y>=gh)continue;int x=(cx+ox+gw)%gw;
+                float dx=rewDx(x*localStep,p.x),dy=y*localStep-p.y;
+                float w=smooth((42.f-std::sqrt(dx*dx+dy*dy))/34.f)*m.confidence;
+                for(int axis=0;axis<2;++axis){
+                    if(axis==0?!q.x:!q.y)continue;
+                    float r=std::clamp(residual[axis],-4.f,4.f);
+                    delta[m.a].at<Vec2f>(y,x)[axis]-=w*r;delta[m.b].at<Vec2f>(y,x)[axis]+=w*r;
+                    weights[m.a].at<Vec2f>(y,x)[axis]+=w;weights[m.b].at<Vec2f>(y,x)[axis]+=w;
+                }
+            }
+        }
+        for(int i=0;i<n;++i)if(local.rewApplied[i])
+            for(int y=0;y<gh;++y)for(int x=0;x<gw;++x)for(int axis=0;axis<2;++axis){
+                float& d=local.field[i].at<Vec2f>(y,x)[axis];
+                d=std::clamp(d+.28f*delta[i].at<Vec2f>(y,x)[axis]/(2.f+weights[i].at<Vec2f>(y,x)[axis]),-12.f,12.f);
+            }
+    }
+    // Suppress sharp changes in the displacement gradient, including at
+    // the longitude seam. This preserves straight structures and prevents
+    // a single uncertain observation from locally folding the projection.
+    for(int id=0;id<n;++id)if(local.rewApplied[id]){
+        for(int pass=0;pass<2;++pass){
+            const Mat previous=local.field[id].clone();
+            for(int y=0;y<gh;++y)for(int x=0;x<gw;++x){
+                Vec2f d=previous.at<Vec2f>(y,x),sum(0,0);
+                for(Point p:{Point((x+gw-1)%gw,y),Point((x+1)%gw,y),
+                    Point(x,std::max(0,y-1)),Point(x,std::min(gh-1,y+1))})
+                    sum+=previous.at<Vec2f>(p.y,p.x);
+                Vec2f mean=sum*.25f;
+                Vec2f change=d-mean;
+                double magnitude=norm(change);
+                if(magnitude>1.5)change*=float(1.5/magnitude);
+                local.field[id].at<Vec2f>(y,x)=mean+change*.8f;
+            }
+        }
+    }
+    // Diagnostics distinguish actual REW evidence from legacy seam tracks.
+    local.rewCorners=corners;local.rewEdges=edges;local.rewFitted=fitted;
+    double before=0,after=0;int axes=0;
+    for(const auto& q:distributed){
+        const auto& m=q.m;auto p=m.p+m.d*.5f;
+        Vec2f d=local.baseOffset(m.b,p.x,p.y)-local.baseOffset(m.a,p.x,p.y);
+        for(int axis=0;axis<2;++axis)if(axis==0?q.x:q.y){
+            float target=axis==0?m.d.x:m.d.y;
+            before+=std::abs(target);after+=std::abs(target-d[axis]);++axes;
+        }
+    }
+    local.rewErrorBefore=axes?before/axes:0;local.rewErrorAfter=axes?after/axes:0;
+    report("REW: fitted "+std::to_string(fitted)+"/"+std::to_string(n)+" images; mean measured residual "+
+        std::to_string(local.rewErrorBefore)+" -> "+std::to_string(local.rewErrorAfter)+" px");
 }
 inline float peak(const Vec3f& v){return std::max(v[0],std::max(v[1],v[2]));}
 // Smooth shoulder for upward exposure corrections. Preserve channel ratios,
@@ -352,7 +482,7 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
 struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew=false){
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew=true){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
@@ -407,7 +537,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     alignEdgeProfiles(baseline,result.local,report);
     // REW runs after the legacy line/column geometry modifiers so they cannot
     // overwrite its field before seam planning and final source sampling.
-    if(useRew)applyRew(result.local,baseline,report);
+    if(useRew)applyRew(result.local,frames,report);
     const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // Retain the complete Build 221 geometry, even if subject detection
     // or the optional model is unavailable.
@@ -601,10 +731,3 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     return result;
 }
 } // namespace sphere_render
-
-
-
-
-
-
-

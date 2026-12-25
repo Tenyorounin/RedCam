@@ -22,17 +22,23 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private lateinit var assist: TextView
     private var options=SphereStitcher.Options()
     private fun devPanel(){
-        if(options.openCvOnly){
-            val labels=arrayOf("Use previous correction engine","Fast preview (2048 × 1024)","Export diagnostics","Limit OpenCV camera solve (full sets)","Grouped OpenCV alignment (full sets)","Joint surface correction (uncheck for Build 230)","AI surface depth guidance","Local AI gap fill (requires Joint surface correction)")
-            val checked=booleanArrayOf(false,options.fastPreview,options.diagnostics,options.boundedOpenCvSolve,options.groupedOpenCv,options.jointSurfaceOpenCv,options.aiSurfaceOpenCv,options.aiGapCleanup)
-            android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV • OpenCV only").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
-                .setPositiveButton("Apply"){_,_->options=options.copy(openCvOnly=!checked[0],fastPreview=checked[1],diagnostics=checked[2],targetMatchingMask=false,boundedOpenCvSolve=checked[3],groupedOpenCv=checked[4],jointSurfaceOpenCv=checked[5],aiSurfaceOpenCv=checked[6],aiGapCleanup=checked[7])}
-                .setNegativeButton("Cancel",null).show()
-            return
-        }
-        val labels=arrayOf("Use legacy stitching engine","Fast preview (2048 × 1024)","Local geometric refinement","Exposure compensation","Regional overlap weighting","Joint region selection","Protect depth boundaries","Export diagnostic views","Row-aware geometry","Sensor projection only","Dense cross-row optical flow","Switch back to OpenCV only")
-        val checked=booleanArrayOf(!options.geometry3d,options.fastPreview,options.mesh,options.exposure,options.seam,options.regionSelection,options.preserveDepth,options.diagnostics,options.rowAware,options.sensorOnly,options.denseFlow,false)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV").setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}.setPositiveButton("Apply"){_,_->options=SphereStitcher.Options(geometry3d=!checked[0],fastPreview=checked[1],mesh=checked[2],exposure=checked[3],seam=checked[4],regionSelection=checked[5],preserveDepth=checked[6],diagnostics=checked[7],rowAware=checked[8],sensorOnly=checked[9],denseFlow=checked[10],openCvOnly=checked[11])}.setNegativeButton("Cancel",null).show()
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV")
+            .setItems(arrayOf("Reprocess ZIP","Processing options","Open last sphere","Recover completed sphere")){_,i->
+                when(i){
+                    0->importZip.launch(arrayOf("application/zip","application/octet-stream"))
+                    1->processingOptions()
+                    2->openLastSphere()
+                    3->recoverZip.launch(arrayOf("application/zip","application/octet-stream"))
+                }
+            }.show()
+    }
+    private fun processingOptions(){
+        val labels=arrayOf("Fast preview (2048 × 1024)","Export diagnostics","Local AI gap fill")
+        val checked=booleanArrayOf(options.fastPreview,options.diagnostics,options.aiGapCleanup)
+        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere processing")
+            .setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
+            .setPositiveButton("Apply"){_,_->options=options.copy(fastPreview=checked[0],diagnostics=checked[1],aiGapCleanup=checked[2])}
+            .setNegativeButton("Cancel",null).show()
     }
     private lateinit var guide: View
     private lateinit var directory: File
@@ -62,175 +68,13 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         }
     private var sensorWidthMm=0.0
     private var sensorHeightMm=0.0
-    private var lastZip: File? = null
     private var lastPublicUri: android.net.Uri? = null
     @Volatile private var lastSphereUri: android.net.Uri? = null
     @Volatile private var lastSphereCopy: File? = null
     private data class PublishedSphere(val uri:android.net.Uri,val location:String,val name:String,val isPublic:Boolean)
     private var documentTree: android.net.Uri? = null
-    private val chooseDocuments = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if(uri!=null) {
-            try {
-                contentResolver.takePersistableUriPermission(uri,android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                documentTree=uri
-                getPreferences(MODE_PRIVATE).edit().putString("sphereDocumentTree",uri.toString()).apply()
-                status.text="Dataset folder configured. Start a sphere."
-                lastZip?.let { zip -> Thread { try { lastPublicUri=saveDataset(zip); runOnUiThread { status.text="Dataset copied to Documents" } } catch(e:Exception){runOnUiThread{status.text="Dataset copy failed: "+e.message}} }.start() }
-            } catch(e:Exception){status.text="Folder permission failed: "+e.message}
-        }
-    }
     private val importZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
         if(uri!=null && !active && !busy && !processing) reprocess(uri)
-    }
-    private val benchmarkZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
-        if(uri!=null && !active && !busy && !processing) benchmarkSphere(uri)
-    }
-    // Run each available, genuinely distinct native pipeline in its own
-    // directory. This is a diagnostic benchmark, not a claim to execute
-    // Hugin, APAP, SOFIMA, REW or UDIS++ libraries.
-    private fun saveBenchmarkImage(file:File,name:String):android.net.Uri {
-        require(file.isFile&&file.length()>0){"Benchmark image missing"}
-        val values=android.content.ContentValues().apply{
-            put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,name)
-            put(android.provider.MediaStore.Images.Media.MIME_TYPE,"image/jpeg")
-            put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,"Pictures/UltraTone/")
-            put(android.provider.MediaStore.Images.Media.IS_PENDING,1)
-        }
-        val uri=contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values)
-            ?:error("Cannot create UltraTone gallery image")
-        try{
-            contentResolver.openOutputStream(uri)?.use{out->file.inputStream().use{it.copyTo(out)}}
-                ?:error("Cannot write gallery image")
-            values.clear();values.put(android.provider.MediaStore.Images.Media.IS_PENDING,0)
-            contentResolver.update(uri,values,null,null)
-            return uri
-        }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
-    }
-    private fun benchmarkSphere(uri:android.net.Uri){
-        processing=true
-        Thread {
-            val root=File(cacheDir,"sphere-benchmark-"+System.currentTimeMillis()).apply{mkdirs()}
-            val manifest=org.json.JSONObject().put("schema",1).put("kind","ultratone-native-ablation")
-            val results=org.json.JSONArray()
-            try {
-                val source=File(root,"source").apply{mkdirs()}
-                var bytes=0L;var count=0
-                java.util.zip.ZipInputStream(contentResolver.openInputStream(uri) ?: error("Cannot open dataset")).use { input ->
-                    while(true){
-                        val entry=input.nextEntry ?: break
-                        require(++count<=100){"Too many entries"}
-                        if(!entry.isDirectory && entry.name.matches(Regex("frame-[0-9]+\\.(jpg|json)"))){
-                            File(source,entry.name).outputStream().use{out->
-                                val buffer=ByteArray(65536)
-                                while(true){
-                                    val n=input.read(buffer)
-                                    if(n<0)break
-                                    bytes+=n
-                                    require(bytes<=600_000_000L){"Dataset too large"}
-                                    out.write(buffer,0,n)
-                                }
-                            }
-                        }
-                        input.closeEntry()
-                    }
-                }
-                val frames=source.listFiles()?.filter{it.extension=="jpg"}?.sortedBy{it.nameWithoutExtension.substringAfter("frame-").toIntOrNull() ?: Int.MAX_VALUE} ?: emptyList()
-                require(frames.size>=2){"No usable JPEG frames"}
-                manifest.put("frames",frames.size)
-                // Independent pairwise geometry experiments. Outputs are
-                // overlays, not full spherical panoramas.
-                val pairTests=listOf(
-                    "04-apap-moving-dlt" to 1,
-                    "05-regularized-elastic-baseline" to 2,
-                    "06-klt-line-tracking" to 3
-                )
-                for((name,mode) in pairTests){
-                    val entry=JSONObject().put("name",name).put("scope","pairwise diagnostic")
-                    val dir=File(root,name).apply{mkdirs()}
-                    val started=android.os.SystemClock.elapsedRealtime()
-                    val comparisons=org.json.JSONArray()
-                    runOnUiThread{status.text="Benchmark: $name"}
-                    // Capture targets: bottom pole 0, lower 1..8,
-                    // horizon 9..18, upper 19..26, top pole 27.
-                    // Choose neighbors in each ring, including wraparound.
-                    val rings=listOf(Triple("lower",1,8),Triple("middle",9,18),Triple("upper",19,26))
-                    val selected=mutableListOf<Triple<String,Int,Int>>()
-                    if(frames.size==28){
-                        for((ring,first,last) in rings)
-                            for(i in first..last)
-                                selected.add(Triple(ring,i,if(i==last)first else i+1))
-                        // At matching azimuths, compare adjacent elevation rings.
-                        for(i in 0 until 8){
-                            selected.add(Triple("lower-middle",1+i,9+((i*10+4)/8)%10))
-                            selected.add(Triple("middle-upper",9+((i*10+4)/8)%10,19+i))
-                        }
-                    }else{
-                        for(i in 0 until minOf(frames.size-1,8))
-                            selected.add(Triple("sequential",i,i+1))
-                    }
-                    for((index,pair) in selected.withIndex()){
-                        val (ring,first,second)=pair
-                        runOnUiThread{status.text="$name: $ring ${index+1}/${selected.size}"}
-                        val output=File(dir,"$ring-$first-$second.jpg")
-                        val matched=SphereNative.benchmarkPair(frames[first].absolutePath,
-                            frames[second].absolutePath,output.absolutePath,mode)
-                        val comparison=JSONObject().put("ring",ring).put("first",first)
-                            .put("second",second).put("matches",matched)
-                            .put("status",if(matched>=12&&output.isFile)"executed" else "failed")
-                        if(matched>=12&&output.isFile){
-                            val prefix=output.nameWithoutExtension
-                            val products=listOf(
-                                "stitched" to output,
-                                "overlay" to File(dir,"$prefix-overlay.jpg"),
-                                "matches" to File(dir,"$prefix-matches.jpg")
-                            )
-                            val savedFiles=org.json.JSONArray()
-                            for((kind,file) in products){
-                                if(!file.isFile)continue
-                                val galleryName="UltraTone-$name-$ring-$first-$second-$kind-${System.currentTimeMillis()}.jpg"
-                                try{
-                                    val saved=saveBenchmarkImage(file,galleryName)
-                                    savedFiles.put(JSONObject().put("type",kind)
-                                        .put("name",galleryName).put("uri",saved.toString()))
-                                }catch(e:Exception){
-                                    savedFiles.put(JSONObject().put("type",kind)
-                                        .put("error",e.message?:e.javaClass.simpleName))
-                                }
-                            }
-                            comparison.put("galleryFiles",savedFiles)
-                        }
-                        comparisons.put(comparison)
-                    }
-                    entry.put("status",if((0 until comparisons.length()).any{
-                        comparisons.getJSONObject(it).optString("status")=="executed"
-                    })"executed" else "failed")
-                    entry.put("pairs",comparisons)
-                    entry.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
-                    results.put(entry)
-                }
-                manifest.put("results",results)
-                manifest.put("notImplemented",org.json.JSONArray(listOf(
-                    "Hugin","original Robust Elastic Warping solver","SOFIMA","UDIS++","global optical flow solver"
-                )))
-                File(root,"manifest.json").writeText(manifest.toString(2))
-                val archive=File(cacheDir,"ultratone-benchmark-"+System.currentTimeMillis()+".zip")
-                java.util.zip.ZipOutputStream(archive.outputStream()).use{zip->
-                    root.walkTopDown().filter{it.isFile && !it.name.matches(Regex("frame-[0-9]+\\.(jpg|json)"))}
-                        .forEach{file->
-                            zip.putNextEntry(java.util.zip.ZipEntry(file.relativeTo(root).invariantSeparatorsPath))
-                            file.inputStream().use{it.copyTo(zip)}
-                            zip.closeEntry()
-                        }
-                }
-                saveDataset(archive)
-                runOnUiThread{status.text="Benchmark ZIP saved: ${archive.name}"}
-            }catch(e:Exception){
-                runOnUiThread{status.text="Benchmark failed: "+(e.message?:e.javaClass.simpleName)}
-            }finally{
-                root.deleteRecursively()
-                runOnUiThread{processing=false}
-            }
-        }.start()
     }
     private val recoverZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
         if(uri!=null && !active && !busy && !processing) recoverSphere(uri)
@@ -256,18 +100,13 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     }
                 }
                 val frames=work.listFiles()?.filter{it.extension=="jpg"} ?: emptyList()
-                require(frames.isNotEmpty() && (options.openCvOnly || frames.all{File(work,it.nameWithoutExtension+".json").isFile})){"Missing source frames or poses"}
+                require(frames.isNotEmpty()){"Missing source frames or poses"}
                 val output=File(work,"result.tmp")
                 SphereStitcher.stitch(work,output,options,applicationContext){msg->runOnUiThread{status.text=msg}}
-                val saved=publishSphere(output,"UltraTone-sphere-reprocessed-"+System.currentTimeMillis()+".jpg",work)
-                val rew=File(output.absolutePath+".rew.jpg")
-                if(rew.isFile){
-                    val rewSaved=publishSphere(rew,"UltraTone-Sphere-REW-"+System.currentTimeMillis()+".jpg",work)
-                    android.util.Log.i("UltraToneSphere","REW saved: "+rewSaved.location)
-                }
+                val saved=publishSphere(output,"UltraTone-REW-reprocessed-"+System.currentTimeMillis()+".jpg",work)
                 retained=true
                 val summary=openCvFrameSummary(work) ?: "Reprocessed ${frames.size} images"
-                runOnUiThread{status.text="$summary • ${saved.location} • More > Open last sphere"}
+                runOnUiThread{status.text="$summary • ${saved.location} • DEV > Open last sphere"}
             }catch(e:Exception){runOnUiThread{status.text="Reprocess failed: "+e.message}}
             finally{
                 val diagnostic=runCatching{exportSphereDiagnostics(work)}
@@ -392,14 +231,6 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         button("Undo") { if (!busy && !processing && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); tileRotations.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
         button("Finish") { if (!busy && !processing) { active=false; assist.visibility=View.GONE; exportDataset() } }
         button("DEV") { if(!active && !busy && !processing) devPanel() }
-        button("More") { if(!active && !busy && !processing) android.app.AlertDialog.Builder(this).setItems(arrayOf("Reprocess ZIP","Open last sphere","Recover sphere from diagnostics ZIP","Share dataset","Choose folder","Benchmark dataset ZIP")){_,i->when(i){
-            0->importZip.launch(arrayOf("application/zip","application/octet-stream"))
-            1->openLastSphere()
-            2->recoverZip.launch(arrayOf("application/zip","application/octet-stream"))
-            3->lastZip?.let{shareDataset(it)}
-            4->chooseDocuments.launch(android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADocuments"))
-            5->benchmarkZip.launch(arrayOf("application/zip","application/octet-stream"))
-        }}.show() }
         button("Back") { if (!busy && !processing) finish() }
         controls.addView(buttons)
         root.addView(controls,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
@@ -531,12 +362,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 var saved:PublishedSphere?=null
                 try {
                     SphereStitcher.stitch(directory,output,options,applicationContext){ msg -> runOnUiThread { status.text=msg } }
-                    saved=publishSphere(output,"UltraTone-"+directory.name+"-Baseline.jpg",directory)
-                    val rew=File(output.absolutePath+".rew.jpg")
-                    if(rew.isFile){
-                        val rewSaved=publishSphere(rew,"UltraTone-"+directory.name+"-REW.jpg",directory)
-                        android.util.Log.i("UltraToneSphere","REW saved: "+rewSaved.location)
-                    }
+                    saved=publishSphere(output,"UltraTone-"+directory.name+"-REW.jpg",directory)
                 } catch(e:Exception){stitchError=e.message ?: "Unknown stitching or saving error"}
                 finally { if(saved!=null)output.delete() }
                 val diagnostic=runCatching{exportSphereDiagnostics(directory)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
@@ -544,13 +370,12 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 if(lastPublicUri!=null && datasetError==null) directory.deleteRecursively()
                 runOnUiThread {
                     if(isFinishing || isDestroyed) return@runOnUiThread
-                    lastZip=zip
                     active=false
                     val count=done.size
                     tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); tileRotations.clear(); done.clear(); targets.clear()
                     origin=null; previous=null; stableSince=0L; processing=false
                     guide.invalidate()
-                    status.text=listOfNotNull(if(stitchError==null) listOfNotNull(summary,saved?.location,"More > Open last sphere").joinToString(" • ") else "Sphere processing or saving failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately; tap Folder or Share: $datasetError",diagnostic.getOrNull()?.let{"Diagnostics ZIP saved: $it"} ?: if(diagnostic.isFailure)"Diagnostics export failed" else null).joinToString(" • ")
+                    status.text=listOfNotNull(if(stitchError==null) listOfNotNull(summary,saved?.location,"DEV > Open last sphere").joinToString(" • ") else "Sphere processing or saving failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately: $datasetError",diagnostic.getOrNull()?.let{"Diagnostics ZIP saved: $it"} ?: if(diagnostic.isFailure)"Diagnostics export failed" else null).joinToString(" • ")
                 }
             } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
         }.start()
@@ -625,22 +450,6 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     "UltraTone-Geometry="+variant)
                 saveAttributes()
             }
-            work?.let { folder ->
-                val manifest=File(folder,"sphere-comparison-manifest.json")
-                val record=if(manifest.isFile())runCatching{JSONObject(manifest.readText())}.getOrNull()
-                    ?:JSONObject() else JSONObject()
-                record.put("schema",1).put("comparison","full spherical compositor")
-                    .put("globalCameraSolveShared",true)
-                    .put("variantDefinition",JSONObject()
-                        .put("BASELINE","existing global and local alignment")
-                        .put("REW","full-overlap tracked TPS refinement after legacy line alignment"))
-                val outputs=record.optJSONObject("outputs")?:JSONObject()
-                outputs.put(variant,JSONObject().put("name",name)
-                    .put("sha256",digest(output.inputStream()).joinToString(""){"%02x".format(it.toInt() and 255)})
-                    .put("bytes",output.length()))
-                record.put("outputs",outputs)
-                manifest.writeText(record.toString(2))
-            }
             val exif=androidx.exifinterface.media.ExifInterface(output.absolutePath)
             result.put("renderedBytes",output.length())
                 .put("exifDateTimeOriginal",exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)?:JSONObject.NULL)
@@ -669,7 +478,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 val media=android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 val downloads=android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
                 // Same filename format and Pictures path as ordinary photos.
-                val galleryName="UltraTone-"+System.currentTimeMillis()+".jpg"
+                val galleryName=name
                 publishToCollection(savedCopy,originalHash,galleryName,media,"Pictures/UltraTone",attempts)
                     ?:publishToCollection(savedCopy,originalHash,name,downloads,"Download/UltraTone/PhotoSphere/",attempts)
             }else null
@@ -783,7 +592,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val copy=lastSphereCopy?:prefs.getString("lastSphereCopy",null)?.let{File(it)}
         val uri=preferred?.takeIf{u->runCatching{contentResolver.openFileDescriptor(u,"r")?.use{true}?:false}.getOrDefault(false)}
             ?:copy?.takeIf{it.isFile}?.let{androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",it)}
-        if(uri==null){status.text="No retained sphere. Use More > Recover sphere from diagnostics ZIP.";return}
+        if(uri==null){status.text="No retained sphere. Use DEV > Recover completed sphere.";return}
         val intent=android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
             setDataAndType(uri,"image/jpeg")
             clipData=android.content.ClipData.newRawUri("Photo Sphere",uri)
@@ -818,14 +627,14 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 }
                 require(found){"Diagnostics ZIP contains no completed result.jpg"}
                 val saved=publishSphere(temp,"UltraTone-sphere-recovered-"+System.currentTimeMillis()+".jpg",null)
-                runOnUiThread{status.text="${saved.location} • More > Open last sphere"}
+                runOnUiThread{status.text="${saved.location} • DEV > Open last sphere"}
             }catch(e:Exception){runOnUiThread{status.text="Recovery failed: "+(e.message?:"Unknown error")}}
             finally{temporary?.delete();runOnUiThread{processing=false}}
         }.start()
     }
     private fun openCvFrameSummary(work:File):String? = runCatching{
         val data=org.json.JSONObject(File(work,"sphere-diagnostics/report.json").readText())
-        if(data.optString("engine")!="OpenCV-only")return@runCatching null
+        if(data.optString("engine")!="OpenCV-REW")return@runCatching null
         val ai=data.optJSONObject("aiVisualCleanup")
         val fill=when {
             !data.optBoolean("aiVisualCleanupRequested") -> "AI fill off"
@@ -864,7 +673,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             catch(e:Exception){android.provider.DocumentsContract.deleteDocument(contentResolver,uri);throw e}
             return uri
         }
-        if(android.os.Build.VERSION.SDK_INT<29) error("Choose Documents using Folder")
+        if(android.os.Build.VERSION.SDK_INT<29) error("Android 10 or later required for automatic dataset export")
         val values=android.content.ContentValues().apply {
             put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,zip.name)
             put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/zip")
@@ -878,9 +687,5 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         } catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
         return uri
     }
-    private fun shareDataset(zip: File) {
-        val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",zip)
-        val intent=android.content.Intent(android.content.Intent.ACTION_SEND).apply { type="application/zip"; putExtra(android.content.Intent.EXTRA_STREAM,uri); addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        startActivity(android.content.Intent.createChooser(intent,"Share sphere dataset"))
-    }
+
 }

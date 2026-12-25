@@ -13,40 +13,9 @@
 #include <cstdint>
 #include <opencv2/dnn.hpp>
 #include "sphere_line_registration.hpp"
-#include "sphere_benchmark.hpp"
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
-extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_blend(JNIEnv* env,jobject,jstring dir,jint count,jint width,jint height,jstring output,jboolean exposure,jboolean seams){
-try{
- const auto root=str(env,dir);
- auto load=[&](int i){Mat m=imread(root+"/warp-"+std::to_string(i)+".png",IMREAD_UNCHANGED);if(m.empty()||m.channels()!=4)throw std::runtime_error("Invalid warped image");return m;};
- std::vector<Point> corners(count,Point(0,0));
- std::vector<UMat> images(count),masks(count);
- const Size low(width/4,height/4);
- for(int i=0;i<count;i++){
-   Mat rgba=load(i),small,bgr,alpha;resize(rgba,small,low,0,0,INTER_NEAREST);cvtColor(small,bgr,COLOR_BGRA2BGR);extractChannel(small,alpha,3);threshold(alpha,alpha,0,255,THRESH_BINARY);bgr.copyTo(images[i]);alpha.copyTo(masks[i]);
- }
- Ptr<ExposureCompensator> comp=exposure?ExposureCompensator::createDefault(ExposureCompensator::GAIN_BLOCKS):ExposureCompensator::createDefault(ExposureCompensator::NO);
- comp->feed(corners,images,masks);
- std::vector<UMat> floats(count);
- for(int i=0;i<count;i++){comp->apply(i,corners[i],images[i],masks[i]);images[i].convertTo(floats[i],CV_32F);}
- if(seams){GraphCutSeamFinder finder(GraphCutSeamFinderBase::COST_COLOR_GRAD);finder.find(floats,corners,masks);}
- floats.clear();images.clear();
- MultiBandBlender blender(false,5);blender.prepare(Rect(0,0,width,height));
- for(int i=0;i<count;i++){
-   Mat rgba=load(i),bgr,alpha,mask,expanded,shortImage;
-   cvtColor(rgba,bgr,COLOR_BGRA2BGR);extractChannel(rgba,alpha,3);threshold(alpha,alpha,0,255,THRESH_BINARY);
-   comp->apply(i,Point(0,0),bgr,alpha);
-   dilate(masks[i].getMat(ACCESS_READ),expanded,Mat(),Point(-1,-1),2);
-   resize(expanded,mask,Size(width,height),0,0,INTER_LINEAR);bitwise_and(mask,alpha,mask);
-   bgr.convertTo(shortImage,CV_16S);blender.feed(shortImage,mask,Point(0,0));
- }
- Mat result,mask,finalImage;blender.blend(result,mask);result.convertTo(finalImage,CV_8U);
- std::vector<uchar> bytes; if(!imencode(".jpg",finalImage,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed"); std::ofstream stream(str(env,output),std::ios::binary);stream.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());if(!stream)throw std::runtime_error("JPEG write failed");
-}catch(const std::exception& e){jclass c=env->FindClass("java/lang/IllegalStateException");env->ThrowNew(c,e.what());}
-}
-
 #include <opencv2/stitching.hpp>
 #include <opencv2/stitching/detail/warpers.hpp>
 #include <opencv2/stitching/detail/util.hpp>
@@ -1825,7 +1794,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
              <<",\"orientationMethod\":\"middle-ring plane with upper/lower sign\",\"relativeCameraGeometryChanged\":false"
-             <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
+             <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.rewFitted>0||localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
              <<",\"sensorDirectionGuidanceAvailable\":false,\"acceptedLocalMeshes\":"<<std::count_if(localDiagnostics.accepted.begin(),localDiagnostics.accepted.end(),[](int n){return n>0;})<<",\"freeFormMeshDisabled\":true,\"boundedMeasuredOffsets\":true"
              <<",\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoveragePlacements\":"<<rejectedCoveragePlacements
              <<",\"compositor\":\"direct_output_strip_verified_point_coherent_band_and_seam_composition\",\"graphCutDisabled\":true,\"multibandDisabled\":true,\"contrastAwareNarrowFeather\":true"
@@ -1836,6 +1805,11 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"floorRecovery\":"<<poleRecovery.diagnostics
               <<",\"jointGroundCorrection\":"<<jointResult.diagnostics
              <<",\"primaryCoverageBeforeFloorExpansion\":"<<beforeFloorExpansionCoverage
+             <<",\"rew\":{\"cornerTracks\":"<<localDiagnostics.rewCorners
+             <<",\"edgeNormalTracks\":"<<localDiagnostics.rewEdges
+             <<",\"fittedFrames\":"<<localDiagnostics.rewFitted
+             <<",\"meanMeasuredResidualBefore\":"<<localDiagnostics.rewErrorBefore
+             <<",\"meanMeasuredResidualAfter\":"<<localDiagnostics.rewErrorAfter<<"}"
              <<",\"verifiedEdgeNormalMeasurements\":"<<localDiagnostics.edgeMeasurements.size()
              <<",\"coherentForegroundBands\":"<<localDiagnostics.bands.size()
              <<",\"compositionStripRows\":64,\"compositionThreads\":"<<cv::getNumThreads()
@@ -1929,18 +1903,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             f<<"]}}";
         };
         saveProjection("oriented");
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage);
-        // Full-pipeline ablation uses the same solved cameras and source frames.
-        // Render the REW variant independently, preserving baseline output.
-        reportStage("REW: rendering full spherical comparison");
-        auto rewComposed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true);
-        const std::string baselinePath=str(env,output);
-        const std::string rewPath=baselinePath+".rew.jpg";
-        if(!cv::imwrite(rewPath,rewComposed.image,{cv::IMWRITE_JPEG_QUALITY,95}))
-            throw std::runtime_error("REW panorama write failed");
-        cv::imwrite(diagnosticRoot+"/rew-coverage.png",rewComposed.mask);
-        rewComposed.image.release();rewComposed.mask.release();
-
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true);
         upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
         if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}
@@ -1980,111 +1943,4 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         jclass c=env->FindClass("java/lang/IllegalStateException");
         env->ThrowNew(c,e.what());
     }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-extern "C" JNIEXPORT jint JNICALL Java_ca_pwalker_ultratone_SphereNative_benchmarkPair(
-    JNIEnv* env,jobject,jstring first,jstring second,jstring output,jint mode){
-    try{
-        cv::Mat a=cv::imread(str(env,first)),b=cv::imread(str(env,second));
-        if(a.empty()||b.empty())return -1;
-        const double scale=std::min(1.,640./std::max(a.cols,a.rows));
-        cv::resize(a,a,cv::Size(),scale,scale);
-        cv::resize(b,b,a.size());
-        auto matches=sphere_benchmark::correspondences(a,b,mode==3);
-        if(mode==3&&matches.size()<12){
-            // Wide-angle ring neighbors can exceed LK's convergence basin.
-            // Seed pyramidal KLT with descriptor-discovered displacement,
-            // then verify the forward/backward optical-flow tracks.
-            auto seeds=sphere_benchmark::descriptorMatches(a,b);
-            if(seeds.size()>=12){
-                cv::Mat ga,gb;
-                cv::cvtColor(a,ga,cv::COLOR_BGR2GRAY);
-                cv::cvtColor(b,gb,cv::COLOR_BGR2GRAY);
-                std::vector<cv::Point2f> first,second,back;
-                for(const auto& m:seeds){first.push_back(m.a);second.push_back(m.b);}
-                std::vector<uchar> ok,reverseOk;
-                std::vector<float> error,reverseError;
-                cv::calcOpticalFlowPyrLK(ga,gb,first,second,ok,error,
-                    cv::Size(31,31),4,
-                    cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,40,.01),
-                    cv::OPTFLOW_USE_INITIAL_FLOW);
-                cv::calcOpticalFlowPyrLK(gb,ga,second,back,reverseOk,reverseError,
-                    cv::Size(31,31),4);
-                std::vector<sphere_benchmark::Match> tracked;
-                for(size_t i=0;i<first.size();++i)
-                    if(ok[i]&&reverseOk[i]&&cv::norm(first[i]-back[i])<2.0f&&
-                       second[i].x>=0&&second[i].y>=0&&
-                       second[i].x<b.cols&&second[i].y<b.rows)
-                        tracked.push_back({first[i],second[i]});
-                if(tracked.size()>=12){
-                    std::vector<cv::Point2f> p,q;
-                    for(const auto& m:tracked){p.push_back(m.a);q.push_back(m.b);}
-                    cv::Mat mask;
-                    cv::findHomography(q,p,cv::RANSAC,3.,mask,2000,.995);
-                    if(!mask.empty()){
-                        matches.clear();
-                        for(int i=0;i<mask.rows;++i)
-                            if(mask.at<uchar>(i))matches.push_back(tracked[i]);
-                    }
-                }
-            }
-        }
-        if(mode==2){
-            // Merge independent feature families to improve spatial coverage.
-            auto extra=sphere_benchmark::descriptorMatches(a,b);
-            for(const auto& m:extra){
-                bool duplicate=false;
-                for(const auto& existing:matches)
-                    if(cv::norm(existing.a-m.a)<5.f){duplicate=true;break;}
-                if(!duplicate)matches.push_back(m);
-            }
-            if(matches.size()>=12){
-                std::vector<cv::Point2f> p,q;
-                for(const auto& m:matches){p.push_back(m.a);q.push_back(m.b);}
-                cv::Mat mask;
-                cv::findHomography(q,p,cv::RANSAC,4.,mask,3000,.995);
-                if(!mask.empty()){
-                    std::vector<sphere_benchmark::Match> consistent;
-                    for(int i=0;i<mask.rows;++i)
-                        if(mask.at<uchar>(i))consistent.push_back(matches[i]);
-                    matches.swap(consistent);
-                }
-            }
-        }else if(mode!=3&&matches.size()<12)
-            matches=sphere_benchmark::descriptorMatches(a,b);
-        if(matches.size()<12)return -2;
-        const std::string target=str(env,output);
-        cv::Mat result=sphere_benchmark::render(a,b,matches,mode==3?0:int(mode),false);
-        if(!cv::imwrite(target,result))return -3;
-        const auto dot=target.find_last_of('.');
-        const std::string prefix=dot==std::string::npos?target:target.substr(0,dot);
-        cv::Mat overlay=sphere_benchmark::render(a,b,matches,mode==3?0:int(mode),true);
-        cv::imwrite(prefix+"-overlay.jpg",overlay);
-        cv::Mat diagnostics;
-        std::vector<cv::KeyPoint> keyA,keyB;
-        std::vector<cv::DMatch> links;
-        for(size_t i=0;i<matches.size();++i){
-            keyA.emplace_back(matches[i].a,4.f);
-            keyB.emplace_back(matches[i].b,4.f);
-            links.emplace_back(int(i),int(i),0.f);
-        }
-        cv::drawMatches(a,keyA,b,keyB,links,diagnostics,
-            cv::Scalar::all(-1),cv::Scalar::all(-1),std::vector<char>(),
-            cv::DrawMatchesFlags::NOT_DRAW_SINGLE_POINTS);
-        cv::imwrite(prefix+"-matches.jpg",diagnostics);
-        return int(matches.size());
-    }catch(const cv::Exception&){return -4;}
-    catch(const std::exception&){return -5;}
 }

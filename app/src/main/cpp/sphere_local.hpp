@@ -39,6 +39,9 @@ struct LocalAlignment {
     std::vector<LocalPair> edgePairs;
     std::vector<EdgeBand> bands;
     int count=0;
+    int rewCorners=0,rewEdges=0,rewFitted=0;
+    std::vector<uchar> rewApplied;
+    double rewErrorBefore=0,rewErrorAfter=0;
     Vec2f baseOffset(int id,float x,float y) const {
         if(id<0||id>=static_cast<int>(field.size())||field[id].empty())return Vec2f(0,0);
         const auto& m=field[id];
@@ -65,7 +68,15 @@ inline bool projectLocal(const Frame& f,int id,const LocalAlignment& local,const
     // Avoid a second local floor warp where the joint plane is active,
     // but keep previously accepted architecture offsets outside that area.
     Vec2f d=local.offset(id,u,v);
-    if(f.jointGround)d*=1.f-jointWeight(f,ray);
+    if(f.jointGround){
+        const float w=jointWeight(f,ray);
+        // REW is measured on the actual joint projection, not on the
+        // old rotation-only floor. Do not suppress its verified residual.
+        if(id<int(local.rewApplied.size())&&local.rewApplied[id]){
+            Vec2f elastic=local.baseOffset(id,u,v);
+            d=elastic+(d-elastic)*(1.f-w);
+        }else d*=1.f-w;
+    }
     if(std::abs(d[0])+std::abs(d[1])>.03f){
         float px,py,ps;
         if(project(f,localRay(u+d[0],v+d[1]),px,py,ps)){x=px;y=py;score=ps;}
@@ -80,7 +91,7 @@ struct ProjectedPatch {
         return roi.contains(Point(x,y))&&valid.at<uchar>(y-roi.y,x-roi.x)!=0;
     }
 };
-static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* local=nullptr,int id=-1){
+static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* local=nullptr,int id=-1,bool edgeProfiles=false){
     constexpr int padded=localW+2*localPad;
     Mat gray(localH,padded,CV_32F,Scalar(0)),mask(localH,padded,CV_8U,Scalar(0));
     Rays rays(localW,localH);
@@ -103,7 +114,7 @@ static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* lo
     Mat a,b;GaussianBlur(gray(out.roi),a,Size(0,0),.5);GaussianBlur(gray(out.roi),b,Size(0,0),2.);
     out.high=a-b;
     erode(mask(out.roi),out.valid,getStructuringElement(MORPH_RECT,Size(15,15)),Point(-1,-1),1,BORDER_CONSTANT,Scalar(0));
-    if(local){
+    if(local||edgeProfiles){
         erode(mask(out.roi),out.validHorizontal,getStructuringElement(MORPH_RECT,Size(9,25)),Point(-1,-1),1,BORDER_CONSTANT,Scalar(0));
         erode(mask(out.roi),out.validVertical,getStructuringElement(MORPH_RECT,Size(25,9)),Point(-1,-1),1,BORDER_CONSTANT,Scalar(0));
     }
@@ -614,7 +625,3 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
     for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)!=cells[y*w+x].v[0].id)++plan.moved;
     return plan;
 }
-
-
-
-
