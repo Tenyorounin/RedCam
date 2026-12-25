@@ -636,7 +636,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                         .put("REW","full-overlap tracked TPS refinement after legacy line alignment"))
                 val outputs=record.optJSONObject("outputs")?:JSONObject()
                 outputs.put(variant,JSONObject().put("name",name)
-                    .put("sha256",originalHash.joinToString(""){"%02x".format(it.toInt() and 255)})
+                    .put("sha256",digest(output.inputStream()).joinToString(""){"%02x".format(it.toInt() and 255)})
                     .put("bytes",output.length()))
                 record.put("outputs",outputs)
                 manifest.writeText(record.toString(2))
