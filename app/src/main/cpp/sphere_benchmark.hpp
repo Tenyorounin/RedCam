@@ -218,7 +218,7 @@ inline ElasticTPS fitElastic(const std::vector<Match>& matches,const cv::Mat& H)
     }
     return model;
 }
-inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>& matches,int mode){
+inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>& matches,int mode,bool overlay=false){
     if(matches.size()<12)throw std::runtime_error("Insufficient verified correspondences");
     std::vector<cv::Point2f> p,q;for(auto& m:matches){p.push_back(m.a);q.push_back(m.b);}
     cv::Mat H=cv::findHomography(q,p,0);
@@ -288,6 +288,32 @@ inline cv::Mat render(const cv::Mat& a,const cv::Mat& b,const std::vector<Match>
             if(u>=0&&v>=0&&u<b.cols&&v<b.rows)dest[x]=b.at<cv::Vec3b>(v,u);
         }
     }
-    cv::Mat composite;cv::addWeighted(a,.5,warped,.5,0,composite);return composite;
+    cv::Mat composite;
+    if(overlay){
+        cv::addWeighted(a,.5,warped,.5,0,composite);
+        return composite;
+    }
+    // Keep a full-strength image where only one image contributes.
+    // Blend inside the true warped footprint, rather than darkening
+    // uncovered regions with a black canvas.
+    cv::Mat mask(a.size(),CV_8UC1,cv::Scalar(0));
+    for(int y=0;y<warped.rows;++y)
+        for(int x=0;x<warped.cols;++x)
+            if(warped.at<cv::Vec3b>(y,x)!=cv::Vec3b(0,0,0))
+                mask.at<uchar>(y,x)=255;
+    cv::Mat distance;
+    cv::distanceTransform(mask,distance,cv::DIST_L2,3);
+    composite=a.clone();
+    for(int y=0;y<a.rows;++y){
+        auto* dst=composite.ptr<cv::Vec3b>(y);
+        for(int x=0;x<a.cols;++x){
+            if(!mask.at<uchar>(y,x))continue;
+            const float alpha=std::min(.5f,distance.at<float>(y,x)/32.f);
+            const auto source=warped.at<cv::Vec3b>(y,x);
+            for(int c=0;c<3;++c)
+                dst[x][c]=cv::saturate_cast<uchar>((1-alpha)*dst[x][c]+alpha*source[c]);
+        }
+    }
+    return composite;
 }
 }
