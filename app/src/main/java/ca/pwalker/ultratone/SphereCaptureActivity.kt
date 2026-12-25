@@ -178,13 +178,26 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                             .put("second",second).put("matches",matched)
                             .put("status",if(matched>=12&&output.isFile)"executed" else "failed")
                         if(matched>=12&&output.isFile){
-                            val galleryName="UltraTone-$name-$ring-$first-$second-${System.currentTimeMillis()}.jpg"
-                            try{
-                                val saved=saveBenchmarkImage(output,galleryName)
-                                comparison.put("galleryName",galleryName).put("galleryUri",saved.toString())
-                            }catch(e:Exception){
-                                comparison.put("galleryError",e.message?:e.javaClass.simpleName)
+                            val prefix=output.nameWithoutExtension
+                            val products=listOf(
+                                "stitched" to output,
+                                "overlay" to File(dir,"$prefix-overlay.jpg"),
+                                "matches" to File(dir,"$prefix-matches.jpg")
+                            )
+                            val savedFiles=org.json.JSONArray()
+                            for((kind,file) in products){
+                                if(!file.isFile)continue
+                                val galleryName="UltraTone-$name-$ring-$first-$second-$kind-${System.currentTimeMillis()}.jpg"
+                                try{
+                                    val saved=saveBenchmarkImage(file,galleryName)
+                                    savedFiles.put(JSONObject().put("type",kind)
+                                        .put("name",galleryName).put("uri",saved.toString()))
+                                }catch(e:Exception){
+                                    savedFiles.put(JSONObject().put("type",kind)
+                                        .put("error",e.message?:e.javaClass.simpleName))
+                                }
                             }
+                            comparison.put("galleryFiles",savedFiles)
                         }
                         comparisons.put(comparison)
                     }
