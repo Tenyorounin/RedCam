@@ -2,7 +2,7 @@ name: Build UltraTone release APK
 
 on:
   push:
-    branches: [main, feature/photo-sphere]
+    branches: [main, feature/photo-sphere, feature/lightcycle-geometry-experiment]
   pull_request:
     branches: [main]
   workflow_dispatch:
