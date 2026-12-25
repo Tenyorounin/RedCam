@@ -613,6 +613,34 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     // Keep the valid original on any metadata-only failure.
                 }finally{updated.delete()}
             }
+            val variant=when {
+                name.contains("-REW",ignoreCase=true)->"REW"
+                name.contains("-Baseline",ignoreCase=true)->"BASELINE"
+                else->"STANDARD"
+            }
+            androidx.exifinterface.media.ExifInterface(output.absolutePath).apply {
+                setAttribute(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_DESCRIPTION,
+                    "UltraTone Photo Sphere | Variant: "+variant+" | "+name)
+                setAttribute(androidx.exifinterface.media.ExifInterface.TAG_USER_COMMENT,
+                    "UltraTone-Geometry="+variant)
+                saveAttributes()
+            }
+            work?.let { folder ->
+                val manifest=File(folder,"sphere-comparison-manifest.json")
+                val record=if(manifest.isFile())runCatching{JSONObject(manifest.readText())}.getOrNull()
+                    ?:JSONObject() else JSONObject()
+                record.put("schema",1).put("comparison","full spherical compositor")
+                    .put("globalCameraSolveShared",true)
+                    .put("variantDefinition",JSONObject()
+                        .put("BASELINE","existing global and local alignment")
+                        .put("REW","full-overlap tracked TPS refinement after legacy line alignment"))
+                val outputs=record.optJSONObject("outputs")?:JSONObject()
+                outputs.put(variant,JSONObject().put("name",name)
+                    .put("sha256",originalHash.joinToString(""){"%02x".format(it.toInt() and 255)})
+                    .put("bytes",output.length()))
+                record.put("outputs",outputs)
+                manifest.writeText(record.toString(2))
+            }
             val exif=androidx.exifinterface.media.ExifInterface(output.absolutePath)
             result.put("renderedBytes",output.length())
                 .put("exifDateTimeOriginal",exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)?:JSONObject.NULL)
