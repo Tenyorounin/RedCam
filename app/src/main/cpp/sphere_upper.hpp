@@ -268,13 +268,37 @@ static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& fr
         }
     }
     report("OpenCV: validating "+std::to_string(candidates.size())+(side<0?" independent upper surface hypotheses on actual seams":" independent lower surface hypotheses on actual seams"));
+    // Independently test the entire local projective correction and smaller
+    // versions of the same fitted transform. LightCycle's separate seam and
+    // image-adjustment stages motivate validation in the actual compositor,
+    // but these thresholds and the search are original UltraTone code.
+    // The matrix is an affine plane correction (bottom row [0,0,1]).
+    // Interpolating towards identity preserves its fixed point and avoids
+    // inventing a second transform using the validation pixels.
+    auto chooseStrength=[&](Region& candidate,const Plan& accepted)->bool{
+        const Matx33d fitted=candidate.inverse;
+        bool found=false;Region best;
+        double bestScore=-1e20;
+        for(double strength:{1.0,0.80,0.60,0.40,0.25}){
+            Region test=candidate;
+            test.inverse=Matx33d::eye()*(1.0-strength)+fitted*strength;
+            // Never permit projective denominators or near-singular transforms.
+            if(std::abs(determinant(test.inverse))<.35)continue;
+            if(!checkSeams(test,accepted,patches,frames,local,previous))continue;
+            const double gain=test.seamAfter-test.seamBefore;
+            const double score=gain*std::sqrt(double(test.seamPatches));
+            if(score>bestScore){bestScore=score;best=std::move(test);found=true;}
+        }
+        if(found)candidate=std::move(best);
+        return found;
+    };
     // Rank on changed seam patches, not on unaffected regions. Greedy
     // validation is repeated against the currently accepted composition.
     struct Ranked {Region r;double score;};
     std::vector<Ranked> ranked;int tested=0;
     std::ostringstream attempts;attempts<<"[";bool comma=false;
     for(auto r:candidates){
-        ++tested;bool ok=checkSeams(r,out,patches,frames,local,previous);
+        ++tested;bool ok=chooseStrength(r,out);
         if(comma)attempts<<",";comma=true;
         attempts<<"{\"target\":"<<frames[r.source].target<<",\"center\":["<<r.center.x<<","<<r.center.y<<"],\"points\":"<<r.points
             <<",\"held\":"<<r.held<<",\"lines\":"<<r.lines<<",\"neighbors\":"<<r.neighbors<<",\"pointBefore\":"<<r.pointBefore
@@ -288,7 +312,7 @@ static Plan validate(const pole::Proposal& proposal,const std::vector<Frame>& fr
         // One coherent surface correction per source in this validation
         // build. More than one image can be accepted independently.
         bool used=false;for(auto& r:out.regions)if(r.source==x.r.source)used=true;
-        if(!used&&checkSeams(x.r,out,patches,frames,local,previous))out.regions.push_back(x.r);
+        if(!used&&chooseStrength(x.r,out))out.regions.push_back(x.r);
     }
     out.accepted=!out.regions.empty();
     std::ostringstream log;log<<"{\"applied\":"<<(out.accepted?"true":"false")
