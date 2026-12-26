@@ -92,7 +92,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var nightEnhancementButton: TextView
     private lateinit var creativeEffectsRow: LinearLayout
     private val creativeEffectButtons = mutableMapOf<String, TextView>()
-    private lateinit var focusIndicator: View
+    private lateinit var focusIndicator: FocusReticleView
     private var exposureRange = 0..0
     @Volatile private var multiFrameDetailEnabled = false
     @Volatile private var bokehLevel = 0
@@ -114,10 +114,7 @@ class MainActivity : ComponentActivity() {
     private var moreMenuExpanded = false
     private val focusIndicatorHandler = Handler(Looper.getMainLooper())
     private val hideFocusIndicator = Runnable {
-        if (::focusIndicator.isInitialized) {
-            focusIndicator.animate().cancel()
-            focusIndicator.animate().alpha(0f).setDuration(180L).withEndAction { focusIndicator.visibility = View.GONE }.start()
-        }
+        if (::focusIndicator.isInitialized) focusIndicator.clear()
     }
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var analysisExecutor: ExecutorService
@@ -305,13 +302,8 @@ class MainActivity : ComponentActivity() {
             contentDescription = "Live camera viewfinder. Tap to focus; pinch to zoom."
         }
         liveCameraEffect = LiveCameraEffect.attach(previewView)
-        focusIndicator = View(this).apply {
-            background = roundedStroke(0x00000000, 0xffffd052.toInt(), 2, 50)
-            visibility = View.GONE
-            isClickable = false
-            isFocusable = false
+        focusIndicator = FocusReticleView(this).apply {
             elevation = dp(4).toFloat()
-            contentDescription = "Selected focus point"
         }
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -331,7 +323,7 @@ class MainActivity : ComponentActivity() {
         root.addView(imageView, FrameLayout.LayoutParams(-1, -1))
         photoFeedbackLayer = FrameLayout(this).apply { isClickable = false; isFocusable = false }
         root.addView(photoFeedbackLayer, FrameLayout.LayoutParams(-1, -1))
-        root.addView(focusIndicator, FrameLayout.LayoutParams(dp(56), dp(56)))
+        root.addView(focusIndicator, FrameLayout.LayoutParams(-1, -1))
         buildNightCaptureIndicator(root)
         val sphereViewfinder=FrameLayout(this).apply {visibility=View.GONE}
         root.addView(sphereViewfinder,FrameLayout.LayoutParams(-1,-1))
@@ -772,7 +764,7 @@ class MainActivity : ComponentActivity() {
             val tapDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
                 override fun onDown(event: MotionEvent): Boolean = true
                 override fun onSingleTapUp(event: MotionEvent): Boolean {
-                    focusOnPreview(view, event.x, event.y)
+                    focusOnPreview(view, event.rawX, event.rawY)
                     return true
                 }
             })
@@ -787,15 +779,15 @@ class MainActivity : ComponentActivity() {
         attachTapFocus(processedPreviewView)
     }
 
-    private fun focusOnPreview(source: View, x: Float, y: Float) {
+    private fun focusOnPreview(source: View, screenX: Float, screenY: Float) {
         if (infinityFocusEnabled) return
         if (activeMode == ReferenceRenderer.Mode.LANDSCAPE && landscapeFocusDistance != null) applyManualLensFocus(null)
-        val sourceLocation = IntArray(2)
+        // Use a single physical touch location for the ring and camera metering,
+        // even when the displayed preview is the processed overlay.
         val previewLocation = IntArray(2)
-        source.getLocationOnScreen(sourceLocation)
         previewView.getLocationOnScreen(previewLocation)
-        val previewX = sourceLocation[0] - previewLocation[0] + x
-        val previewY = sourceLocation[1] - previewLocation[1] + y
+        val previewX = screenX - previewLocation[0]
+        val previewY = screenY - previewLocation[1]
         if (previewX !in 0f..previewView.width.toFloat() || previewY !in 0f..previewView.height.toFloat()) return
         val sourceAspect = if (source === processedPreviewView) {
             processedPreviewBitmap?.let { it.width.toFloat() / it.height.coerceAtLeast(1) } ?: previewContentAspectRatio()
@@ -805,7 +797,7 @@ class MainActivity : ComponentActivity() {
 
         focusX = (previewX / previewView.width.coerceAtLeast(1)).coerceIn(0f, 1f)
         focusY = (previewY / previewView.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-        showFocusIndicator(previewX, previewY)
+        showFocusIndicator(screenX, screenY)
         // Metering, the Bokeh target and the indicator all refer to the same
         // tapped preview coordinate. Do not move any of them using gyro guesses.
 
@@ -998,34 +990,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun clearFocusIndicator(){
+    private fun clearFocusIndicator() {
         focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
-        if(!::focusIndicator.isInitialized)return
-        focusIndicator.animate().cancel()
-        focusIndicator.visibility=View.GONE
+        if (::focusIndicator.isInitialized) focusIndicator.clear()
     }
 
-    private fun showFocusIndicator(x: Float, y: Float) {
+    private fun showFocusIndicator(screenX: Float, screenY: Float) {
         focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
-        // Cancel both the preceding entrance and any pending fade-out so a
-        // second tap always starts its own indicator at exactly the new point.
-        focusIndicator.animate().cancel()
-        val size = dp(56).toFloat()
-        val previewLocation = IntArray(2)
-        val rootLocation = IntArray(2)
-        previewView.getLocationOnScreen(previewLocation)
-        (focusIndicator.parent as? View)?.getLocationOnScreen(rootLocation)
-        // x/y include the child's laid-out origin; translation alone assumes
-        // the indicator's parent placed it at (0,0).
-        focusIndicator.x = previewLocation[0] - rootLocation[0] + x - size / 2f
-        focusIndicator.y = previewLocation[1] - rootLocation[1] + y - size / 2f
-        focusIndicator.pivotX = size / 2f
-        focusIndicator.pivotY = size / 2f
-        focusIndicator.alpha = 0f
-        focusIndicator.scaleX = 0.82f
-        focusIndicator.scaleY = 0.82f
-        focusIndicator.visibility = View.VISIBLE
-        focusIndicator.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(140L).start()
+        focusIndicator.showAt(screenX, screenY)
         focusIndicatorHandler.postDelayed(hideFocusIndicator, 5_000L)
     }
 
@@ -1596,7 +1568,7 @@ class MainActivity : ComponentActivity() {
         moreMenuExpanded=false;updateMoreMenu()
         if(sphere)sphereSession.setMenuOpen(true)
         var chosen=false
-        android.app.AlertDialog.Builder(this).setTitle("DEV")
+        android.app.AlertDialog.Builder(this).setTitle("DEV · Build ${getString(R.string.ultratone_build_number)}")
             .setItems(arrayOf("Reprocess ZIP")){_,_->
                 chosen=true
                 if(isSweepMode()){

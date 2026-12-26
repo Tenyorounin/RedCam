@@ -118,6 +118,8 @@ android {
         targetSdk = 35
         versionCode = 69
         versionName = "1.1.0"
+        // Identify the installed CI build without changing release version or signing.
+        resValue("string", "ultratone_build_number", System.getenv("GITHUB_RUN_NUMBER") ?: "local")
     }
 
     // Preserve the established signing identity so V1 installs over existing UltraTone builds.
