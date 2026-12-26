@@ -180,7 +180,6 @@ class MainActivity : ComponentActivity() {
         }
     }
     private var statusMessageGeneration = 0
-    private val modeButtons = mutableMapOf<ReferenceRenderer.Mode, TextView>()
     private val finishButtons = mutableMapOf<ReferenceRenderer.Finish, TextView>()
     private lateinit var flashButton: TextView
     private lateinit var switchCameraButton: TextView
@@ -204,13 +203,9 @@ class MainActivity : ComponentActivity() {
     }
     private lateinit var nightCaptureIndicator: LinearLayout
     private lateinit var bottomPanel: LinearLayout
-    private lateinit var modeRow: LinearLayout
-    private lateinit var modeScroll: android.widget.HorizontalScrollView
-    private lateinit var verticalModeScroll: android.widget.ScrollView
-    private lateinit var modeDial: SeekBar
+    private lateinit var modeSelector: ModeSelectorView
     private var landscapeModePanel: LinearLayout? = null
     private var landscapeControlSpacer: View? = null
-    private val modeSeparators = mutableListOf<TextView>()
     private lateinit var finishRow: LinearLayout
     private lateinit var captureControls: LinearLayout
     private lateinit var editControls: LinearLayout
@@ -395,100 +390,12 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(8), dp(7), dp(8), dp(6))
         }
         val bottom = bottomPanel
-        modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(2), 0, dp(2))
+        modeSelector=ModeSelectorView(this,ReferenceRenderer.Mode.values().map(::modeName)){index->
+            val selected=ReferenceRenderer.Mode.values()[index]
+            if(selected!=activeMode)selectMode(selected)
+            updateModeButtons()
         }
-        ReferenceRenderer.Mode.values().forEachIndexed { index, mode ->
-            if (index > 0) {
-                val dot = TextView(this).apply {
-                    text = "·"
-                    includeFontPadding = false
-                    textSize = 14f
-                    gravity = Gravity.CENTER
-                    setTextColor(0xff888b90.toInt())
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }
-                modeSeparators.add(dot)
-                modeRow.addView(dot)
-            }
-            val item = TextView(this).apply {
-                text = modeName(mode)
-                textSize = 14f
-                gravity = Gravity.CENTER
-                setPadding(dp(10), dp(4), dp(10), dp(4))
-                setTextColor(Color.WHITE)
-                setOnClickListener { selectMode(mode) }
-                contentDescription = "${modeName(mode)} photo mode"
-            }
-            modeButtons[mode] = item
-            modeRow.addView(item)
-        }
-        modeScroll = android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            isFillViewport = true
-            addView(modeRow)
-        }
-        verticalModeScroll = android.widget.ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            isFillViewport = true
-        }
-        bottom.addView(modeScroll)
-        modeDial = object : SeekBar(this) {
-            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            override fun onDraw(canvas: Canvas) {
-                val left = paddingLeft.toFloat()
-                val right = width - paddingRight.toFloat()
-                val top = height / 2f - dp(9)
-                val bottom = height / 2f + dp(9)
-                paint.shader = android.graphics.LinearGradient(0f, top, 0f, bottom,
-                    intArrayOf(0xff484b50.toInt(), 0xff17191c.toInt(), 0xff090a0c.toInt()),
-                    null, android.graphics.Shader.TileMode.CLAMP)
-                canvas.drawRoundRect(left, top, right, bottom, dp(3).toFloat(), dp(3).toFloat(), paint)
-                paint.shader = null
-                var x = left + dp(3)
-                while (x < right - dp(2)) {
-                    paint.color = 0xff08090a.toInt()
-                    canvas.drawRect(x, top + dp(2), x + dp(2), bottom - dp(2), paint)
-                    paint.color = 0xff686b70.toInt()
-                    canvas.drawRect(x, top + dp(2), x + dp(1), bottom - dp(2), paint)
-                    x += dp(4).coerceAtLeast(1)
-                }
-                super.onDraw(canvas)
-            }
-        }.apply {
-            max = ReferenceRenderer.Mode.values().lastIndex
-            progressTintList = ColorStateList.valueOf(Color.TRANSPARENT)
-            progressBackgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
-            thumb = GradientDrawable().apply {
-                setColor(0xffffd052.toInt())
-                setSize(dp(3), dp(24))
-                cornerRadius = dp(1).toFloat()
-            }
-            splitTrack = false
-            var dragging = false
-            fun commitMode() {
-                val index = progress.coerceIn(0, ReferenceRenderer.Mode.values().lastIndex)
-                val selected = ReferenceRenderer.Mode.values()[index]
-                if (selected != activeMode) selectMode(selected)
-                updateModeButtons()
-            }
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onStartTrackingTouch(bar: SeekBar?) { dragging = true }
-                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        highlightMode(ReferenceRenderer.Mode.values()[progress])
-                        if (!dragging) commitMode()
-                    }
-                }
-                override fun onStopTrackingTouch(bar: SeekBar?) {
-                    dragging = false
-                    commitMode()
-                }
-            })
-        }
-        bottom.addView(modeDial, LinearLayout.LayoutParams(-1, dp(36)))
+        bottom.addView(modeSelector,LinearLayout.LayoutParams(-1,dp(62)))
 
         finishRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1731,16 +1638,14 @@ class MainActivity : ComponentActivity() {
             switchCameraButton.visibility=View.INVISIBLE
             val blocked=sphereSession.isProcessing||sphereSession.isCapturing
             if(sphereSession.isProcessing && moreMenuExpanded){moreMenuExpanded=false;updateMoreMenu()}
-            modeDial.isEnabled=!blocked
-            modeButtons.values.forEach{it.isEnabled=!blocked}
+            modeSelector.isEnabled=!blocked
             thumbnailButton.isEnabled=!blocked
             moreButton.isEnabled=!blocked
             val buttons=listOf(sphereStop to sphereSession.canStop,sphereUndo to sphereSession.canUndo)
             for((button,enabled) in buttons){button.isEnabled=enabled;button.alpha=if(enabled)1f else .42f}
         }else{
             finishRow.visibility=View.VISIBLE
-            if(::modeDial.isInitialized)modeDial.isEnabled=true
-            modeButtons.values.forEach{it.isEnabled=true}
+            if(::modeSelector.isInitialized)modeSelector.isEnabled=true
             thumbnailButton.isEnabled=true
             moreButton.isEnabled=true
         }
@@ -1791,20 +1696,10 @@ class MainActivity : ComponentActivity() {
 
     private fun applyControlSizing(landscape: Boolean =
         resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
-        if (!::bottomPanel.isInitialized || !::modeRow.isInitialized || !::finishRow.isInitialized || !::captureControls.isInitialized) return
+        if (!::bottomPanel.isInitialized || !::modeSelector.isInitialized || !::finishRow.isInitialized || !::captureControls.isInitialized) return
         bottomPanel.setPadding(dp(8), dp(7), dp(8), dp(6))
 
-        modeRow.orientation = if (landscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        modeRow.setPadding(0, dp(2), 0, dp(2))
-        modeButtons.values.forEach { button ->
-            button.setPadding(dp(3), dp(3), dp(3), dp(3))
-            button.textSize = 12f
-            button.layoutParams = LinearLayout.LayoutParams(if (landscape) -1 else -2, if (landscape) dp(28) else -2)
-        }
-        modeSeparators.forEach { dot ->
-            dot.layoutParams = LinearLayout.LayoutParams(if (landscape) -1 else dp(8), if (landscape) dp(10) else -1)
-            dot.textSize = if (landscape) 10f else 14f
-        }
+        modeSelector.setVertical(landscape)
         finishRow.orientation = LinearLayout.VERTICAL
         finishRow.setPadding(0, 0, 0, 0)
         finishButtons.values.forEach { button ->
@@ -1815,7 +1710,7 @@ class MainActivity : ComponentActivity() {
         }
 
         if (landscapeControlsActive != landscape) {
-            for (row in listOf(finishRow, modeRow, modeScroll, verticalModeScroll, modeDial, captureControls, switchCameraButton))
+            for (row in listOf(finishRow, modeSelector, captureControls, switchCameraButton))
                 (row.parent as? ViewGroup)?.removeView(row)
             landscapeModePanel?.let { bottomPanel.removeView(it) }
             landscapeControlSpacer?.let { bottomPanel.removeView(it) }
@@ -1829,23 +1724,7 @@ class MainActivity : ComponentActivity() {
                     // so scrolling labels and the dial stop before the capture row.
                     setPadding(0, 0, 0, dp(16))
                     clipToPadding = true
-                    verticalModeScroll.addView(modeRow)
-                    addView(verticalModeScroll, LinearLayout.LayoutParams(0, -1, 1f))
-                    // Rotate the real SeekBar so drawing, dragging and accessibility
-                    // share the same range. Positive rotation puts the first mode at top.
-                    modeDial.rotation = 90f
-                    val dialHost = FrameLayout(this@MainActivity).apply {
-                        addView(modeDial, FrameLayout.LayoutParams(0, dp(32), Gravity.CENTER))
-                        addOnLayoutChangeListener { host, _, _, _, _, _, _, _, _ ->
-                            if (modeDial.parent === host && host.height > 0) {
-                                val lp = modeDial.layoutParams as FrameLayout.LayoutParams
-                                if (lp.width != host.height || lp.height != host.width) {
-                                    modeDial.layoutParams = FrameLayout.LayoutParams(host.height, host.width, Gravity.CENTER)
-                                }
-                            }
-                        }
-                    }
-                    addView(dialHost, LinearLayout.LayoutParams(dp(32), -1))
+                    addView(modeSelector,LinearLayout.LayoutParams(-1,-1))
                 }
                 landscapeModePanel = upper
                 bottomPanel.addView(upper, 0, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -1860,11 +1739,8 @@ class MainActivity : ComponentActivity() {
                 bottomPanel.addView(spacer, 2, LinearLayout.LayoutParams(-1, 0, 1f))
             } else {
                 controlOverlay.addView(switchCameraButton, FrameLayout.LayoutParams(dp(42), dp(36), Gravity.TOP or Gravity.END))
-                modeScroll.addView(modeRow)
-                modeDial.rotation = 0f
-                bottomPanel.addView(modeScroll, 0, LinearLayout.LayoutParams(-1, -2))
-                bottomPanel.addView(modeDial, 1, LinearLayout.LayoutParams(-1, dp(36)))
-                bottomPanel.addView(captureControls, 2, LinearLayout.LayoutParams(-1, -2))
+                bottomPanel.addView(modeSelector,0,LinearLayout.LayoutParams(-1,dp(62)))
+                bottomPanel.addView(captureControls,1,LinearLayout.LayoutParams(-1,-2))
             }
             for (view in listOf(thumbnailButton, moreButton, shutterButton))
                 (view.parent as? ViewGroup)?.removeView(view)
@@ -2098,7 +1974,7 @@ class MainActivity : ComponentActivity() {
         val menuWasOpen = moreMenuExpanded
         val steps = listOf(
             HelpTour.Step("Take a photo", "Tap the white shutter. The Polaroid border confirms capture; wait for the saved message. In Long exp., hold the shutter and release to finish. Try it for flowing water or light trails.") { shutterButton },
-            HelpTour.Step("Choose a mode", "Tap a name or drag the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for horizontal panoramas; Photo Sphere for a full 360° capture. Both start automatically. Modes change when you release the selector.", extraTargets = { listOf(modeDial) }) { if (landscapeControlsActive == true) verticalModeScroll else modeScroll },
+            HelpTour.Step("Choose a mode", "Tap a name or drag the yellow arrow along the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for horizontal panoramas; Photo Sphere for a full 360° capture. Both start automatically. Modes change when you release the selector.") { modeSelector },
             HelpTour.Step("Zoom and focus", "Drag this rail or pinch the image to zoom. Yellow marks show major positions. Tap your subject in the image to focus; black borders are not focus targets. Try a wider view for scenery and tighter framing for details.") { zoomRow },
             HelpTour.Step("AF, Infinity and Macro", "AF suits everyday photos. Infinity is for distant subjects and disables Bokeh blur. Macro requests a supported close-focusing camera with autofocus—try flowers or small objects. Availability depends on the phone.") { infinityFocusButton },
             HelpTour.Step("Flash and camera", "Flash can light nearby subjects but may reflect off glass. Use the camera-switch button for front or rear views; it moves beneath B&W in landscape.") { flashButton },
@@ -2141,34 +2017,13 @@ class MainActivity : ComponentActivity() {
 
     private fun updateModeButtons() {
         applyControlSizing()
-        if (::modeDial.isInitialized) {
-            modeDial.progress = activeMode.ordinal
-            modeDial.contentDescription = "Camera mode, ${modeName(activeMode)}. Swipe to change mode"
-        }
-        highlightMode(activeMode)
+        if(::modeSelector.isInitialized)modeSelector.setSelected(activeMode.ordinal)
         updateSphereControls()
         if (::shutterButton.isInitialized) {
             shutterButton.contentDescription = if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) {
                 "Hold shutter to capture a longer exposure; release to save"
             } else {
                 "Take photo with the selected ${if (activeFinish == ReferenceRenderer.Finish.COLOUR) "colour" else "black and white"} style"
-            }
-        }
-    }
-
-    private fun highlightMode(modeToHighlight: ReferenceRenderer.Mode) {
-        modeButtons.forEach { (mode, button) ->
-            val selected = mode == modeToHighlight
-            button.setTextColor(if (selected) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
-            button.setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-            button.alpha = if (selected) 1f else 0.72f
-        }
-        modeRow.post {
-            modeButtons[modeToHighlight]?.let { selected ->
-                if (landscapeControlsActive == true) verticalModeScroll.smoothScrollTo(0,
-                    (selected.top + selected.height / 2 - verticalModeScroll.height / 2).coerceAtLeast(0))
-                else modeScroll.smoothScrollTo(
-                    (selected.left + selected.width / 2 - modeScroll.width / 2).coerceAtLeast(0), 0)
             }
         }
     }
@@ -2862,7 +2717,7 @@ class MainActivity : ComponentActivity() {
                     imageView.visibility = View.VISIBLE
                     zoomRow.visibility = View.GONE
                     updateLongExposureHint()
-                    modeRow.visibility = View.VISIBLE
+                    modeSelector.visibility = View.VISIBLE
                     finishRow.visibility = View.VISIBLE
                     setCaptureControlsVisible(false)
                     editControls.visibility = View.VISIBLE
