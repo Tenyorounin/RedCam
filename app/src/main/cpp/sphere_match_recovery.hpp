@@ -50,8 +50,12 @@ static std::vector<Candidate> track(const Frame& a,const Frame& b){
         if(h(2,0)*x+h(2,1)*y+h(2,2)<=1e-7)v[x]=0;}
     cv::erode(valid,valid,cv::getStructuringElement(cv::MORPH_RECT,cv::Size(33,33)),cv::Point(-1,-1),1,cv::BORDER_CONSTANT,cv::Scalar(0));
     if(cv::countNonZero(valid)<1800)return {};
+    // The phone pose may be several degrees off; real overlap can be
+    // outside the nominal footprint. Search the surrounding A pixels but
+    // require every B endpoint to lie inside its actual source footprint.
+    cv::Mat searchable;cv::dilate(valid,searchable,cv::getStructuringElement(cv::MORPH_RECT,cv::Size(151,151)));
     std::vector<cv::Point2f> p;
-    cv::goodFeaturesToTrack(a.gray,p,260,.002,11,valid,5,false);
+    cv::goodFeaturesToTrack(a.gray,p,320,.002,11,searchable,5,false);
     if(p.size()<18)return {};
     std::vector<Candidate> out;
     auto refine=[&](const std::vector<cv::Point2f>& p,std::vector<cv::Point2f> q,bool seeded){
@@ -65,8 +69,8 @@ static std::vector<Candidate> track(const Frame& a,const Frame& b){
     cv::calcOpticalFlowPyrLK(warped,a.gray,q,back,rev,reverseErrors,cv::Size(31,31),3,
         cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,35,.015),seeded?cv::OPTFLOW_USE_INITIAL_FLOW:0);
     for(size_t k=0;k<p.size();++k){
-        if(!ok[k]||!rev[k]||cv::norm(p[k]-back[k])>1.25||cv::norm(p[k]-q[k])>72||
-           !inside(valid,p[k],24)||!inside(valid,q[k],24))continue;
+        if(!ok[k]||!rev[k]||cv::norm(p[k]-back[k])>1.25||cv::norm(p[k]-q[k])>142||
+           p[k].x<12||p[k].y<12||p[k].x>=a.gray.cols-13||p[k].y>=a.gray.rows-13||!inside(valid,q[k],24))continue;
         cv::Point2f rawB;if(!project(h,q[k],rawB))continue;
         if(rawB.x<9||rawB.y<9||rawB.x>=b.gray.cols-10||rawB.y>=b.gray.rows-10)continue;
         cv::Mat patch,other;cv::getRectSubPix(a.gray,cv::Size(19,19),p[k],patch,CV_32F);
@@ -93,32 +97,43 @@ static std::vector<Candidate> track(const Frame& a,const Frame& b){
         if(distinct)out.push_back({x,y,corr});
     }
     };
-    refine(p,{},false);
+    std::vector<cv::Point2f> direct;
+    for(auto x:p)if(inside(valid,x,24))direct.push_back(x);
+    refine(direct,{},false);
     // If rotation error/parallax put the true corner outside the local
     // optical-flow basin, search a larger rectified neighborhood at half
     // scale. A distinctive coarse patch only seeds subpixel refinement.
     if(out.size()<32){
-        cv::Mat smallA,smallB;
+        cv::Mat smallA,smallB,smallValid;
         cv::resize(a.gray,smallA,cv::Size(),.5,.5,cv::INTER_AREA);
         cv::resize(warped,smallB,smallA.size(),0,0,cv::INTER_AREA);
+        cv::resize(valid,smallValid,smallA.size(),0,0,cv::INTER_NEAREST);
         std::vector<cv::Point2f> guessP,guessQ;
         for(auto x:p){
             bool already=false;for(const auto& t:out)if(cv::norm(t.p-a.full(x))<7){already=true;break;}
             if(already)continue;
             const cv::Point2f u((x.x+.5f)*.5f-.5f,(x.y+.5f)*.5f-.5f);
-            if(u.x<39||u.y<39||u.x>=smallA.cols-40||u.y>=smallA.rows-40)continue;
+            if(u.x<7||u.y<7||u.x>=smallA.cols-8||u.y>=smallA.rows-8)continue;
             cv::Mat patch,search,scores;
             cv::getRectSubPix(smallA,cv::Size(13,13),u,patch,CV_32F);
-            cv::getRectSubPix(smallB,cv::Size(73,73),u,search,CV_32F);
+            // Clipped search windows are essential at narrow image edges.
+            // Invalid/padded pixels never qualify as a candidate template.
+            const int radius=70,half=6,ux=cvRound(u.x),uy=cvRound(u.y);
+            const int lx=std::max(0,ux-radius-half),ly=std::max(0,uy-radius-half);
+            const int rx=std::min(smallB.cols,ux+radius+half+1),ry=std::min(smallB.rows,uy+radius+half+1);
+            if(rx-lx<13||ry-ly<13)continue;
+            smallB(cv::Rect(lx,ly,rx-lx,ry-ly)).convertTo(search,CV_32F);
             cv::Scalar avg,sd;cv::meanStdDev(patch,avg,sd);if(sd[0]<3.5)continue;
             cv::matchTemplate(search,patch,scores,cv::TM_CCOEFF_NORMED);
+            for(int yy=0;yy<scores.rows;++yy){float* row=scores.ptr<float>(yy);for(int xx=0;xx<scores.cols;++xx)
+                if(!smallValid.at<uchar>(ly+yy+half,lx+xx+half))row[xx]=-1;}
             double peak;cv::Point best;cv::minMaxLoc(scores,nullptr,&peak,nullptr,&best);
             if(!std::isfinite(peak)||peak<.70)continue;
             int x0=std::max(0,best.x-4),x1=std::min(scores.cols,best.x+5);
             int y0=std::max(0,best.y-4),y1=std::min(scores.rows,best.y+5);
             scores(cv::Rect(x0,y0,x1-x0,y1-y0)).setTo(-1);
             double rival;cv::minMaxLoc(scores,nullptr,&rival);if(peak-rival<.045)continue;
-            cv::Point2f v=x+cv::Point2f(float(2*(best.x-30)),float(2*(best.y-30)));
+            cv::Point2f v(float((lx+best.x+half+.5)*2-.5),float((ly+best.y+half+.5)*2-.5));
             if(!inside(valid,v,24))continue;
             guessP.push_back(x);guessQ.push_back(v);
         }
@@ -171,7 +186,7 @@ static bool fit(const std::vector<Candidate>& tracks,const Frame& a,const Frame&
     int plausible=0;
     for(size_t k=0;k<pa.size();++k){
         cv::Point2f predicted;
-        if(project(prior,pa[k],predicted)&&cv::norm(predicted-pb[k])<135)++plausible;
+        if(project(prior,pa[k],predicted)&&cv::norm(predicted-pb[k])<240)++plausible;
     }
     if(plausible<.85*pa.size())return false;
     e.H=H;return true;
