@@ -277,9 +277,16 @@ class MainActivity : ComponentActivity() {
         vignetteEnabled = getPreferences(MODE_PRIVATE).getBoolean("effect_vignette", false)
         buildScreen()
         onBackPressedDispatcher.addCallback(this,sphereBackCallback)
+        val stitch=SphereProcessingJob.current
+        if(stitch!=null){
+            enterSphereMode(stitch.mode,restore=stitch)
+        }else openOrdinaryCamera(offerHelp=true)
+    }
+
+    private fun openOrdinaryCamera(offerHelp:Boolean=false){
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
-            offerTutorial()
+            if(offerHelp)offerTutorial()
         } else requestCamera.launch(Manifest.permission.CAMERA)
     }
 
@@ -1132,13 +1139,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startCamera() {
+        if(isDestroyed||isFinishing||(::sphereSession.isInitialized&&sphereSession.isProcessing))return
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
+            if(isDestroyed||isFinishing)return@addListener
             try {
                 val provider = future.get()
                 cameraProvider = provider
                 val ext = ExtensionsManager.getInstanceAsync(this, provider)
-                ext.addListener({
+                ext.addListener(extensionReady@{
+                    if(isDestroyed||isFinishing)return@extensionReady
                     try { extensionsManager = ext.get() } catch (_: Exception) { extensionsManager = null }
                     bindCamera()
                 }, ContextCompat.getMainExecutor(this))
@@ -1603,9 +1613,11 @@ class MainActivity : ComponentActivity() {
         updateLongExposureHint()
     }
 
-    private fun enterSphereMode(mode:ReferenceRenderer.Mode=ReferenceRenderer.Mode.SPHERE,zip:Uri?=null){
+    private fun enterSphereMode(mode:ReferenceRenderer.Mode=ReferenceRenderer.Mode.SPHERE,zip:Uri?=null,
+                                restore:SphereProcessingJob.Snapshot?=null){
         if((isSweepMode()&&sphereSession.entered)||isBusy||longExposureHoldActive)return
-        if(!isSweepMode())previousSphereMode=activeMode
+        if(restore!=null)previousSphereMode=restore.returnMode
+        else if(!isSweepMode())previousSphereMode=activeMode
         activeMode=mode
         moreMenuExpanded=false
         sphereBackCallback.isEnabled=true
@@ -1631,13 +1643,15 @@ class MainActivity : ComponentActivity() {
         editControls.visibility=View.GONE
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setNightCaptureActive(false)
-        if(zip==null){
-            sphereSession.enter(cameraProvider,mode==ReferenceRenderer.Mode.LANDSCAPE)
+        if(restore!=null){
+            sphereSession.restoreProcessing(restore)
+        }else if(zip==null){
+            sphereSession.enter(cameraProvider,mode==ReferenceRenderer.Mode.LANDSCAPE,previousSphereMode)
             if(cameraProvider==null){
                 if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)startCamera()
                 else requestCamera.launch(Manifest.permission.CAMERA)
             }
-        }else sphereSession.reprocess(zip)
+        }else sphereSession.reprocess(zip,previousSphereMode)
         updateModeButtons();updateMoreMenu();updateSphereControls()
         updateLongExposureHint()
     }
@@ -1668,6 +1682,9 @@ class MainActivity : ComponentActivity() {
     private fun onSphereFinished(message:String,uri:Uri?){
         if(isDestroyed||isFinishing)return
         leaveSphereMode(previousSphereMode)
+        // A recreated activity intentionally did not initialize CameraX
+        // during the stitch. Open it only once processing has completed.
+        if(cameraProvider==null)openOrdinaryCamera()
         if(uri!=null)refreshLatestThumbnail()
         setStatusMessage(message,5_000L)
         // The verified private recovery copy remains viewable if Android
