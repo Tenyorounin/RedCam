@@ -1575,6 +1575,7 @@ class MainActivity : ComponentActivity() {
         if(activeMode==ReferenceRenderer.Mode.SPHERE){
             if(mode==activeMode)return
             if(!sphereSession.canLeave){updateModeButtons();return}
+            moreMenuExpanded=false;updateMoreMenu()
             sphereSession.requestLeave{leaveSphereMode(mode)}
             return
         }
@@ -1641,8 +1642,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestSphereBack(){
-        if(activeMode==ReferenceRenderer.Mode.SPHERE&&sphereSession.canLeave)
+        if(activeMode==ReferenceRenderer.Mode.SPHERE&&sphereSession.canLeave){
+            moreMenuExpanded=false;updateMoreMenu()
             sphereSession.requestLeave{leaveSphereMode(previousSphereMode)}
+        }
     }
 
     private fun leaveSphereMode(mode:ReferenceRenderer.Mode){
@@ -2065,12 +2068,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startTutorial() {
+        if(activeMode==ReferenceRenderer.Mode.SPHERE){
+            if(sphereSession.canLeave){
+                moreMenuExpanded=false;updateMoreMenu()
+                sphereSession.requestLeave{leaveSphereMode(previousSphereMode);startTutorial()}
+            }
+            return
+        }
         if (isBusy || longExposureHoldActive) { message("Finish the current capture before starting the tutorial."); return }
         if (helpTour != null) return
         val menuWasOpen = moreMenuExpanded
         val steps = listOf(
             HelpTour.Step("Take a photo", "Tap the white shutter. The Polaroid border confirms capture; wait for the saved message. In Long exp., hold the shutter and release to finish. Try it for flowing water or light trails.") { shutterButton },
-            HelpTour.Step("Choose a mode", "Tap a name or drag the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for scenery. Modes change when you release the selector.", extraTargets = { listOf(modeDial) }) { if (landscapeControlsActive == true) verticalModeScroll else modeScroll },
+            HelpTour.Step("Choose a mode", "Tap a name or drag the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for scenery; Photo Sphere for a 360° capture that starts automatically. Modes change when you release the selector.", extraTargets = { listOf(modeDial) }) { if (landscapeControlsActive == true) verticalModeScroll else modeScroll },
             HelpTour.Step("Zoom and focus", "Drag this rail or pinch the image to zoom. Yellow marks show major positions. Tap your subject in the image to focus; black borders are not focus targets. Try a wider view for scenery and tighter framing for details.") { zoomRow },
             HelpTour.Step("AF, Infinity and Macro", "AF suits everyday photos. Infinity is for distant subjects and disables Bokeh blur. Macro requests a supported close-focusing camera with autofocus—try flowers or small objects. Availability depends on the phone.") { infinityFocusButton },
             HelpTour.Step("Flash and camera", "Flash can light nearby subjects but may reflect off glass. Use the camera-switch button for front or rear views; it moves beneath B&W in landscape.") { flashButton },

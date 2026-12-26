@@ -1,4 +1,4 @@
-ULTRATONE V1.0.3 USER GUIDE
+ULTRATONE V1.1.0 USER GUIDE
 Created by Peter Walker
 
 GETTING STARTED
@@ -7,7 +7,7 @@ UltraTone applies its colour or black-and-white rendering to the live viewfinder
 The first launch offers an optional quick tutorial. Choose Yes to start or No to continue straight to the camera. Exit or Android Back leaves the tour at any step. More → Quick tutorial replays it. More → User guide opens this guide offline.
 
 MAIN CONTROLS
-Shutter: tap for a photo. In Long exp., press and hold to collect frames; release to finish and save.
+Shutter: tap for a photo. In Long exp., press and hold to collect frames; release to finish and save. Photo Sphere captures automatically instead.
 
 Modes: tap a name or drag the yellow marker on the ribbed strip. Names highlight as you drag; the mode changes when you release. Portrait scrolls horizontally; landscape scrolls vertically.
 
@@ -35,6 +35,12 @@ Sunset: try it for warm evening light, skies and silhouettes. Use EV to protect 
 Long exp.: for moving water, light trails and other accumulated-motion effects. Hold the shutter to collect multiple frames, then release to merge and save. The app shows elapsed time and stops at 30 seconds. This is a multi-frame effect; the hold duration is not one continuous sensor exposure. Stabilise the phone or use a tripod. Motion compensation helps align frames but cannot remove all movement artifacts. Live view is not a preview of the finished accumulated effect.
 
 Landscape: for scenery and distant detail. On supported cameras it applies a calculated distant-focus setting; tap the image to focus on a nearer subject instead. Macro keeps autofocus. Choose Infinity explicitly only when your subject is distant.
+
+Photo Sphere: create a full 360° photo. Select Photo Sphere on the mode dial; capture starts automatically once the camera and orientation sensor are ready. Stand in one place with the phone near head height, face the horizon, then turn and tilt the phone toward the yellow targets. Hold steady when prompted. Keep the phone near the same point rather than walking or sweeping it around your body. The counter shows photographs collected (28 targets).
+
+The zoom rail becomes Stop, Undo and Back. Stop stitches the photographs already collected; an incomplete sphere can have gaps. Undo removes the most recent photograph; move away from its target and return to recapture it. Back leaves Photo Sphere (you can choose whether to discard an unfinished capture). Completing all targets starts stitching automatically. The center globe shows the current processing phase, and the camera returns to the previous mode after processing. Keep the app open until the save message. Alignment and local AI gap repair run on your phone; moving subjects, close objects and missing coverage can still cause artifacts.
+
+Photo Spheres are saved to Pictures/UltraTone when possible, with 360° viewer metadata. The source ZIP and diagnostic ZIP are retained in Download/UltraTone/PhotoSphere by default. More → DEV → Reprocess ZIP can stitch a previously exported source dataset again.
 
 MORE CONTROLS
 UltraTone Style: adjust the strength of the rendering. Reduce it for a gentler result; increase it when you want a stronger treatment. Some other controls have their own independent effect.

@@ -94,6 +94,8 @@ class SphereCaptureSession(
                 // Release camera resources while the offline stitch runs.
                 provider?.unbindAll()
                 capture=null
+                // Captured thumbnails are only for guidance; free them before the native stitch.
+                tiles.values.forEach{it.recycle()};tiles.clear()
                 animation.setPhase("Preparing photos")
             }
             controlsChanged()
@@ -268,6 +270,7 @@ class SphereCaptureSession(
         if(entered)return
         entered=true
         active=false;inputPaused=false;undoTarget=-1;timestamp=0L
+        lastAnalysis=0L;analysisTime=0L;sharpness=0.0;angle=180.0
         container.visibility=View.VISIBLE;preview.visibility=View.VISIBLE;guide.visibility=View.VISIBLE
         status.visibility=View.VISIBLE;status.text="Point toward the horizon"
         animation.visibility=View.GONE
@@ -388,6 +391,7 @@ class SphereCaptureSession(
         SensorManager.getRotationMatrixFromVector(sensorRotation,event.values)
         timestamp=event.timestamp
         if(!entered||!resumed||processing||inputPaused)return
+        if(preview.previewStreamState.value!=PreviewView.StreamState.STREAMING){stableSince=0L;return}
         if(origin==null&&capture!=null)startSession()
         val b=origin ?: return
         val world=floatArrayOf(-sensorRotation[2],-sensorRotation[5],-sensorRotation[8])
