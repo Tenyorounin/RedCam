@@ -12,12 +12,15 @@ object SphereStitcher {
         val aiGapCleanup:Boolean=true,val boundedOpenCvSolve:Boolean=true,
         val groupedOpenCv:Boolean=true,val jointSurfaceOpenCv:Boolean=true,
         val aiSurfaceOpenCv:Boolean=true)
+    internal fun isHorizontalDataset(dir:File):Boolean=runCatching{
+        JSONObject(File(dir,"capture.json").readText()).optString("mode")=="horizontal_panorama"
+    }.getOrDefault(false)
     fun stitch(dir:File,out:File,options:Options=Options(),context:android.content.Context?=null,progress:(String)->Unit) {
         val files=dir.listFiles()?.filter{it.extension=="jpg"&&it.name.startsWith("frame-")}
             ?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
         require(files.isNotEmpty())
         val width=if(options.fastPreview)2048 else 4096
-        stitchOpenCv(files,dir,out,width,width/2,options,context,progress)
+        stitchOpenCv(files,dir,out,width,width/2,options,context,isHorizontalDataset(dir),progress)
     }
     // Fixed adjacency for the 28 existing capture target IDs. Each bit is a
     // candidate overlapping target. Generated once from the known capture layout
@@ -135,7 +138,7 @@ object SphereStitcher {
         report.put("surfaceAiInferredFrames",inferred).put("surfaceAiInferenceMs",android.os.SystemClock.elapsedRealtime()-start)
         return if(inferred>0)result else FloatArray(0)
     }
-    private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,context:android.content.Context?,progress:(String)->Unit){
+    private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,context:android.content.Context?,horizontalPanorama:Boolean,progress:(String)->Unit){
         val diagnostics=File(dir,"sphere-diagnostics").apply{deleteRecursively();mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
         nativeReport.delete()
@@ -145,20 +148,28 @@ object SphereStitcher {
         firstAttemptReport.delete()
         val report=JSONObject().put("engine","OpenCV-REW").put("customCorrectionsEnabled",true)
             .put("frames",files.size).put("outputWidth",width).put("outputHeight",height).put("requireAllFrames",true)
+        report.put("captureMode",if(horizontalPanorama)"horizontal_panorama" else "photo_sphere")
         val started=android.os.SystemClock.elapsedRealtime()
         try{
             require(files.size>=2){"OpenCV needs at least two frames"}
-            val expectedMask=targetMatchingMask(files)
+            val expectedMask=if(horizontalPanorama){
+                val ids=files.map{it.nameWithoutExtension.substringAfterLast('-').toInt()}
+                require(ids.all{it in 0..14}){"Invalid panorama target index"}
+                ByteArray(ids.size*ids.size){k->val d=abs(ids[k/ids.size]-ids[k%ids.size]);if(d in 1..2||d in 13..14)1.toByte() else 0.toByte()}
+            }else targetMatchingMask(files)
             val mask=ByteArray(0) // All possible pairs are considered from the first pass.
-            val targetLabels=completeTargetIds(files)
+            val targetLabels=if(horizontalPanorama)IntArray(0) else completeTargetIds(files)
             val measuredDirections=if(targetLabels.isNotEmpty())recordedDirections(files) else FloatArray(0)
             val groundCalibration=if(targetLabels.isNotEmpty())recordedGroundCalibration(files) else FloatArray(0)
             report.put("postSolveLocalRefinementRequested",false).put("groundLineAlignmentRequested",true)
                 .put("groundCalibrationAvailable",groundCalibration.isNotEmpty()).put("recordedDirectionsAvailable",measuredDirections.isNotEmpty())
-            val groupTargets=if(options.groupedOpenCv)targetLabels else IntArray(0)
-            report.put("groupedRequested",options.groupedOpenCv)
+            val grouped=options.groupedOpenCv&&!horizontalPanorama
+            val jointSurface=options.jointSurfaceOpenCv&&!horizontalPanorama
+            val visualRequested=options.aiGapCleanup&&!horizontalPanorama
+            val groupTargets=if(grouped)targetLabels else IntArray(0)
+            report.put("groupedRequested",grouped)
                 .put("groupedEligible",groupTargets.isNotEmpty())
-                .put("groupedReason",if(groupTargets.isNotEmpty())"complete 28-target layout" else if(!options.groupedOpenCv)"disabled in DEV" else "unrecognized or incomplete target layout")
+                .put("groupedReason",if(groupTargets.isNotEmpty())"complete 28-target layout" else if(horizontalPanorama)"single horizontal ring" else if(!options.groupedOpenCv)"disabled in DEV" else "unrecognized or incomplete target layout")
             val allPairs=files.size*(files.size-1)/2
             val maskedPairs=if(mask.isEmpty())allPairs else mask.count{it.toInt()!=0}/2
             report.put("matchingMaskRequested",false)
@@ -187,14 +198,13 @@ object SphereStitcher {
                 }
             }.getOrDefault("")
             report.put("subjectDetectorAvailable",subjectModel.isNotEmpty())
-            report.put("jointSurfaceRequested",options.jointSurfaceOpenCv).put("surfaceAiRequested",options.jointSurfaceOpenCv&&options.aiSurfaceOpenCv)
-            val depthMaps=if(options.jointSurfaceOpenCv&&options.aiSurfaceOpenCv)
+            report.put("jointSurfaceRequested",jointSurface).put("surfaceAiRequested",jointSurface&&options.aiSurfaceOpenCv)
+            val depthMaps=if(jointSurface&&options.aiSurfaceOpenCv)
                 sphereSurfaceDepth(files,targetLabels,context,progress,report) else FloatArray(0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,options.groupedOpenCv,measuredDirections,groundCalibration,maxIterations,subjectModel,options.jointSurfaceOpenCv,depthMaps,options.aiGapCleanup&&context!=null,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,grouped,measuredDirections,groundCalibration,maxIterations,subjectModel,jointSurface,depthMaps,visualRequested&&context!=null,horizontalPanorama,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
-            val visualRequested=options.aiGapCleanup
             report.put("aiVisualCleanupRequested",visualRequested)
             val baseline=File(diagnostics,"ai-baseline.png")
             val coverage=File(diagnostics,"ai-coverage-full.png")
@@ -222,7 +232,13 @@ object SphereStitcher {
                     aiReport.put("status","fallback_original").put("error","Insufficient memory for local AI")
                 }finally{baseline.delete();coverage.delete();sceneRepair.delete();candidate.delete()}
             }
-            writeSphereMetadata(out,width,height,used.length())
+            if(horizontalPanorama){
+                writeGalleryExif(out)
+                val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
+                BitmapFactory.decodeFile(out.absolutePath,bounds)
+                check(bounds.outHeight>0&&bounds.outWidth>bounds.outHeight){"Invalid panorama crop"}
+                report.put("outputWidth",bounds.outWidth).put("outputHeight",bounds.outHeight)
+            }else writeSphereMetadata(out,width,height,used.length())
             if(options.diagnostics)out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)
             report.put("status","success")
             progress("REW used ${used.length()}/${files.size} frames")

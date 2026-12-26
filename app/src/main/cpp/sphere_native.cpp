@@ -14,6 +14,7 @@
 #include <limits>
 #include <opencv2/dnn.hpp>
 #include "sphere_line_registration.hpp"
+#include "sphere_panorama_crop.hpp"
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -994,6 +995,40 @@ static cv::Mat orientSphere(std::vector<CameraParams>& cameras,const std::vector
 }
 
 
+// One rigid world rotation for the entire horizontal ring. Camera centers
+// and relative rotations remain exactly as estimated by OpenCV.
+static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3d& down,bool& applied){
+    down=cv::Vec3d(0,0,0);applied=false;
+    Mat covariance=Mat::zeros(3,3,CV_64F);
+    for(const auto& camera:cameras){
+        Mat R;camera.R.convertTo(R,CV_64F);
+        down+=cv::Vec3d(R.at<double>(0,1),R.at<double>(1,1),R.at<double>(2,1));
+        const auto d=cameraDirection(camera);
+        for(int r=0;r<3;++r)for(int c=0;c<3;++c)covariance.at<double>(r,c)+=d[r]*d[c];
+    }
+    const double n=cv::norm(down);
+    if(!std::isfinite(n)||n<1e-6)return;
+    down/=n;
+    if(cameras.size()>=3){
+        Mat values,vectors;
+        if(cv::eigen(covariance,values,vectors)){
+            cv::Vec3d normal(vectors.at<double>(2,0),vectors.at<double>(2,1),vectors.at<double>(2,2));
+            if(normal.dot(down)<0)normal=-normal;
+            if(normal.dot(down)>.85 && values.at<double>(1)>.15 && values.at<double>(2)<.1*values.at<double>(1))down=normal;
+        }
+    }
+    auto forward=cameraDirection(cameras.front());
+    forward-=down*forward.dot(down);
+    if(cv::norm(forward)<1e-6)return;
+    forward/=cv::norm(forward);
+    auto right=down.cross(forward);right/=cv::norm(right);
+    forward=right.cross(down);
+    Matx33d rotation(right[0],right[1],right[2],down[0],down[1],down[2],forward[0],forward[1],forward[2]);
+    Mat Q;Mat(rotation).convertTo(Q,CV_32F);
+    for(auto& camera:cameras){Mat R;camera.R.convertTo(R,CV_32F);camera.R=Q*R;}
+    applied=true;
+}
+
 static cv::Matx33d matrix33(const Mat& m){
     Mat d;m.convertTo(d,CV_64F);
     return Matx33d(d.at<double>(0,0),d.at<double>(0,1),d.at<double>(0,2),
@@ -1552,7 +1587,7 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jboolean horizontalPanorama,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
@@ -1768,7 +1803,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<cv::Vec3d> originalDirections;
         for(const auto& c:cameras)originalDirections.push_back(cameraDirection(c));
         cv::Vec3d down;bool oriented=false;
-        orientSphere(cameras,included,targetIds,down,oriented);
+        if(horizontalPanorama)orientHorizontalPanorama(cameras,down,oriented);
+        else orientSphere(cameras,included,targetIds,down,oriented);
         reportStage("OpenCV: solving shared ground plane from verified lines and points");
         std::vector<ground::Placement> placements(images.size());
         try{placements=groundModel.solve(cameras,included,sensor,reportStage);}
@@ -1894,7 +1930,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
-             <<",\"orientationMethod\":\"middle-ring plane with upper/lower sign\",\"relativeCameraGeometryChanged\":false"
+             <<",\"orientationMethod\":\""<<(horizontalPanorama?"horizontal camera ring and camera down axes":"middle-ring plane with upper/lower sign")<<"\",\"relativeCameraGeometryChanged\":false"
              <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.rewFitted>0||localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
              <<",\"sensorDirectionGuidanceAvailable\":false,\"acceptedLocalMeshes\":"<<std::count_if(localDiagnostics.accepted.begin(),localDiagnostics.accepted.end(),[](int n){return n>0;})<<",\"freeFormMeshDisabled\":true,\"boundedMeasuredOffsets\":true"
              <<",\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoveragePlacements\":"<<rejectedCoveragePlacements
@@ -2029,11 +2065,11 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         cv::imwrite(diagnosticRoot+"/coverage-direction-recovered.png",empty);
         saveReport(2,static_cast<int>(Stitcher::OK),composed.image.cols,composed.image.rows);
         saveProjection("composed");
-        reportStage("OpenCV: encoding upright 2:1 photo sphere");
+        if(!horizontalPanorama)reportStage("OpenCV: encoding upright 2:1 photo sphere");
         // Keep native coverage separate from explicitly identified
         // truncated foreground. The AI may write only the supplied masks.
         const bool sceneRepair=!composed.sceneRepair.empty()&&cv::countNonZero(composed.sceneRepair)>0;
-        if(aiCleanupRequested && (sceneRepair||cv::countNonZero(composed.mask)<composed.mask.total())){
+        if(!horizontalPanorama && aiCleanupRequested && (sceneRepair||cv::countNonZero(composed.mask)<composed.mask.total())){
             try{
                 cv::imwrite(diagnosticRoot+"/ai-coverage-full.png",composed.mask);
                 if(sceneRepair)cv::imwrite(diagnosticRoot+"/ai-scene-repair-full.png",composed.sceneRepair);
@@ -2041,6 +2077,33 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }catch(const std::exception&){ /* optional AI must not block the original JPEG */ }
         }
         Mat canvas=composed.image;
+        if(horizontalPanorama){
+            reportStage("OpenCV: cropping horizontal panorama to captured coverage");
+            const int w=canvas.cols,h=canvas.rows;
+            std::vector<int> centers;
+            for(const auto& camera:cameras){
+                const auto d=cameraDirection(camera);
+                const double longitude=std::atan2(d[0],d[2]);
+                centers.push_back(std::clamp(static_cast<int>(std::floor((longitude+CV_PI)*w/(2*CV_PI))),0,w-1));
+            }
+            const auto crop=panorama_crop::find(w,h,h/2,centers,[&](int x,int y){return composed.mask.ptr<uchar>(y)[x]!=0;});
+            if(crop.height<std::max(1,h/10)||crop.width<=crop.height)
+                throw std::runtime_error("No fully covered horizontal panorama across every captured frame. Keep the phone level and recapture.");
+            // Preserve exact pixels, including when the crop crosses the periodic cut.
+            const int first=std::min(crop.width,w-crop.x);
+            const Rect a(crop.x,crop.y,first,crop.height);
+            const Rect b(0,crop.y,crop.width-first,crop.height);
+            if(cv::countNonZero(composed.mask(a))!=a.area()||
+                (b.width>0&&cv::countNonZero(composed.mask(b))!=b.area()))
+                throw std::runtime_error("Panorama crop contains uncovered pixels");
+            if(b.width>0){Mat joined;cv::hconcat(composed.image(a),composed.image(b),joined);canvas=joined;}
+            else canvas=composed.image(a);
+            std::ofstream cropReport(diagnosticRoot+"/panorama-crop.json");
+            cropReport<<"{\"x\":"<<crop.x<<",\"y\":"<<crop.y<<",\"width\":"<<crop.width<<",\"height\":"<<crop.height
+                <<",\"chartWidth\":"<<w<<",\"chartHeight\":"<<h<<",\"coveredPixels\":"<<crop.area()<<"}";
+            saveReport(2,static_cast<int>(Stitcher::OK),canvas.cols,canvas.rows);
+            reportStage("OpenCV: encoding landscape panorama");
+        }
         std::vector<uchar> bytes;
         if(!imencode(".jpg",canvas,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed");
         std::ofstream stream(str(env,output),std::ios::binary);

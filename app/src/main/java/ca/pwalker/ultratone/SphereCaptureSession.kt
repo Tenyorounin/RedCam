@@ -41,8 +41,10 @@ class SphereCaptureSession(
     private var inputPaused=false
     private var binding=false
     private var undoTarget=-1
-    val canStop get()=entered && active && !busy && !processing && done.isNotEmpty()
-    val canUndo get()=canStop
+    private var horizontal=false
+    private val captureName get()=if(horizontal) "Panorama" else "Photo Sphere"
+    val canStop get()=entered && active && !busy && !processing && done.size >= (if(horizontal) 2 else 1)
+    val canUndo get()=entered && active && !busy && !processing && done.isNotEmpty()
     val canLeave get()=entered && !busy && !processing
     val isProcessing get()=processing
     val isCapturing get()=busy
@@ -52,7 +54,7 @@ class SphereCaptureSession(
         // consumer display into a few stable, readable processing phases.
         val m=message.lowercase(java.util.Locale.ROOT)
         val phase=when {
-            "gallery" in m || "publish" in m || "saving" in m -> "Saving photo sphere"
+            "gallery" in m || "publish" in m || "saving" in m -> "Saving image"
             "local ai" in m || "gap fill" in m || "inpaint" in m -> "Finishing image"
             "compos" in m || "blend" in m || "render" in m || "warp" in m -> "Stitching photos"
             "reading dataset" in m || "capture dataset" in m || "export" in m -> "Preparing photos"
@@ -106,7 +108,7 @@ class SphereCaptureSession(
     private var documentTree: android.net.Uri? = null
     fun reprocess(uri:android.net.Uri){
         check(!processing && !busy)
-        entered=true
+        entered=true;horizontal=false
         container.visibility=View.VISIBLE
         processing=true;stage("Reading dataset")
         Thread {
@@ -114,13 +116,14 @@ class SphereCaptureSession(
             var retained=false
             var saved:PublishedSphere?=null
             var failure:String?=null
+            var panorama=false
             try {
                 var bytes=0L;var entries=0
                 java.util.zip.ZipInputStream(contentResolver.openInputStream(uri) ?: error("Cannot open ZIP")).use { zip ->
                     while(true){
                         val entry=zip.nextEntry ?: break
                         require(++entries<=100) {"Too many ZIP entries"}
-                        if(!entry.isDirectory && entry.name.matches(Regex("frame-[0-9]+\\.(jpg|json)"))){
+                        if(!entry.isDirectory && (entry.name=="capture.json" || entry.name.matches(Regex("frame-[0-9]+\\.(jpg|json)")))){
                             File(work,entry.name).outputStream().use { out ->
                                 val buffer=ByteArray(65536)
                                 while(true){val n=zip.read(buffer);if(n<0)break;bytes+=n;require(bytes<=600_000_000L){"Dataset too large"};out.write(buffer,0,n)}
@@ -130,9 +133,10 @@ class SphereCaptureSession(
                     }
                 }
                 require(work.listFiles()?.any{it.extension=="jpg"}==true){"Missing source frames or poses"}
+                panorama=SphereStitcher.isHorizontalDataset(work)
                 val output=File(work,"result.tmp")
                 SphereStitcher.stitch(work,output,options,host.applicationContext){msg->runOnUiThread{stage(msg)}}
-                saved=publishSphere(output,"UltraTone-REW-reprocessed-"+System.currentTimeMillis()+".jpg",work)
+                saved=publishSphere(output,"UltraTone-"+(if(panorama)"panorama-" else "")+"REW-reprocessed-"+System.currentTimeMillis()+".jpg",work,panorama)
                 retained=true
             }catch(e:Exception){failure=e.message?:e.javaClass.simpleName}
             finally{
@@ -141,7 +145,7 @@ class SphereCaptureSession(
                 val result=saved
                 val message=when{
                     failure!=null -> "Reprocess failed: $failure"
-                    result?.isPublic==true -> if(result.location.startsWith("Saved to Download"))"Photo Sphere saved to Downloads" else "Photo Sphere saved"
+                    result?.isPublic==true -> (if(panorama)"Panorama" else "Photo Sphere")+" saved"+(if(result.location.startsWith("Saved to Download"))" to Downloads" else "")
                     else -> "Gallery save failed; recovery copy retained"
                 }
                 runOnUiThread{finishProcessing(message,result?.uri)}
@@ -228,7 +232,7 @@ class SphereCaptureSession(
                 paint.style=android.graphics.Paint.Style.STROKE
                 c.drawCircle(x,y,30f,paint)
                 for ((i,t) in targets.withIndex()) {
-                    if (i in done) continue
+                    if (!isEligibleTarget(i)) continue
                     val w = FloatArray(3) { j -> base[j*3]*t[0]+base[j*3+1]*t[1]+base[j*3+2]*t[2] }
                     val dx = sensorRotation[0]*w[0]+sensorRotation[3]*w[1]+sensorRotation[6]*w[2]
                     val dy = sensorRotation[1]*w[0]+sensorRotation[4]*w[1]+sensorRotation[7]*w[2]
@@ -266,8 +270,9 @@ class SphereCaptureSession(
         lp.bottomMargin=dp(if(landscape) 32 else 166)
         status.layoutParams=lp
     }
-    fun enter(cameraProvider:ProcessCameraProvider?){
+    fun enter(cameraProvider:ProcessCameraProvider?,horizontalPanorama:Boolean=false){
         if(entered)return
+        horizontal=horizontalPanorama
         entered=true
         active=false;inputPaused=false;undoTarget=-1;timestamp=0L
         lastAnalysis=0L;analysisTime=0L;sharpness=0.0;angle=180.0
@@ -320,7 +325,7 @@ class SphereCaptureSession(
         if(!canLeave)return
         if(done.isEmpty()){leave();onLeave();return}
         inputPaused=true;stableSince=0L
-        android.app.AlertDialog.Builder(host).setTitle("Leave Photo Sphere?")
+        android.app.AlertDialog.Builder(host).setTitle("Leave $captureName?")
             .setMessage("Stop to stitch the captured photos, or discard this unfinished capture.")
             .setPositiveButton("Discard"){_,_->leave();onLeave()}
             .setNegativeButton("Stay"){_,_->inputPaused=false}
@@ -373,7 +378,9 @@ class SphereCaptureSession(
         val fx=forward[0]/n; val fy=forward[1]/n
         origin=floatArrayOf(fy,0f,fx,-fx,0f,fy,0f,1f,0f)
         targets.clear()
-        for (pitch in listOf(-90,-45,0,45,90)) {
+        if(horizontal){
+            for(i in 0 until 15){val a=2*PI*i/15;targets.add(floatArrayOf(sin(a).toFloat(),0f,cos(a).toFloat()))}
+        }else for (pitch in listOf(-90,-45,0,45,90)) {
             val p=Math.toRadians(pitch.toDouble())
             val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else 8
             for(i in 0 until count) {
@@ -381,10 +388,18 @@ class SphereCaptureSession(
                 targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
             }
         }
-        directory = File(host.getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
+        directory = File(host.getExternalFilesDir(null) ?: filesDir, (if(horizontal)"panorama-" else "sphere-")+System.currentTimeMillis()).apply { mkdirs() }
         ownsDirectory=true
+        if(horizontal)File(directory,"capture.json").writeText(JSONObject().put("mode","horizontal_panorama").put("targetCount",15).put("stepDegrees",24).toString())
         previous=null; stableSince=0L
         active=true
+    }
+    private fun isEligibleTarget(i:Int):Boolean {
+        if(i in done)return false
+        if(!horizontal)return true
+        if(done.isEmpty())return i==0
+        val n=targets.size
+        return (i+n-1)%n in done || (i+1)%n in done
     }
     override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int) {}
     override fun onSensorChanged(event:SensorEvent) {
@@ -397,7 +412,7 @@ class SphereCaptureSession(
         val world=floatArrayOf(-sensorRotation[2],-sensorRotation[5],-sensorRotation[8])
         current=FloatArray(3){ j -> b[j]*world[0]+b[3+j]*world[1]+b[6+j]*world[2] }
         val old=previous; previous=current.copyOf()
-        nearest=targets.indices.filter { it !in done }.minByOrNull { distance(current,targets[it]) } ?: -1
+        nearest=targets.indices.filter { isEligibleTarget(it) }.minByOrNull { distance(current,targets[it]) } ?: -1
         angle=if(nearest>=0) distance(current,targets[nearest]) else 180.0
         guide.invalidate()
         if(!active || busy) { assist.visibility=View.GONE;return }
@@ -413,7 +428,7 @@ class SphereCaptureSession(
         val dr=windowManager.defaultDisplay.rotation
         val sx=when(dr){Surface.ROTATION_90 -> -ty;Surface.ROTATION_180 -> -tx;Surface.ROTATION_270 -> ty;else -> tx}
         val sy=when(dr){Surface.ROTATION_90 -> tx;Surface.ROTATION_180 -> -ty;Surface.ROTATION_270 -> -tx;else -> ty}
-        val prompt=if(angle<3) "HOLD" else if(angle>90) "TURN ↻" else if(abs(sx)>abs(sy)) if(sx>0) "RIGHT →" else "← LEFT" else if(sy>0) "↑ UP" else "↓ DOWN"
+        val prompt=if(angle<3) "HOLD" else if(horizontal && abs(current[1])>sin(Math.toRadians(3.0))) "LEVEL" else if(angle>90) "TURN ↻" else if(abs(sx)>abs(sy)) if(sx>0) "RIGHT →" else "← LEFT" else if(sy>0) "↑ UP" else "↓ DOWN"
         assist.visibility=View.VISIBLE;assist.text=prompt
         status.text="${done.size}/${targets.size}"
         if(angle<3 && old!=null && distance(old,current)<0.35) {
@@ -461,6 +476,8 @@ class SphereCaptureSession(
         if(done.isEmpty() || processing)return
         processing=true;stage("Preparing capture dataset")
         val work=directory
+        val panorama=horizontal
+        val name=captureName
         Thread {
             var saved:PublishedSphere?=null
             var error:String?=null
@@ -474,7 +491,7 @@ class SphereCaptureSession(
                 val output=File(cacheDir,work.name+".jpg")
                 try {
                     SphereStitcher.stitch(work,output,options,host.applicationContext){msg->runOnUiThread{stage(msg)}}
-                    saved=publishSphere(output,"UltraTone-"+work.name+"-REW.jpg",work)
+                    saved=publishSphere(output,"UltraTone-"+work.name+"-REW.jpg",work,panorama)
                 }catch(e:Exception){error=e.message?:"Stitching failed"}
                 finally{if(saved!=null)output.delete()}
                 runCatching{exportSphereDiagnostics(work)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
@@ -482,9 +499,9 @@ class SphereCaptureSession(
             }catch(e:Exception){error=e.message?:"Export failed"}
             val result=saved
             val message=when{
-                error!=null -> "Photo Sphere failed: $error"
-                result?.isPublic==true && datasetError==null -> if(result.location.startsWith("Saved to Download"))"Photo Sphere saved to Downloads" else "Photo Sphere saved"
-                result?.isPublic==true -> "Photo Sphere saved; source dataset retained privately"
+                error!=null -> "$name failed: $error"
+                result?.isPublic==true && datasetError==null -> if(result.location.startsWith("Saved to Download"))"$name saved to Downloads" else "$name saved"
+                result?.isPublic==true -> "$name saved; source dataset retained privately"
                 else -> "Gallery save failed; recovery copy retained"
             }
             runOnUiThread{finishProcessing(message,result?.uri)}
@@ -501,10 +518,14 @@ class SphereCaptureSession(
         }
         return digest.digest()
     }
-    private fun verifySphere(file:File) {
+    private fun verifySphere(file:File,horizontalPanorama:Boolean=false) {
         require(file.isFile&&file.length()>0){"No rendered JPEG to publish"}
         val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
         android.graphics.BitmapFactory.decodeFile(file.absolutePath,bounds)
+        if(horizontalPanorama){
+            check(bounds.outHeight>0&&bounds.outWidth>bounds.outHeight&&bounds.outMimeType=="image/jpeg"){"Invalid landscape panorama JPEG"}
+            return
+        }
         check(bounds.outWidth>0&&bounds.outWidth==2*bounds.outHeight&&bounds.outMimeType=="image/jpeg"){"Invalid 2:1 panorama JPEG"}
         val xmp=androidx.exifinterface.media.ExifInterface(file.absolutePath)
             .getAttribute(androidx.exifinterface.media.ExifInterface.TAG_XMP)?:error("Photo Sphere metadata is missing")
@@ -526,11 +547,11 @@ class SphereCaptureSession(
             }
         }.onFailure{android.util.Log.w("UltraToneSphere","Publication diagnostics unavailable",it)}
     }
-    private fun publishSphere(output:File,name:String,work:File?):PublishedSphere {
+    private fun publishSphere(output:File,name:String,work:File?,horizontalPanorama:Boolean=false):PublishedSphere {
         val attempts=org.json.JSONArray()
         val result=JSONObject().put("renderedBytes",output.length()).put("fileName",name).put("attempts",attempts)
         try {
-            verifySphere(output)
+            verifySphere(output,horizontalPanorama)
             // Older diagnostic ZIPs lack standard EXIF dates. Add them to a
             // temporary copy and verify GPano survives before replacing it.
             val originalExif=androidx.exifinterface.media.ExifInterface(output.absolutePath)
@@ -539,7 +560,7 @@ class SphereCaptureSession(
                 try {
                     output.copyTo(updated,overwrite=true)
                     SphereStitcher.writeGalleryExif(updated)
-                    verifySphere(updated)
+                    verifySphere(updated,horizontalPanorama)
                     check(updated.renameTo(output)){"Cannot install gallery metadata"}
                     result.put("recoveryExifAdded",true)
                     work?.let{w->val diag=File(w,"sphere-diagnostics/result.jpg");if(diag.isFile)output.copyTo(diag,overwrite=true)}
@@ -555,7 +576,7 @@ class SphereCaptureSession(
             }
             androidx.exifinterface.media.ExifInterface(output.absolutePath).apply {
                 setAttribute(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_DESCRIPTION,
-                    "UltraTone Photo Sphere | Variant: "+variant+" | "+name)
+                    (if(horizontalPanorama)"UltraTone Landscape Panorama" else "UltraTone Photo Sphere")+" | Variant: "+variant+" | "+name)
                 setAttribute(androidx.exifinterface.media.ExifInterface.TAG_USER_COMMENT,
                     "UltraTone-Geometry="+variant)
                 saveAttributes()

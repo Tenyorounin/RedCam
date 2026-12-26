@@ -194,14 +194,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var sphereControls: LinearLayout
     private lateinit var sphereStop: TextView
     private lateinit var sphereUndo: TextView
-    private lateinit var sphereBack: TextView
     private var previousSphereMode=ReferenceRenderer.Mode.DAY
     private val sphereBackCallback=object: androidx.activity.OnBackPressedCallback(false){
         override fun handleOnBackPressed(){ requestSphereBack() }
     }
     private val sphereZipPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri ->
-        if(uri!=null&&!isBusy&&!longExposureHoldActive&&activeMode!=ReferenceRenderer.Mode.SPHERE)
-            enterSphereMode(uri)
+        if(uri!=null&&!isBusy&&!longExposureHoldActive&&!isSweepMode())
+            enterSphereMode(zip=uri)
     }
     private lateinit var nightCaptureIndicator: LinearLayout
     private lateinit var bottomPanel: LinearLayout
@@ -256,8 +255,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startCamera() else if(activeMode==ReferenceRenderer.Mode.SPHERE)requestSphereBack() else message("Camera permission is needed to take photos.")
-        if(activeMode!=ReferenceRenderer.Mode.SPHERE)offerTutorial()
+        if (granted) startCamera() else if(isSweepMode())requestSphereBack() else message("Camera permission is needed to take photos.")
+        if(!isSweepMode())offerTutorial()
     }
     private val choosePhoto = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) loadUri(uri)
@@ -376,11 +375,10 @@ class MainActivity : ComponentActivity() {
         sphereControls=LinearLayout(this).apply {gravity=Gravity.CENTER;visibility=View.GONE}
         sphereStop=pill("Stop"){sphereSession.stop()}.apply {
             setTextColor(0xffffd28c.toInt())
-            contentDescription="Stop capture and stitch Photo Sphere"
+            contentDescription="Stop capture and stitch photographs"
         }
-        sphereUndo=pill("Undo"){sphereSession.undo()}.apply {contentDescription="Undo last Photo Sphere photograph"}
-        sphereBack=pill("Back"){requestSphereBack()}.apply {contentDescription="Leave Photo Sphere"}
-        for(button in listOf(sphereStop,sphereUndo,sphereBack))sphereControls.addView(button)
+        sphereUndo=pill("Undo"){sphereSession.undo()}.apply {contentDescription="Undo last photograph"}
+        for(button in listOf(sphereStop,sphereUndo))sphereControls.addView(button)
         overlay.addView(sphereControls,FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP))
 
         bottomPanel = LinearLayout(this).apply {
@@ -602,7 +600,7 @@ class MainActivity : ComponentActivity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setImageResource(android.R.drawable.ic_menu_gallery)
             setOnClickListener {
-                if(activeMode==ReferenceRenderer.Mode.SPHERE && (sphereSession.isProcessing||sphereSession.isCapturing))return@setOnClickListener
+                if(isSweepMode() && (sphereSession.isProcessing||sphereSession.isCapturing))return@setOnClickListener
                 startActivity(Intent(this@MainActivity, AlbumActivity::class.java))
             }
         }
@@ -767,9 +765,9 @@ class MainActivity : ComponentActivity() {
         if(::sphereControls.isInitialized){
             sphereControls.orientation=if(landscape)LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             sphereControls.layoutParams=if(landscape)
-                FrameLayout.LayoutParams(dp(76),dp(144),Gravity.START or Gravity.CENTER_VERTICAL).apply{marginStart=dp(12)}
+                FrameLayout.LayoutParams(dp(76),dp(104),Gravity.START or Gravity.CENTER_VERTICAL).apply{marginStart=dp(12)}
             else FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP).apply{topMargin=dp(52);marginStart=dp(12);marginEnd=dp(12)}
-            for(button in listOf(sphereStop,sphereUndo,sphereBack))
+            for(button in listOf(sphereStop,sphereUndo))
                 button.layoutParams=if(landscape)LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(3);bottomMargin=dp(3)}
                 else LinearLayout.LayoutParams(0,-1,1f).apply{marginStart=dp(3);marginEnd=dp(3)}
         }
@@ -865,7 +863,7 @@ class MainActivity : ComponentActivity() {
                 }
             })
             view.setOnTouchListener { _, event ->
-                if(activeMode==ReferenceRenderer.Mode.SPHERE)return@setOnTouchListener true
+                if(isSweepMode())return@setOnTouchListener true
                 zoomDetector.onTouchEvent(event)
                 tapDetector.onTouchEvent(event)
                 true
@@ -1152,7 +1150,7 @@ class MainActivity : ComponentActivity() {
     private fun bindCamera() {
         focusMotion.stop()
         val provider = cameraProvider ?: return
-        if(activeMode==ReferenceRenderer.Mode.SPHERE){
+        if(isSweepMode()){
             if(::sphereSession.isInitialized)sphereSession.bind(provider)
             return
         }
@@ -1570,18 +1568,21 @@ class MainActivity : ComponentActivity() {
         if (cameraProvider != null) requestCameraRebind()
     }
 
+    private fun isSweepMode(mode:ReferenceRenderer.Mode=activeMode)=
+        mode==ReferenceRenderer.Mode.SPHERE || mode==ReferenceRenderer.Mode.LANDSCAPE
+
     private fun selectMode(mode: ReferenceRenderer.Mode) {
         if (longExposureHoldActive) return
-        if(activeMode==ReferenceRenderer.Mode.SPHERE){
+        if(isSweepMode()){
             if(mode==activeMode)return
             if(!sphereSession.canLeave){updateModeButtons();return}
             moreMenuExpanded=false;updateMoreMenu()
-            sphereSession.requestLeave{leaveSphereMode(mode)}
+            sphereSession.requestLeave{if(isSweepMode(mode))enterSphereMode(mode) else leaveSphereMode(mode)}
             return
         }
-        if(mode==ReferenceRenderer.Mode.SPHERE){
+        if(isSweepMode(mode)){
             if(isBusy){message("Wait for the current capture to finish");return}
-            enterSphereMode()
+            enterSphereMode(mode)
             return
         }
         applyOrdinaryMode(mode)
@@ -1602,10 +1603,10 @@ class MainActivity : ComponentActivity() {
         updateLongExposureHint()
     }
 
-    private fun enterSphereMode(zip:Uri?=null){
-        if(activeMode==ReferenceRenderer.Mode.SPHERE||isBusy||longExposureHoldActive)return
-        previousSphereMode=activeMode
-        activeMode=ReferenceRenderer.Mode.SPHERE
+    private fun enterSphereMode(mode:ReferenceRenderer.Mode=ReferenceRenderer.Mode.SPHERE,zip:Uri?=null){
+        if((isSweepMode()&&sphereSession.entered)||isBusy||longExposureHoldActive)return
+        if(!isSweepMode())previousSphereMode=activeMode
+        activeMode=mode
         moreMenuExpanded=false
         sphereBackCallback.isEnabled=true
         focusMotion.stop()
@@ -1631,7 +1632,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setNightCaptureActive(false)
         if(zip==null){
-            sphereSession.enter(cameraProvider)
+            sphereSession.enter(cameraProvider,mode==ReferenceRenderer.Mode.LANDSCAPE)
             if(cameraProvider==null){
                 if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)startCamera()
                 else requestCamera.launch(Manifest.permission.CAMERA)
@@ -1642,7 +1643,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestSphereBack(){
-        if(activeMode==ReferenceRenderer.Mode.SPHERE&&sphereSession.canLeave){
+        if(isSweepMode()&&sphereSession.canLeave){
             moreMenuExpanded=false;updateMoreMenu()
             sphereSession.requestLeave{leaveSphereMode(previousSphereMode)}
         }
@@ -1672,7 +1673,7 @@ class MainActivity : ComponentActivity() {
         // The verified private recovery copy remains viewable if Android
         // could not publish it. No additional engineering menu is needed.
         if(uri?.authority==packageName+".spherefiles"){
-            android.app.AlertDialog.Builder(this).setTitle("Photo Sphere retained")
+            android.app.AlertDialog.Builder(this).setTitle("Image retained")
                 .setMessage("Android could not save to the gallery. The completed image is available to view.")
                 .setPositiveButton("View"){_,_->
                     val intent=Intent(Intent.ACTION_VIEW).setDataAndType(uri,"image/jpeg")
@@ -1684,7 +1685,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showSphereDev(){
-        val sphere=activeMode==ReferenceRenderer.Mode.SPHERE
+        val sphere=isSweepMode()
         if(sphere&&!sphereSession.canLeave)return
         moreMenuExpanded=false;updateMoreMenu()
         if(sphere)sphereSession.setMenuOpen(true)
@@ -1692,17 +1693,17 @@ class MainActivity : ComponentActivity() {
         android.app.AlertDialog.Builder(this).setTitle("DEV")
             .setItems(arrayOf("Reprocess ZIP")){_,_->
                 chosen=true
-                if(activeMode==ReferenceRenderer.Mode.SPHERE){
+                if(isSweepMode()){
                     sphereSession.requestLeave{leaveSphereMode(previousSphereMode);sphereZipPicker.launch(arrayOf("application/zip","application/octet-stream"))}
                 }else if(!isBusy&&!longExposureHoldActive)sphereZipPicker.launch(arrayOf("application/zip","application/octet-stream"))
             }.setOnDismissListener{
-                if(sphere&&!chosen&&activeMode==ReferenceRenderer.Mode.SPHERE)sphereSession.setMenuOpen(false)
+                if(sphere&&!chosen&&isSweepMode())sphereSession.setMenuOpen(false)
             }.show()
     }
 
     private fun updateSphereControls(){
         if(!::sphereSession.isInitialized||!::sphereControls.isInitialized||!::shutterButton.isInitialized)return
-        val sphere=activeMode==ReferenceRenderer.Mode.SPHERE
+        val sphere=isSweepMode()
         sphereControls.visibility=if(sphere)View.VISIBLE else View.GONE
         if(sphere){
             zoomRow.visibility=View.GONE
@@ -1717,7 +1718,7 @@ class MainActivity : ComponentActivity() {
             modeButtons.values.forEach{it.isEnabled=!blocked}
             thumbnailButton.isEnabled=!blocked
             moreButton.isEnabled=!blocked
-            val buttons=listOf(sphereStop to sphereSession.canStop,sphereUndo to sphereSession.canUndo,sphereBack to sphereSession.canLeave)
+            val buttons=listOf(sphereStop to sphereSession.canStop,sphereUndo to sphereSession.canUndo)
             for((button,enabled) in buttons){button.isEnabled=enabled;button.alpha=if(enabled)1f else .42f}
         }else{
             finishRow.visibility=View.VISIBLE
@@ -1758,7 +1759,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateLiveLook() {
-        if(activeMode==ReferenceRenderer.Mode.SPHERE)return
+        if(isSweepMode())return
         liveCameraEffect?.setLook(activeMode, activeFinish, styleStrength, currentZoomRatio, nightEnhancementEnabled, infinityFocusEnabled, currentEffects(), bokehLevel == PortraitBlur.RINGS)
     }
 
@@ -2068,7 +2069,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startTutorial() {
-        if(activeMode==ReferenceRenderer.Mode.SPHERE){
+        if(isSweepMode()){
             if(sphereSession.canLeave){
                 moreMenuExpanded=false;updateMoreMenu()
                 sphereSession.requestLeave{leaveSphereMode(previousSphereMode);startTutorial()}
@@ -2080,7 +2081,7 @@ class MainActivity : ComponentActivity() {
         val menuWasOpen = moreMenuExpanded
         val steps = listOf(
             HelpTour.Step("Take a photo", "Tap the white shutter. The Polaroid border confirms capture; wait for the saved message. In Long exp., hold the shutter and release to finish. Try it for flowing water or light trails.") { shutterButton },
-            HelpTour.Step("Choose a mode", "Tap a name or drag the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for scenery; Photo Sphere for a 360° capture that starts automatically. Modes change when you release the selector.", extraTargets = { listOf(modeDial) }) { if (landscapeControlsActive == true) verticalModeScroll else modeScroll },
+            HelpTour.Step("Choose a mode", "Tap a name or drag the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for horizontal panoramas; Photo Sphere for a full 360° capture. Both start automatically. Modes change when you release the selector.", extraTargets = { listOf(modeDial) }) { if (landscapeControlsActive == true) verticalModeScroll else modeScroll },
             HelpTour.Step("Zoom and focus", "Drag this rail or pinch the image to zoom. Yellow marks show major positions. Tap your subject in the image to focus; black borders are not focus targets. Try a wider view for scenery and tighter framing for details.") { zoomRow },
             HelpTour.Step("AF, Infinity and Macro", "AF suits everyday photos. Infinity is for distant subjects and disables Bokeh blur. Macro requests a supported close-focusing camera with autofocus—try flowers or small objects. Availability depends on the phone.") { infinityFocusButton },
             HelpTour.Step("Flash and camera", "Flash can light nearby subjects but may reflect off glass. Use the camera-switch button for front or rear views; it moves beneath B&W in landscape.") { flashButton },
@@ -2105,7 +2106,7 @@ class MainActivity : ComponentActivity() {
 
     private fun updateMoreMenu() {
         if (!::detailMergeButton.isInitialized || !::bokehButton.isInitialized || !::nightEnhancementButton.isInitialized) return
-        val sphere=activeMode==ReferenceRenderer.Mode.SPHERE
+        val sphere=isSweepMode()
         val show=moreMenuExpanded && (previewView.visibility==View.VISIBLE || (sphere&&!sphereSession.isProcessing))
         if (::moreMenuPanel.isInitialized) moreMenuPanel.visibility = if (show) View.VISIBLE else View.GONE
         val photoSettings=show&&!sphere
@@ -2347,7 +2348,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun capture() {
-        if(activeMode==ReferenceRenderer.Mode.SPHERE)return
+        if(isSweepMode())return
         if (isBusy) return
         if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) {
             startLongExposureHold()
@@ -2959,7 +2960,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setStatusMessage(text: String, hideAfterMs: Long? = null) {
-        if(activeMode==ReferenceRenderer.Mode.SPHERE)return
+        if(isSweepMode())return
         val generation = ++statusMessageGeneration
         status.text = text
         status.visibility = View.VISIBLE
@@ -2978,7 +2979,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshShutterAvailability() {
         if (!::shutterButton.isInitialized) return
-        if(activeMode==ReferenceRenderer.Mode.SPHERE){shutterButton.isEnabled=false;return}
+        if(isSweepMode()){shutterButton.isEnabled=false;return}
         shutterButton.isEnabled = longExposureHoldActive ||
             (imageCapture != null && !isBusy && PhotoProcessingService.pendingCount < maxPendingPhotos)
         updateLongExposureHint()
