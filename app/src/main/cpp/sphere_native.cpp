@@ -1811,6 +1811,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"meanMeasuredResidualBefore\":"<<localDiagnostics.rewErrorBefore
              <<",\"meanMeasuredResidualAfter\":"<<localDiagnostics.rewErrorAfter<<"}"
              <<",\"seamResidual\":"<<localDiagnostics.seamResidualDiagnostics
+             <<",\"narrowSeams\":"<<localDiagnostics.narrowSeamDiagnostics
              <<",\"verifiedEdgeNormalMeasurements\":"<<localDiagnostics.edgeMeasurements.size()
              <<",\"coherentForegroundBands\":"<<localDiagnostics.bands.size()
              <<",\"compositionStripRows\":64,\"compositionThreads\":"<<cv::getNumThreads()

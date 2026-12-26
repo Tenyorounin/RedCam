@@ -508,6 +508,111 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
         }
         if(!improved)break;
     }
+    // Edge-to-edge captures can contain one complete person and the
+    // cropped fragment of another in overlapping detection rectangles.
+    // The full-group closure above then rejects BOTH possible sources.
+    // Protect the complete detection's core and replace only the exclusive
+    // cropped fragment with a verified, genuinely covered clean source.
+    // Never move geometry, invent missing pixels, or overwrite an accepted patch.
+    for(int k:pending){
+        const auto& seed=projected[k];const auto& box=out.boxes[k];int original=box.frame;
+        if(!box.clipped||!isCut(k,currentOwner)||frames[original].target<9||frames[original].target>18)continue;
+        std::vector<uchar> protectedCore(rows*w,0),inSeed(rows*w,0);
+        for(int p:seed.core)inSeed[p]=1;
+        std::vector<int> complete;
+        for(int l=0;l<int(projected.size());++l){
+            const auto& q=out.boxes[l];if(l==k||q.frame!=original||q.clipped||q.cropClipped)continue;
+            bool touches=false;for(int p:projected[l].core)if(inSeed[p]){touches=true;break;}
+            if(!touches)continue;
+            complete.push_back(l);
+            for(int p:projected[l].core)protectedCore[p]=1;
+        }
+        if(complete.empty())continue;
+        int visible=0,exclusive=0;
+        for(int p:seed.core)if(currentOwner(p)==original){++visible;if(!protectedCore[p])++exclusive;}
+        if(exclusive<5||exclusive<.65f*visible)continue;
+        SubjectDecision decision;decision.method="narrow_clipped_fragment";decision.seedBox=k;
+        decision.reason="no_safe_exclusive_background";decision.partial=1;decision.subjects=1;
+        int best=-1;float bestMerit=-1e9f;std::vector<int> bestPatch,bestProtect;
+        for(int i=0;i<n;++i){
+            if(i==original||!inferredFrames[i])continue;
+            int ta=frames[original].target,tb=frames[i].target;
+            if(tb<9||tb>18||(std::abs(ta-tb)!=1&&std::abs(ta-tb)!=9))continue;
+            bool narrow=false;
+            for(const auto& q:local.pairs)if(((q.a==original&&q.b==i)||(q.a==i&&q.b==original))&&q.accepted<3)narrow=true;
+            if(!narrow)continue;
+            auto safe=[&](int p){
+                const auto* q=sample(p,i);
+                if(!q||q->score<=0.f||(cells[p].subjectMask&(uint32_t(1)<<i)))return false;
+                int forced=out.labels.at<short>(p/w+first,p%w);
+                if(forced>=0&&forced!=i)return false;
+                // A real projected sample is sufficient in the tiny
+                // overlap, not the full rectangular margin of a wide view.
+                return q->source.x>=1.f&&q->source.y>=1.f&&
+                    q->source.x*frames[i].invW<1.f-frames[i].invW&&
+                    q->source.y*frames[i].invH<1.f-frames[i].invH;
+            };
+            bool valid=true;int evidence=0,disagree=0;
+            for(int p:seed.core)if(currentOwner(p)==original&&!protectedCore[p]){
+                const auto* a=sample(p,i);const auto* b=sample(p,original);
+                if(!safe(p)||!a||!b){valid=false;break;}
+                ++evidence;if(subjectDifference(a->color,b->color)>20)++disagree;
+            }
+            if(!valid||evidence<5||disagree<.25f*evidence){++decision.coverageRejected;continue;}
+            std::vector<uchar> patch(rows*w,0),keep(rows*w,0);
+            std::vector<int> region,protect;
+            for(int p:seed.region)if(!protectedCore[p]&&currentOwner(p)==original&&safe(p)){
+                patch[p]=1;region.push_back(p);
+            }
+            // Restore the few missing pixels of the complete detection
+            // only from its own source and only if truly covered.
+            for(int l:complete)for(int p:projected[l].core)if(currentOwner(p)!=original&&!keep[p]){
+                const auto* q=sample(p,original);
+                int forced=out.labels.at<short>(p/w+first,p%w);
+                if(!q||(forced>=0&&forced!=original)){valid=false;break;}
+                keep[p]=1;protect.push_back(p);
+            }
+            if(!valid)continue;
+            auto after=[&](int p){return keep[p]?original:(patch[p]?i:currentOwner(p));};
+            for(int l=0;l<int(projected.size());++l)if(l!=k){
+                if(!isCut(l,currentOwner)&&isCut(l,after)){valid=false;break;}
+            }
+            // A replacement may not leave a newly cut complete person.
+            for(int l:complete)if(isCut(l,after))valid=false;
+            if(!valid){++decision.subjectRejected;continue;}
+            int comparable=0,agree=0,missing=0,owned=0,borders=0;
+            for(int p:region){
+                bool edge=false;for(int t:neighbors(p))if(!patch[t]){edge=true;break;}
+                if(!edge||cells[p].subjectMask)continue;
+                ++borders;int old=currentOwner(p);
+                if(old==i){++owned;continue;}
+                const auto* a=sample(p,i);const auto* b=sample(p,old);
+                if(!a||!b){++missing;continue;}
+                ++comparable;if(subjectDifference(a->color,b->color)<28)++agree;
+            }
+            if(comparable<4||agree<.65f*comparable||missing>.15f*borders){
+                ++decision.borderRejected;continue;
+            }
+            float merit=float(agree)/comparable+.005f*evidence;
+            if(merit>bestMerit){best=i;bestMerit=merit;bestPatch=std::move(region);bestProtect=std::move(protect);
+                decision.borderAgreement=float(agree)/comparable;}
+        }
+        if(best>=0&&out.changedCells+bestPatch.size()+bestProtect.size()<=15000){
+            decision.source=best;decision.reason="exclusive_clipped_fragment_background";
+            decision.remaining=int(complete.size());decision.cells=int(bestPatch.size()+bestProtect.size());
+            int minX=w,minY=h,maxX=-1,maxY=-1;
+            auto assign=[&](int p,int id){
+                if(currentOwner(p)!=id){++decision.changed;++out.changedCells;}
+                int x=p%w,y=p/w+first;out.labels.at<short>(y,x)=short(id);
+                minX=std::min(minX,x);minY=std::min(minY,y);maxX=std::max(maxX,x);maxY=std::max(maxY,y);
+            };
+            for(int p:bestPatch)assign(p,best);
+            for(int p:bestProtect)assign(p,original);
+            decision.bounds=Rect(minX,minY,maxX-minX+1,maxY-minY+1);
+            decision.resolved=int(complete.size());++out.keptRegions;
+        }
+        out.decisions.push_back(decision);
+    }
     for(int k=0;k<int(projected.size());++k)
         out.boxes[k].cutAfter=isCut(k,currentOwner,&out.boxes[k].visibleAfter);
     out.status="complete";

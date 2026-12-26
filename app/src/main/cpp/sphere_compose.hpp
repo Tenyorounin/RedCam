@@ -544,6 +544,8 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     // The accepted residuals change geometry, so re-plan ownership once.
     if(useRew&&refineRemainingSeams(frames,result.local,seams.labels,report))
         seams=planSeams(frames,result.local,result.gains,report);
+    if(useRew&&refineNarrowSeams(frames,result.local,seams.labels,report))
+        seams=planSeams(frames,result.local,result.gains,report);
     result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // Retain the complete Build 221 geometry, even if subject detection
     // or the optional model is unavailable.

@@ -33,7 +33,7 @@ struct EdgeBand {
 };
 struct LocalAlignment {
     std::vector<Mat> field, seamResidual;
-    std::string seamResidualDiagnostics="{}";
+    std::string seamResidualDiagnostics="{}",narrowSeamDiagnostics="{}";
     std::vector<int> accepted;
     std::vector<LocalPair> pairs;
     std::vector<LocalMatch> measurements,edgeMeasurements;
@@ -798,4 +798,228 @@ static bool refineRemainingSeams(const std::vector<Frame>& frames,LocalAlignment
     local.seamResidualDiagnostics=log.str();
     report("REW: "+std::to_string(accepted.size())+" independently validated residual boundary repairs");
     return !accepted.empty();
+}
+
+// The normal REW patches require a 15x15 valid interior in both views.
+// A nearly edge-to-edge pair can have less than that in common even though
+// it shares an entire vertical seam. Match the actual corrected source
+// samples in a small, oversampled strip, without eroding the longitude
+// coverage away. No source pixels are invented or stretched at the border.
+struct NarrowStrip {
+    Mat gradient,valid;
+};
+static NarrowStrip narrowStrip(const Frame& frame,int id,const LocalAlignment& local,
+        float left,float top,int width,int height,int scale){
+    Mat gray(height,width,CV_32F,Scalar(0)),mask(height,width,CV_8U,Scalar(0));
+    parallel_for_(Range(0,height),[&](const Range& rows){
+        for(int y=rows.start;y<rows.end;++y)for(int x=0;x<width;++x){
+            float u=left+float(x)/scale,v=top+float(y)/scale,sx,sy,score;
+            if(projectLocal(frame,id,local,localRay(u,v),u,v,sx,sy,score)){
+                gray.at<float>(y,x)=luminance(color(frame,{id,sx,sy,score}));
+                mask.at<uchar>(y,x)=255;
+            }
+        }
+    });
+    NarrowStrip out;out.gradient=Mat::zeros(height,width,CV_32F);out.valid=Mat::zeros(height,width,CV_8U);
+    // The vertically oriented derivative sees horizontal grout/step edges
+    // with only one valid column, and never sees invalid black borders.
+    for(int y=2;y<height-2;++y)for(int x=0;x<width;++x){
+        if(mask.at<uchar>(y-2,x)&&mask.at<uchar>(y,x)&&mask.at<uchar>(y+2,x)){
+            out.gradient.at<float>(y,x)=gray.at<float>(y+2,x)-gray.at<float>(y-2,x);
+            out.valid.at<uchar>(y,x)=255;
+        }
+    }
+    return out;
+}
+struct NarrowScore {
+    BandCorrelation before,after;
+    int possible=0;
+    double gain()const{return after.correlation()-before.correlation();}
+    bool usable()const{return before.correlation()>-1.5&&after.correlation()>-1.5
+        &&after.n>=80&&after.n>=possible*.72;}
+};
+struct NarrowFit {
+    Point a,b;double before=-2,after=-2;int samples=0,better=0,worse=0;
+    bool valid=false;
+};
+// Coordinates are in oversampled strip pixels. Split the fit/holdout by
+// spatial blocks, not adjacent pixels from the same texture patch.
+static NarrowScore narrowScore(const NarrowStrip& a,const NarrowStrip& b,
+        Point da,Point db,Rect window,int partition,int scale){
+    NarrowScore out;
+    for(int y=window.y;y<window.br().y;y+=2){
+        if(partition>=0&&((y-window.y)/(6*scale))%2!=partition)continue;
+        for(int x=window.x;x<window.br().x;x+=2){
+            if(!a.valid.at<uchar>(y,x)||!b.valid.at<uchar>(y,x))continue;
+            ++out.possible;
+            if(!a.valid.at<uchar>(y+da.y,x+da.x)||!b.valid.at<uchar>(y+db.y,x+db.x))continue;
+            out.before.add(a.gradient.at<float>(y,x),b.gradient.at<float>(y,x));
+            out.after.add(a.gradient.at<float>(y+da.y,x+da.x),b.gradient.at<float>(y+db.y,x+db.x));
+        }
+    }
+    return out;
+}
+static NarrowFit fitNarrowStrip(const NarrowStrip& a,const NarrowStrip& b,Rect window,
+        int scale,bool fixedB,int maxX,int maxY){
+    NarrowFit best;
+    double merit=-1e9;
+    struct Trial{Point d;double merit;};
+    std::vector<Trial> tested;
+    for(int dy=-maxY*scale;dy<=maxY*scale;dy+=scale)
+        for(int dx=-maxX*scale;dx<=maxX*scale;dx+=scale){
+            Point d(dx,dy),da=fixedB?-d:Point(-dx/2,-dy/2),db=fixedB?Point():da+d;
+            auto s=narrowScore(a,b,da,db,window,0,scale);
+            if(!s.usable())continue;
+            double value=s.after.correlation()-.003*norm(d)/scale;
+            tested.push_back({d,value});
+            if(value>merit){merit=value;best.a=da;best.b=db;}
+        }
+    if(tested.empty())return best;
+    const Point d=best.b-best.a;
+    if(norm(d)<1.5*scale)return best;
+    double rival=-1e9;
+    for(const auto& t:tested)if(std::abs(t.d.y-d.y)>3*scale)rival=std::max(rival,t.merit);
+    // Reject repeated paving patterns with a competing displacement.
+    if(merit-rival<.035)return best;
+    auto s=narrowScore(a,b,best.a,best.b,window,1,scale);
+    if(!s.usable()||s.after.correlation()<.36||s.gain()<.13)return best;
+    best.before=s.before.correlation();best.after=s.after.correlation();best.samples=s.after.n;
+    int bands=0;
+    for(int y=window.y;y+12*scale<=window.br().y;y+=12*scale){
+        auto q=narrowScore(a,b,best.a,best.b,Rect(window.x,y,window.width,12*scale),-1,scale);
+        if(!q.usable())continue;
+        ++bands;
+        if(q.gain()>.10&&q.after.correlation()>.30)++best.better;
+        if(q.before.correlation()>.45&&q.gain()<-.13)++best.worse;
+    }
+    best.valid=bands>=2&&best.better>=2&&best.worse==0;
+    return best;
+}
+static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& local,
+        const Mat& owners,const std::function<void(const std::string&)>& report){
+    const int w=owners.cols,h=owners.rows,n=int(frames.size()),scale=3;
+    constexpr int gw=localW/localStep,gh=localH/localStep+1;
+    auto wrap=[](float x){while(x<0)x+=localW;while(x>=localW)x-=localW;return x;};
+    auto diff=[](float x,float y){float d=x-y;while(d>localW/2)d-=localW;while(d<-localW/2)d+=localW;return d;};
+    struct Run{int a,b;std::vector<Point2f> p;};
+    std::map<std::pair<int,int>,Run> runs;
+    // This targeted repair is confined to the ground-facing portion of
+    // underconstrained middle-ring neighbors. Do not touch buildings,
+    // ceiling beams or well-supported pairs from the previous solution.
+    for(int y=h*52/100;y<h*74/100;++y)for(int x=0;x<w;++x){
+        int a=owners.at<short>(y,x),b=owners.at<short>(y,(x+1)%w);
+        if(a<0||b<0||a==b)continue;
+        int ta=frames[a].target,tb=frames[b].target;
+        if(ta<9||ta>18||tb<9||tb>18||(std::abs(ta-tb)!=1&&std::abs(ta-tb)!=9))continue;
+        bool supported=false;
+        for(const auto& p:local.pairs)if(((p.a==a&&p.b==b)||(p.a==b&&p.b==a))&&p.accepted>=3){supported=true;break;}
+        if(supported)continue;
+        auto& r=runs[{a,b}];r.a=a;r.b=b;
+        r.p.emplace_back((x+1.f)*localW/w-.5f,(y+.5f)*localH/h-.5f);
+    }
+    std::ostringstream log;log<<"{\"candidates\":"<<runs.size()<<",\"pairs\":[";
+    int applied=0,checked=0;bool comma=false;
+    local.seamResidual.resize(n);
+    for(const auto& entry:runs){
+        const auto& r=entry.second;if(r.p.size()<12)continue;
+        float mid=r.p.front().x;
+        std::vector<float> xs,ys;
+        for(auto p:r.p){xs.push_back(mid+diff(p.x,mid));ys.push_back(p.y);}
+        std::sort(xs.begin(),xs.end());std::sort(ys.begin(),ys.end());
+        float cx=wrap(xs[xs.size()/2]),y0=ys.front(),y1=ys.back();
+        if(xs.back()-xs.front()>30||y1-y0<24)continue;
+        // Do not compose another correction over an already repaired seam.
+        bool occupied=false;
+        for(int id:{r.a,r.b})for(float y=y0;y<=y1;y+=12)
+            if(norm(local.residualOffset(id,cx,y))>.4)occupied=true;
+        if(occupied)continue;
+        // Include search margins on both sides and sample at slightly
+        // ABOVE final-resolution scale (3 x 1536 = 4608).
+        const float left=cx-74,top=y0-26;
+        const int width=149*scale,height=(int(std::ceil(y1-y0))+53)*scale;
+        NarrowStrip a=narrowStrip(frames[r.a],r.a,local,left,top,width,height,scale);
+        NarrowStrip b=narrowStrip(frames[r.b],r.b,local,left,top,width,height,scale);
+        Rect core(56*scale,26*scale,37*scale,std::max(1,int(y1-y0))*scale);
+        // Count the actual valid common width, rather than trusting a
+        // nominal camera FOV or a weak initial feature match.
+        std::vector<int> overlap;
+        for(int y=core.y;y<core.br().y;y+=3*scale){
+            int common=0;
+            for(int x=core.x;x<core.br().x;++x)
+                if(a.valid.at<uchar>(y,x)&&b.valid.at<uchar>(y,x))++common;
+            overlap.push_back(common);
+        }
+        if(overlap.empty())continue;
+        std::sort(overlap.begin(),overlap.end());float common=float(overlap[overlap.size()/2])/scale;
+        if(common>18)continue;
+        ++checked;
+        auto fit=fitNarrowStrip(a,b,core,scale,false,3,19);
+        Point da=fit.a,db=fit.b;int anchor=-1;
+        NarrowFit fa,fb;
+        // A third, lower-ring view may see the same static paving on both
+        // sides of a very narrow direct seam. Measure each neighbor
+        // against that common reference on its own wider overlap.
+        if(!fit.valid){
+            double merit=-1e9;
+            for(int k=0;k<n;++k){
+                if(frames[k].target<1||frames[k].target>8)continue;
+                float sx,sy,sc;int covers=0;
+                for(float y=y0;y<=y1;y+=8)for(float x:{cx-20,cx,cx+20})
+                    if(projectLocal(frames[k],k,local,localRay(x,y),x,y,sx,sy,sc))++covers;
+                if(covers<9)continue;
+                auto c=narrowStrip(frames[k],k,local,left,top,width,height,scale);
+                Rect broad(19*scale,26*scale,111*scale,core.height);
+                auto pa=fitNarrowStrip(a,c,broad,scale,true,5,19);
+                auto pb=fitNarrowStrip(b,c,broad,scale,true,5,19);
+                // Allow a reference that is already aligned on one side,
+                // but only when that side has strong independent support.
+                auto stationary=[&](const NarrowStrip& v,NarrowFit& f){
+                    if(f.valid)return;
+                    auto s=narrowScore(v,c,Point(),Point(),broad,1,scale);
+                    if(s.usable()&&s.after.correlation()>.60){f=NarrowFit();f.valid=true;
+                        f.before=f.after=s.after.correlation();f.samples=s.after.n;}
+                };
+                stationary(a,pa);stationary(b,pb);
+                if(!pa.valid||!pb.valid||norm(pa.a-pb.a)<2*scale)continue;
+                // Check the direct overlap too, whenever it supports a
+                // measurement. Do not replace evidence with an indirect
+                // graph estimate that disagrees with the source pixels.
+                auto verify=narrowScore(a,b,pa.a,pb.a,core,1,scale);
+                if(verify.usable()&&verify.gain()<.04)continue;
+                double value=pa.after+pb.after;
+                if(value>merit){merit=value;anchor=k;fa=pa;fb=pb;da=pa.a;db=pb.a;}
+            }
+        }
+        bool accept=fit.valid||anchor>=0;
+        // Require a smooth, spatially bounded correction. A constant
+        // translation in the measured region cannot bend grout lines
+        // within that region. The upper taper stays below the storefront.
+        if(accept){
+            for(int id:{r.a,r.b}){
+                Point d=id==r.a?da:db;
+                if(norm(d)<.05)continue;
+                if(local.seamResidual[id].empty())local.seamResidual[id]=Mat::zeros(gh,gw,CV_32FC2);
+                auto& field=local.seamResidual[id];
+                for(int gy=0;gy<gh;++gy)for(int gx=0;gx<gw;++gx){
+                    float x=float(gx*localStep),y=float(gy*localStep);
+                    float wx=smooth((72.f-std::abs(diff(x,cx)))/42.f);
+                    float wy=smooth((y-std::max(localH*.50f,y0-30.f))/30.f)*smooth((y1+42.f-y)/42.f);
+                    field.at<Vec2f>(gy,gx)+=Vec2f(float(d.x)/scale,float(d.y)/scale)*(wx*wy);
+                }
+            }
+            ++applied;
+        }
+        if(comma)log<<",";comma=true;
+        log<<"{\"a\":"<<r.a<<",\"b\":"<<r.b<<",\"x\":"<<cx<<",\"top\":"<<y0<<",\"bottom\":"<<y1
+           <<",\"medianOverlap\":"<<common<<",\"applied\":"<<(accept?"true":"false")<<",\"anchor\":"<<anchor
+           <<",\"dxA\":"<<float(da.x)/scale<<",\"dyA\":"<<float(da.y)/scale
+           <<",\"dxB\":"<<float(db.x)/scale<<",\"dyB\":"<<float(db.y)/scale
+           <<",\"directBefore\":"<<fit.before<<",\"directAfter\":"<<fit.after<<",\"directHoldout\":"<<fit.samples
+           <<",\"anchorBeforeA\":"<<fa.before<<",\"anchorAfterA\":"<<fa.after
+           <<",\"anchorBeforeB\":"<<fb.before<<",\"anchorAfterB\":"<<fb.after<<"}";
+    }
+    log<<"],\"tested\":"<<checked<<",\"applied\":"<<applied<<"}";
+    local.narrowSeamDiagnostics=log.str();
+    report("REW: "+std::to_string(applied)+"/"+std::to_string(checked)+" narrow-overlap seam repairs");
+    return applied>0;
 }
