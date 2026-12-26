@@ -32,6 +32,7 @@ static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s
 
 // These wrappers only report stages while preserving OpenCV's native algorithms.
 using StageReporter = std::function<void(const std::string&)>;
+#include "sphere_match_recovery.hpp"
 
 // Use the same OpenCV SIFT descriptors; only increase detector sensitivity on
 // low-feature images. No pose input, image correction or invented features.
@@ -41,11 +42,14 @@ class AdaptiveSift : public cv::Feature2D {
     std::vector<double> thresholds_{0.04,0.01,0.003,0.0005};
     std::vector<uchar> boosted_;
     cv::Ptr<cv::SIFT> denseDetector_;
+    const match_recovery::Data* guide_;
 public:
+    std::vector<std::vector<int>> guideIndices;
+    std::vector<int> originalFeatureCounts;
     std::vector<int> initialCounts,baselineCounts,denseCounts;
     std::vector<double> selectedThresholds;
     std::vector<int> selectedCaps;
-    explicit AdaptiveSift(const StageReporter& report,const std::vector<uchar>& boosted):report_(report),boosted_(boosted){
+    explicit AdaptiveSift(const StageReporter& report,const std::vector<uchar>& boosted,const match_recovery::Data* guide=nullptr):report_(report),boosted_(boosted),guide_(guide){
         for(double threshold:thresholds_)
             detectors_.push_back(cv::SIFT::create(2000,3,threshold,10.0,1.6));
         if(std::find(boosted_.begin(),boosted_.end(),1)!=boosted_.end())denseDetector_=cv::SIFT::create(6000,3,0.01,10.0,1.6);
@@ -101,8 +105,33 @@ public:
                                 " ("+std::to_string(initial)+" to "+std::to_string(keypoints.size())+")");
         }
         if(descriptors.needed()){
+            // The original detector and its descriptor order remain
+            // untouched. Add genuine independently tracked corners only
+            // AFTER normal SIFT feature computation, on the recovery run.
             if(keypoints.empty())descriptors.release();
             else detectors_[0]->compute(image,keypoints,descriptors);
+        }
+        if(!useProvidedKeypoints){
+            const int i=int(initialCounts.size())-1;
+            originalFeatureCounts.push_back(int(keypoints.size()));
+            guideIndices.emplace_back();
+            if(guide_&&i>=0&&i<int(guide_->points.size())&&descriptors.needed()&&!guide_->points[i].empty()){
+                auto& indices=guideIndices.back();indices.assign(guide_->points[i].size(),-1);
+                std::vector<cv::KeyPoint> extra;extra.reserve(indices.size());
+                for(size_t k=0;k<indices.size();++k)extra.emplace_back(guide_->points[i][k],12.f,0.f,1.f,0,int(k));
+                cv::Mat extraDescriptors;detectors_[0]->compute(image,extra,extraDescriptors);
+                if(!extraDescriptors.empty()&&extraDescriptors.rows==int(extra.size())){
+                    cv::Mat combined;
+                    if(keypoints.empty())combined=extraDescriptors;
+                    else cv::vconcat(descriptors.getMat(),extraDescriptors,combined);
+                    for(size_t k=0;k<extra.size();++k){
+                        const int index=extra[k].class_id;
+                        if(index>=0&&index<int(indices.size()))indices[index]=int(keypoints.size())+int(k);
+                    }
+                    keypoints.insert(keypoints.end(),extra.begin(),extra.end());
+                    combined.copyTo(descriptors);
+                }
+            }
         }
     }
 };
@@ -140,12 +169,14 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     VerifiedMatchCache* cache_;
     ground::Model* ground_;
     std::string groundReport_;
+    const match_recovery::Data* guide_;
     std::mutex failuresMutex_;
     std::vector<std::pair<int,int>> rejectedKnnPairs_;
     struct PairLog {
         int i=0,j=0,matches=0,inliers=0;
         double confidence=0,ratio=0,coverageA=0,coverageB=0,medianError=-1;
         bool homography=false,accepted=false;
+        int guidedHoldout=0,guidedHoldoutGood=0;
         std::string method,reason;
     };
     PairLog inspect(int i,int j,const cv::detail::MatchesInfo& m,const std::string& method)const{
@@ -221,7 +252,8 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
          <<",\"method\":\""<<p.method<<"\",\"reason\":\""<<p.reason<<"\""
          <<",\"accepted\":"<<(p.accepted?"true":"false")
          <<",\"coverageA\":"<<p.coverageA<<",\"coverageB\":"<<p.coverageB
-         <<",\"medianSymmetricError\":"<<p.medianError<<"}";
+         <<",\"medianSymmetricError\":"<<p.medianError
+         <<",\"guidedHoldout\":"<<p.guidedHoldout<<",\"guidedHoldoutGood\":"<<p.guidedHoldoutGood<<"}";
     }
     Features featureView(const Features& features,bool dense,std::vector<int>* offsets=nullptr)const{
         Features view=features;
@@ -232,8 +264,10 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
             if(frame.descriptors.rows!=total)throw std::runtime_error("SIFT descriptor/keypoint count mismatch");
             const int baseline=i<detector_->baselineCounts.size()?detector_->baselineCounts[i]:total;
             if(baseline<0 || baseline>total)throw std::runtime_error("SIFT baseline index range changed");
-            const int begin=dense && total>baseline?baseline:0;
-            const int end=dense && total>baseline?total:baseline;
+            const int siftEnd=i<detector_->originalFeatureCounts.size()?detector_->originalFeatureCounts[i]:total;
+            if(siftEnd<baseline||siftEnd>total)throw std::runtime_error("SIFT recovery index range changed");
+            const int begin=dense && siftEnd>baseline?baseline:0;
+            const int end=dense && siftEnd>baseline?siftEnd:baseline;
             view[i].keypoints.assign(frame.keypoints.begin()+begin,frame.keypoints.begin()+end);
             if(begin==end)view[i].descriptors.release();
             else view[i].descriptors=frame.descriptors.rowRange(begin,end);
@@ -325,13 +359,68 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
             connected=std::move(next);
         }
     }
+    void recoverGuided(const Features& features,Matches& pairs,std::vector<int>& connected,std::vector<PairLog>& logs){
+        if(!guide_||guide_->edges.empty())return;
+        const int n=int(features.size());
+        struct Bridge {int a,b;double score;size_t log;cv::detail::MatchesInfo forward,reverse;};
+        std::vector<Bridge> bridges;
+        for(const auto& e:guide_->edges){
+            if(e.a<0||e.b<0||e.a>=n||e.b>=n||e.a==e.b||e.H.empty()||e.tracks.size()!=e.inliers.size())continue;
+            if(e.a>=int(detector_->guideIndices.size())||e.b>=int(detector_->guideIndices.size()))continue;
+            const auto& ia=detector_->guideIndices[e.a];const auto& ib=detector_->guideIndices[e.b];
+            cv::detail::MatchesInfo m;
+            m.src_img_idx=e.a;m.dst_img_idx=e.b;m.H=e.H.clone();
+            for(size_t k=0;k<e.tracks.size();++k){
+                const auto& t=e.tracks[k];
+                if(t.a<0||t.b<0||t.a>=int(ia.size())||t.b>=int(ib.size())||ia[t.a]<0||ib[t.b]<0)continue;
+                m.matches.emplace_back(ia[t.a],ib[t.b],float(1.-t.correlation));
+                m.inliers_mask.push_back(e.inliers[k]);m.num_inliers+=e.inliers[k]!=0;
+            }
+            m.confidence=std::min(1.5, m.num_inliers/(8.+.3*m.matches.size()));
+            auto p=inspect(e.a,e.b,m,"pose_guided_pixel_tracks");
+            p.guidedHoldout=e.held;p.guidedHoldoutGood=e.heldGood;
+            bool valid=false;try{valid=validate(features,m,p);}catch(const cv::Exception&){p.reason="guided_geometry_exception";}
+            if(valid){
+                cv::detail::MatchesInfo reverse=m;reverse.src_img_idx=e.b;reverse.dst_img_idx=e.a;
+                cv::Mat reverseH;
+                if(cv::invert(m.H,reverseH,cv::DECOMP_LU)==0)valid=false;
+                else reverse.H=reverseH;
+                for(auto& d:reverse.matches)std::swap(d.queryIdx,d.trainIdx);
+                if(valid){
+                    double score=p.inliers*p.ratio*std::sqrt(std::min(p.coverageA,p.coverageB));
+                    bridges.push_back({e.a,e.b,score,logs.size(),m,reverse});
+                    p.reason="validated_guided_candidate";
+                }
+            }
+            logs.push_back(p);
+        }
+        std::sort(bridges.begin(),bridges.end(),[](const Bridge& a,const Bridge& b){return a.score>b.score;});
+        // A maximum-quality bridge forest, never replacing an already
+        // verified edge or adding an unnecessary competing camera constraint.
+        for(int step=0;step<n&&connected.size()<features.size();++step){
+            std::vector<uchar> core(n,0);for(int i:connected)core[i]=1;
+            bool found=false;
+            for(const auto& b:bridges){
+                if(core[b.a]==core[b.b]||!pairs[b.a*n+b.b].H.empty())continue;
+                pairs[b.a*n+b.b]=b.forward;pairs[b.b*n+b.a]=b.reverse;
+                auto next=component(features,pairs,componentConfidence_);
+                if(next.size()<=connected.size()){
+                    pairs[b.a*n+b.b]=cv::detail::MatchesInfo();pairs[b.b*n+b.a]=cv::detail::MatchesInfo();continue;
+                }
+                connected=std::move(next);logs[b.log].accepted=true;logs[b.log].reason="accepted_pixel_verified_pose_bridge";
+                report_("OpenCV: pose-guided pixel matches connected "+std::to_string(connected.size())+"/"+std::to_string(n)+" frames");
+                found=true;break;
+            }
+            if(!found)break;
+        }
+    }
 public:
     ReportingMatcher(const StageReporter& report,const std::string& featureReport,
                      const cv::Ptr<AdaptiveSift>& detector,float matchConfidence,float normalConfidence,
-                     float componentConfidence,const cv::Mat& expectedOverlap,bool recover,VerifiedMatchCache* cache,ground::Model* ground,const std::string& groundReport)
+                     float componentConfidence,const cv::Mat& expectedOverlap,bool recover,VerifiedMatchCache* cache,ground::Model* ground,const std::string& groundReport,const match_recovery::Data* guide=nullptr)
         :BestOf2NearestMatcher(false,matchConfidence),report_(report),featureReport_(featureReport),
          detector_(detector),normalConfidence_(normalConfidence),componentConfidence_(componentConfidence),
-         expectedOverlap_(expectedOverlap),recover_(recover),cache_(cache),ground_(ground),groundReport_(groundReport){}
+         expectedOverlap_(expectedOverlap),recover_(recover),cache_(cache),ground_(ground),groundReport_(groundReport),guide_(guide){}
 protected:
     void match(const cv::detail::ImageFeatures& a,const cv::detail::ImageFeatures& b,
                cv::detail::MatchesInfo& info) override {
@@ -387,7 +476,8 @@ protected:
                  <<",\"descriptors\":"<<feature.descriptors.rows
                  <<",\"baselineKeypoints\":"<<baseline[i].keypoints.size()
                  <<",\"additionalKeypoints\":"<<(feature.keypoints.size()-baseline[i].keypoints.size())
-                 <<",\"denseContrastThreshold\":"<<(feature.keypoints.size()>baseline[i].keypoints.size()?0.01:0.0)
+                 <<",\"poseGuidedKeypoints\":"<<(feature.keypoints.size()-(i<int(detector_->originalFeatureCounts.size())?detector_->originalFeatureCounts[i]:feature.keypoints.size()))
+                 <<",\"denseContrastThreshold\":"<<(i<int(detector_->denseCounts.size())&&detector_->denseCounts[i]>0?0.01:0.0)
                  <<",\"initialKeypoints\":"<<(i<static_cast<int>(detector_->initialCounts.size())?detector_->initialCounts[i]:-1)
                  <<",\"siftContrastThreshold\":"<<(i<static_cast<int>(detector_->selectedThresholds.size())?detector_->selectedThresholds[i]:-1)
                  <<",\"siftFeatureCap\":"<<(i<static_cast<int>(detector_->selectedCaps.size())?detector_->selectedCaps[i]:-1)
@@ -443,6 +533,10 @@ protected:
         connected=connectedBeforeRecovery;
         if(recover_ && connected.size()!=features.size())
             recoverBridges(features,pairs,connected,recoveryLogs);
+        if(recover_ && connected.size()!=features.size() && guide_){
+            report_("OpenCV: validating pose-guided image tracks for disconnected components");
+            recoverGuided(features,pairs,connected,recoveryLogs);
+        }
         saveFeatures(true);
         if(connected.size()!=features.size())throw IncompleteComponent(connected);
         if(cache_){
@@ -1594,6 +1688,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"groupedSectionsCompleted\":"<<groupedCompleted
              <<",\"groupedBestSectionsCompleted\":"<<groupedBestCompleted<<"}";
         };
+        match_recovery::Data guided;
         for(int attempt=0;attempt<2;++attempt){
             ++attemptCount;
             retryUsed=attempt>0;
@@ -1615,13 +1710,18 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                             if(expectedOverlap.at<uchar>(i,j)!=0)boosted[j]=1;
                     }
                     reportStage("OpenCV: increasing feature density for disconnected images and their expected neighbors");
+                    if(fullLayout&&calibration.size()==size_t(n*10)){
+                        reportStage("OpenCV: searching actual overlaps using recorded camera attitude");
+                        try{guided=match_recovery::prepare(images,calibration,expectedOverlap,included,reportStage);}
+                        catch(const cv::Exception&){reportStage("OpenCV: pose-guided pixel tracking unavailable; retaining descriptor recovery");}
+                    }
                 }else reportStage("OpenCV: retrying camera initialization with verified matches");
             }
             stitcher=Stitcher::create(Stitcher::PANORAMA);
-            auto detector=makePtr<AdaptiveSift>(reportStage,boosted);
+            auto detector=makePtr<AdaptiveSift>(reportStage,boosted,retryUsed?&guided:nullptr);
             stitcher->setFeaturesFinder(detector);
             stitcher->setPanoConfidenceThresh(componentConfidence);
-            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,fullLayout||retryUsed,&verifiedCache,&groundModel,groundReport));
+            stitcher->setFeaturesMatcher(makePtr<ReportingMatcher>(reportStage,featurePath,detector,matchConfidence,normalConfidence,componentConfidence,expectedOverlap,fullLayout||retryUsed,&verifiedCache,&groundModel,groundReport,retryUsed?&guided:nullptr));
             groupedUsed=false;groupedFallback=false;groupedCompleted=0;
             // If a grouped seed already failed global optimization, use the
             // original OpenCV initialization on retry instead of repeating it.
