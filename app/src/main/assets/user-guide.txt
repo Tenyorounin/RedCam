@@ -13,7 +13,7 @@ Modes: tap a name or drag the yellow arrow along the ribbed strip. Each yellow t
 
 Zoom: drag the zoom rail or pinch the viewfinder. Yellow marks identify major zoom positions; releasing nearby snaps to a mark. Your selected zoom is retained when changing modes. If a mode supports a narrower range, the app uses the nearest supported zoom and restores your selection when you return to a mode that supports it. Switching between front and rear cameras starts at 1×. The available range depends on your phone. A zoom ratio does not always identify a specific physical lens because the phone can choose or combine cameras.
 
-Focus: tap the actual image, not its black borders, to focus on a subject. The focus point also guides Bokeh depth selection. A tap cannot make a subject sharp if it is closer than the selected lens can focus.
+Focus: tap the actual image, not its black borders, to focus on a subject. The focus circle stays at the tapped screen position and the same point guides Bokeh depth selection. The camera focus lock releases after five seconds. A tap cannot make a subject sharp if it is closer than the selected lens can focus.
 
 AF / ∞ / Macro: this button cycles through autofocus, infinity focus and Macro on supported rear cameras. AF suits everyday scenes. Infinity locks distant focus where supported and disables software Bokeh blur; try it for distant scenery. Macro requests an exposed physical camera with a reported close-focus capability and retains autofocus: useful for flowers, small objects and textures. Availability depends on the phone. If no suitable camera is exposed or binding fails, the app returns to AF with a message. Moving closer than the camera's minimum focus distance still causes blur. Macro is separate from Bokeh.
 

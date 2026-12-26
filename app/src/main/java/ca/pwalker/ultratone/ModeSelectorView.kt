@@ -115,7 +115,9 @@ internal class ModeSelectorView(
         labels.forEach{it.isEnabled=enabled}
         if(!enabled){
             cancelGesture()
-            animateTo(selectedIndex,false)
+            // Automatic panorama/sphere capture can disable the dial while the
+            // selection is still settling. Do not snap the strip to the end.
+            animateTo(selectedIndex,true)
         }
         alpha=if(enabled)1f else .48f
         invalidate()
@@ -135,14 +137,16 @@ internal class ModeSelectorView(
         val normalPx=TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,13f,metrics)
         val compactPx=TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,12f,metrics)
         val textPaint=Paint(labels.first().paint)
-        fun textWidths(px:Float):IntArray{
+        fun textWidths(px:Float,scale:Float=1f):IntArray{
             textPaint.textSize=px
+            textPaint.textScaleX=scale
             return IntArray(names.size){ceil(textPaint.measureText(names[it])).toInt()}
         }
         fun minimum(widths:IntArray)=IntArray(names.size){i->
             if(vertical)dp(28) else maxOf(dp(34),widths[i]+dp(5))
         }
         var fontPx=normalPx
+        var textScale=1f
         var widths=textWidths(fontPx)
         var minSizes=minimum(widths)
         if(!vertical&&minSizes.sum()>axisLength){
@@ -155,9 +159,30 @@ internal class ModeSelectorView(
                 fontPx=compactPx
                 widths=compactWidths
                 minSizes=compactMin
+            }else{
+                // A small residual overflow is not a reason to move the whole
+                // strip. Slightly condense the compact font, but never make it
+                // excessively narrow just to accommodate a tiny viewport or
+                // very large accessibility text.
+                val narrowest=.85f
+                if(minimum(textWidths(compactPx,narrowest)).sum()<=axisLength){
+                    var lo=narrowest
+                    var hi=1f
+                    repeat(12){
+                        val mid=(lo+hi)*.5f
+                        if(minimum(textWidths(compactPx,mid)).sum()<=axisLength)lo=mid else hi=mid
+                    }
+                    fontPx=compactPx
+                    textScale=lo
+                    widths=textWidths(fontPx,textScale)
+                    minSizes=minimum(widths)
+                }
             }
         }
-        labels.forEach{if(abs(it.textSize-fontPx)>.01f)it.setTextSize(TypedValue.COMPLEX_UNIT_PX,fontPx)}
+        labels.forEach{
+            if(abs(it.textSize-fontPx)>.01f)it.setTextSize(TypedValue.COMPLEX_UNIT_PX,fontPx)
+            if(abs(it.textScaleX-textScale)>.0001f)it.textScaleX=textScale
+        }
         val ideal=IntArray(names.size){i->
             if(vertical)dp(34) else maxOf(dp(45),widths[i]+dp(14))
         }

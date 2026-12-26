@@ -113,10 +113,9 @@ class MainActivity : ComponentActivity() {
     private var landscapeFocusDistance: Float? = null
     private var moreMenuExpanded = false
     private val focusIndicatorHandler = Handler(Looper.getMainLooper())
-    private val focusMotion by lazy { TapFocusMotion(getSystemService(SENSOR_SERVICE) as android.hardware.SensorManager) }
     private val hideFocusIndicator = Runnable {
-        focusMotion.stop()
         if (::focusIndicator.isInitialized) {
+            focusIndicator.animate().cancel()
             focusIndicator.animate().alpha(0f).setDuration(180L).withEndAction { focusIndicator.visibility = View.GONE }.start()
         }
     }
@@ -288,6 +287,7 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         if (::controlOverlay.isInitialized) {
+            clearFocusIndicator()
             applyCameraControlLayout(newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
             controlOverlay.requestLayout()
             updateLiveLook()
@@ -806,7 +806,8 @@ class MainActivity : ComponentActivity() {
         focusX = (previewX / previewView.width.coerceAtLeast(1)).coerceIn(0f, 1f)
         focusY = (previewY / previewView.height.coerceAtLeast(1)).coerceIn(0f, 1f)
         showFocusIndicator(previewX, previewY)
-        watchFocusMotion(contentRect, previewX, previewY)
+        // Metering, the Bokeh target and the indicator all refer to the same
+        // tapped preview coordinate. Do not move any of them using gyro guesses.
 
         try {
             val point = previewView.meteringPointFactory.createPoint(previewX, previewY, 0.12f)
@@ -816,37 +817,6 @@ class MainActivity : ComponentActivity() {
             boundCamera?.cameraControl?.startFocusAndMetering(action)
         } catch (_: Exception) { }
         source.performClick()
-    }
-
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun watchFocusMotion(rect: RectF, x: Float, y: Float) {
-        val camera = boundCamera ?: return
-        val info = Camera2CameraInfo.from(camera.cameraInfo)
-        val sensor = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return
-        val focal = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-            ?.firstOrNull()?.takeIf { it > 0f } ?: return
-        val landscape = rect.width() >= rect.height()
-        val longSide = maxOf(sensor.width, sensor.height)
-        val shortSide = minOf(sensor.width, sensor.height)
-        val halfWidth = minOf(if (landscape) longSide else shortSide,
-            (if (landscape) shortSide else longSide) * rect.width() / rect.height()) /
-            (2f * focal * currentZoomRatio)
-        focusMotion.start((x - rect.left) / rect.width(), (y - rect.top) / rect.height(),
-            halfWidth, halfWidth * rect.height() / rect.width(), previewView.display?.rotation ?: 0,
-            lensFacing == CameraSelector.LENS_FACING_FRONT, { nx, ny ->
-                val px = rect.left + nx * rect.width()
-                val py = rect.top + ny * rect.height()
-                focusIndicator.translationX += px - focusX * previewView.width
-                focusIndicator.translationY += py - focusY * previewView.height
-                focusX = px / previewView.width
-                focusY = py / previewView.height
-            }) {
-            camera.cameraControl.cancelFocusAndMetering()
-            focusX = 0.5f
-            focusY = 0.5f
-            focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
-            hideFocusIndicator.run()
-        }
     }
 
     private fun previewContentAspectRatio(): Float {
@@ -918,7 +888,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         getPreferences(MODE_PRIVATE).edit().putBoolean("infinity_focus_enabled", infinityFocusEnabled).apply()
-        focusIndicator.visibility = View.GONE
+        clearFocusIndicator()
         updateInfinityFocusButton()
         updateLiveLook()
         if (wasMacro != macroFocusEnabled || activeMode == ReferenceRenderer.Mode.CLOSE_UP) requestCameraRebind()
@@ -1028,15 +998,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun clearFocusIndicator(){
+        focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
+        if(!::focusIndicator.isInitialized)return
+        focusIndicator.animate().cancel()
+        focusIndicator.visibility=View.GONE
+    }
+
     private fun showFocusIndicator(x: Float, y: Float) {
         focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
+        // Cancel both the preceding entrance and any pending fade-out so a
+        // second tap always starts its own indicator at exactly the new point.
+        focusIndicator.animate().cancel()
         val size = dp(56).toFloat()
         val previewLocation = IntArray(2)
         val rootLocation = IntArray(2)
         previewView.getLocationOnScreen(previewLocation)
         (focusIndicator.parent as? View)?.getLocationOnScreen(rootLocation)
-        focusIndicator.translationX = previewLocation[0] - rootLocation[0] + x - size / 2f
-        focusIndicator.translationY = previewLocation[1] - rootLocation[1] + y - size / 2f
+        // x/y include the child's laid-out origin; translation alone assumes
+        // the indicator's parent placed it at (0,0).
+        focusIndicator.x = previewLocation[0] - rootLocation[0] + x - size / 2f
+        focusIndicator.y = previewLocation[1] - rootLocation[1] + y - size / 2f
+        focusIndicator.pivotX = size / 2f
+        focusIndicator.pivotY = size / 2f
         focusIndicator.alpha = 0f
         focusIndicator.scaleX = 0.82f
         focusIndicator.scaleY = 0.82f
@@ -1065,7 +1049,7 @@ class MainActivity : ComponentActivity() {
 
     @OptIn(ExperimentalZeroShutterLag::class, ExperimentalCamera2Interop::class)
     private fun bindCamera() {
-        focusMotion.stop()
+        clearFocusIndicator()
         val provider = cameraProvider ?: return
         if(isSweepMode()){
             if(::sphereSession.isInitialized)sphereSession.bind(provider)
@@ -1528,9 +1512,7 @@ class MainActivity : ComponentActivity() {
         activeMode=mode
         moreMenuExpanded=false
         sphereBackCallback.isEnabled=true
-        focusMotion.stop()
-        focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
-        focusIndicator.visibility=View.GONE
+        clearFocusIndicator()
         zoomObserver?.let{boundCamera?.cameraInfo?.zoomState?.removeObserver(it)}
         zoomObserver=null
         imageAnalysis?.clearAnalyzer()
@@ -1632,7 +1614,9 @@ class MainActivity : ComponentActivity() {
         if(sphere){
             zoomRow.visibility=View.GONE
             shutterButton.visibility=View.INVISIBLE
-            finishRow.visibility=View.GONE
+            // INVISIBLE keeps the row's measured space. GONE can change the
+            // height of the whole bottom panel when selecting a sweep mode.
+            finishRow.visibility=View.INVISIBLE
             flashButton.visibility=View.INVISIBLE
             infinityFocusButton.visibility=View.INVISIBLE
             switchCameraButton.visibility=View.INVISIBLE
@@ -1728,7 +1712,7 @@ class MainActivity : ComponentActivity() {
                 }
                 landscapeModePanel = upper
                 bottomPanel.addView(upper, 0, LinearLayout.LayoutParams(-1, 0, 1f))
-                bottomPanel.addView(captureControls, 1, LinearLayout.LayoutParams(-1, -2))
+                bottomPanel.addView(captureControls, 1, LinearLayout.LayoutParams(-1, dp(58)+dp(2)))
                 val spacer = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -1740,7 +1724,11 @@ class MainActivity : ComponentActivity() {
             } else {
                 controlOverlay.addView(switchCameraButton, FrameLayout.LayoutParams(dp(42), dp(36), Gravity.TOP or Gravity.END))
                 bottomPanel.addView(modeSelector,0,LinearLayout.LayoutParams(-1,dp(62)))
-                bottomPanel.addView(captureControls,1,LinearLayout.LayoutParams(-1,-2))
+                // The selector is above this row in a bottom-anchored panel.
+                // Fix its height independent of which buttons happen to be visible.
+                val finishHeight=finishButtons.size*(dp(30)+2*dp(1))
+                val captureHeight=maxOf(dp(64),finishHeight)+dp(2)
+                bottomPanel.addView(captureControls,1,LinearLayout.LayoutParams(-1,captureHeight))
             }
             for (view in listOf(thumbnailButton, moreButton, shutterButton))
                 (view.parent as? ViewGroup)?.removeView(view)
@@ -2016,7 +2004,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateModeButtons() {
-        applyControlSizing()
+        // Geometry is set by applyCameraControlLayout on initial layout and
+        // configuration changes, not every selection or camera rebind.
         if(::modeSelector.isInitialized)modeSelector.setSelected(activeMode.ordinal)
         updateSphereControls()
         if (::shutterButton.isInitialized) {
@@ -2896,7 +2885,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        focusMotion.stop()
+        clearFocusIndicator()
         super.onStop()
     }
 
@@ -2907,7 +2896,7 @@ class MainActivity : ComponentActivity() {
         helpPrompt?.dismiss()
         guideDialog?.dismiss()
         supportDialog?.dismiss()
-        focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
+        clearFocusIndicator()
         longExposureHandler.removeCallbacks(longExposureTicker)
         super.onDestroy()
         sensorDepth?.close()
