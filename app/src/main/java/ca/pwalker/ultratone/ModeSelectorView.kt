@@ -11,6 +11,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Bundle
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -42,6 +43,9 @@ internal class ModeSelectorView(
         TextView(context).apply{
             text=name
             textSize=13f
+            // Selection changes colour only. Fixed font metrics keep the text
+            // and its cell from shifting when the first/last mode is selected.
+            typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)
             gravity=Gravity.CENTER
             includeFontPadding=false
             setSingleLine(true)
@@ -93,6 +97,7 @@ internal class ModeSelectorView(
         animator?.cancel()
         animator=null
         position=selectedIndex.toFloat()
+        scrollOffset=0f
         requestLayout()
         invalidate()
     }
@@ -123,18 +128,43 @@ internal class ModeSelectorView(
         axisLength=if(vertical)h else w
         crossLength=if(vertical)w else h
         labelCross=(crossLength-dp(30)).coerceAtLeast(0)
-        val sizes=IntArray(names.size){i->
-            if(vertical)dp(34)
-            else {
-                // Measure bold text once, not the changing highlighted label.
-                val p=Paint(labels[i].paint).apply{typeface=Typeface.DEFAULT_BOLD}
-                maxOf(dp(45),ceil(p.measureText(names[i])).toInt()+dp(14))
+        // Prefer a fixed strip. Spend any available slack on cell spacing,
+        // rather than creating a few pixels of overflow that shift every label
+        // at either end of the dial.
+        val metrics=resources.displayMetrics
+        val normalPx=TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,13f,metrics)
+        val compactPx=TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,12f,metrics)
+        val textPaint=Paint(labels.first().paint)
+        fun textWidths(px:Float):IntArray{
+            textPaint.textSize=px
+            return IntArray(names.size){ceil(textPaint.measureText(names[it])).toInt()}
+        }
+        fun minimum(widths:IntArray)=IntArray(names.size){i->
+            if(vertical)dp(28) else maxOf(dp(34),widths[i]+dp(5))
+        }
+        var fontPx=normalPx
+        var widths=textWidths(fontPx)
+        var minSizes=minimum(widths)
+        if(!vertical&&minSizes.sum()>axisLength){
+            // Use the smaller font only if it eliminates scrolling completely.
+            // On genuinely narrow or accessibility-scaled displays retain 13sp
+            // and reveal only the labels which do not fit.
+            val compactWidths=textWidths(compactPx)
+            val compactMin=minimum(compactWidths)
+            if(compactMin.sum()<=axisLength){
+                fontPx=compactPx
+                widths=compactWidths
+                minSizes=compactMin
             }
         }
-        val spare=(axisLength-sizes.sum()).coerceAtLeast(0)
+        labels.forEach{if(abs(it.textSize-fontPx)>.01f)it.setTextSize(TypedValue.COMPLEX_UNIT_PX,fontPx)}
+        val ideal=IntArray(names.size){i->
+            if(vertical)dp(34) else maxOf(dp(45),widths[i]+dp(14))
+        }
+        val sizes=fitCells(minSizes,ideal,axisLength)
         var cursor=0
         for(i in names.indices){
-            val size=sizes[i]+spare/names.size+if(i<spare%names.size)1 else 0
+            val size=sizes[i]
             starts[i]=cursor
             cursor+=size
             ends[i]=cursor
@@ -169,9 +199,53 @@ internal class ModeSelectorView(
         }
         return names.lastIndex.toFloat()
     }
+    /**
+     * If every label can fit, use all the available length with stable cells.
+     * Compress only spacing before giving up and allowing genuine overflow.
+     */
+    private fun fitCells(minimum:IntArray,ideal:IntArray,available:Int):IntArray{
+        val minTotal=minimum.sum()
+        val idealTotal=ideal.sum()
+        if(minTotal>available)return minimum.copyOf()
+        if(idealTotal<=available){
+            val extra=available-idealTotal
+            return IntArray(ideal.size){i->ideal[i]+extra/ideal.size+if(i<extra%ideal.size)1 else 0}
+        }
+        val room=available-minTotal
+        val optional=idealTotal-minTotal
+        val result=IntArray(ideal.size){i->minimum[i]+((ideal[i]-minimum[i]).toLong()*room/optional).toInt()}
+        // Integer rounding: distribute leftover pixels only to cells with room.
+        var left=available-result.sum()
+        for(i in result.indices){
+            if(left==0)break
+            if(result[i]<ideal[i]){result[i]++;left--}
+        }
+        return result
+    }
     private fun placeStrip(){
-        // Scroll only as much as needed to keep the selected position in view.
-        scrollOffset=(centerFor(position)-axisLength*.5f).coerceIn(0f,(contentLength-axisLength).coerceAtLeast(0).toFloat())
+        val overflow=(contentLength-axisLength).coerceAtLeast(0).toFloat()
+        if(overflow==0f){
+            // All labels are visible. Only the arrow and ribbed texture move.
+            scrollOffset=0f
+        }else{
+            // A genuinely small viewport needs scrolling, but do not recenter
+            // every mode. Reveal only the part of the selected cell that is
+            // actually clipped. At the ends there is no bounce or extra shift.
+            val bounded=position.coerceIn(0f,names.lastIndex.toFloat())
+            val a=floor(bounded).toInt()
+            val b=(a+1).coerceAtMost(names.lastIndex)
+            val fraction=bounded-a
+            val start=starts[a]+(starts[b]-starts[a])*fraction
+            val end=ends[a]+(ends[b]-ends[a])*fraction
+            val old=scrollOffset.coerceIn(0f,overflow)
+            val needed=when{
+                end-start>axisLength->centerFor(position)-axisLength*.5f
+                start<old->start
+                end>old+axisLength->end-axisLength
+                else->old
+            }
+            scrollOffset=needed.coerceIn(0f,overflow)
+        }
         labels.forEach{
             it.translationX=if(vertical)0f else -scrollOffset
             it.translationY=if(vertical)-scrollOffset else 0f
@@ -186,7 +260,6 @@ internal class ModeSelectorView(
             val active=i==index
             label.isSelected=active
             label.setTextColor(if(active)yellow else 0xffd4d5d8.toInt())
-            label.typeface=if(active)Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
     }
     private fun animateTo(index:Int,animate:Boolean){
