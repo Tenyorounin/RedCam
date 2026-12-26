@@ -190,6 +190,19 @@ class MainActivity : ComponentActivity() {
     private lateinit var shutterButton: ImageButton
     private lateinit var thumbnailButton: ImageButton
     private lateinit var zoomRow: LensZoomControl
+    private lateinit var sphereSession: SphereCaptureSession
+    private lateinit var sphereControls: LinearLayout
+    private lateinit var sphereStop: TextView
+    private lateinit var sphereUndo: TextView
+    private lateinit var sphereBack: TextView
+    private var previousSphereMode=ReferenceRenderer.Mode.DAY
+    private val sphereBackCallback=object: androidx.activity.OnBackPressedCallback(false){
+        override fun handleOnBackPressed(){ requestSphereBack() }
+    }
+    private val sphereZipPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri ->
+        if(uri!=null&&!isBusy&&!longExposureHoldActive&&activeMode!=ReferenceRenderer.Mode.SPHERE)
+            enterSphereMode(uri)
+    }
     private lateinit var nightCaptureIndicator: LinearLayout
     private lateinit var bottomPanel: LinearLayout
     private lateinit var modeRow: LinearLayout
@@ -243,8 +256,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startCamera() else message("Camera permission is needed to take photos.")
-        offerTutorial()
+        if (granted) startCamera() else if(activeMode==ReferenceRenderer.Mode.SPHERE)requestSphereBack() else message("Camera permission is needed to take photos.")
+        if(activeMode!=ReferenceRenderer.Mode.SPHERE)offerTutorial()
     }
     private val choosePhoto = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) loadUri(uri)
@@ -264,6 +277,7 @@ class MainActivity : ComponentActivity() {
         glowEnabled = getPreferences(MODE_PRIVATE).getBoolean("effect_glow", false)
         vignetteEnabled = getPreferences(MODE_PRIVATE).getBoolean("effect_vignette", false)
         buildScreen()
+        onBackPressedDispatcher.addCallback(this,sphereBackCallback)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
             offerTutorial()
@@ -318,6 +332,9 @@ class MainActivity : ComponentActivity() {
         root.addView(photoFeedbackLayer, FrameLayout.LayoutParams(-1, -1))
         root.addView(focusIndicator, FrameLayout.LayoutParams(dp(56), dp(56)))
         buildNightCaptureIndicator(root)
+        val sphereViewfinder=FrameLayout(this).apply {visibility=View.GONE}
+        root.addView(sphereViewfinder,FrameLayout.LayoutParams(-1,-1))
+        sphereSession=SphereCaptureSession(this,sphereViewfinder,::updateSphereControls,::onSphereFinished)
         previewView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateLiveLook() }
         updateLiveLook()
 
@@ -356,6 +373,15 @@ class MainActivity : ComponentActivity() {
             contentDescription = "Camera zoom slider. Yellow marks show lens changes."
         }
         overlay.addView(zoomRow, FrameLayout.LayoutParams(-1, dp(38), Gravity.TOP))
+        sphereControls=LinearLayout(this).apply {gravity=Gravity.CENTER;visibility=View.GONE}
+        sphereStop=pill("Stop"){sphereSession.stop()}.apply {
+            setTextColor(0xffffd28c.toInt())
+            contentDescription="Stop capture and stitch Photo Sphere"
+        }
+        sphereUndo=pill("Undo"){sphereSession.undo()}.apply {contentDescription="Undo last Photo Sphere photograph"}
+        sphereBack=pill("Back"){requestSphereBack()}.apply {contentDescription="Leave Photo Sphere"}
+        for(button in listOf(sphereStop,sphereUndo,sphereBack))sphereControls.addView(button)
+        overlay.addView(sphereControls,FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP))
 
         bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -575,7 +601,10 @@ class MainActivity : ComponentActivity() {
             background = rounded(0xff33353a.toInt(), 12)
             scaleType = ImageView.ScaleType.CENTER_CROP
             setImageResource(android.R.drawable.ic_menu_gallery)
-            setOnClickListener { startActivity(Intent(this@MainActivity, AlbumActivity::class.java)) }
+            setOnClickListener {
+                if(activeMode==ReferenceRenderer.Mode.SPHERE && (sphereSession.isProcessing||sphereSession.isCapturing))return@setOnClickListener
+                startActivity(Intent(this@MainActivity, AlbumActivity::class.java))
+            }
         }
         captureControls.addView(thumbnailButton, LinearLayout.LayoutParams(dp(42), dp(42)))
         captureControls.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
@@ -663,6 +692,10 @@ class MainActivity : ComponentActivity() {
             textSize = 10f
             contentDescription = "Support UltraTone with an optional PayPal donation"
         }, LinearLayout.LayoutParams(-1, dp(26)).apply { topMargin = dp(4) })
+        moreMenuPanel.addView(pill("DEV"){showSphereDev()}.apply {
+            textSize=10f
+            contentDescription="Developer tools"
+        },LinearLayout.LayoutParams(-1,dp(26)).apply{topMargin=dp(4)})
         overlay.addView(bottom, FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
         bottomPanel.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             if (resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
@@ -731,6 +764,16 @@ class MainActivity : ComponentActivity() {
         } else {
             FrameLayout.LayoutParams(-1, dp(38), Gravity.TOP).apply { topMargin = dp(52) }
         }
+        if(::sphereControls.isInitialized){
+            sphereControls.orientation=if(landscape)LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            sphereControls.layoutParams=if(landscape)
+                FrameLayout.LayoutParams(dp(76),dp(144),Gravity.START or Gravity.CENTER_VERTICAL).apply{marginStart=dp(12)}
+            else FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP).apply{topMargin=dp(52);marginStart=dp(12);marginEnd=dp(12)}
+            for(button in listOf(sphereStop,sphereUndo,sphereBack))
+                button.layoutParams=if(landscape)LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(3);bottomMargin=dp(3)}
+                else LinearLayout.LayoutParams(0,-1,1f).apply{marginStart=dp(3);marginEnd=dp(3)}
+        }
+        if(::sphereSession.isInitialized)sphereSession.layout(landscape,previewOffset)
         bottomPanel.layoutParams = if (landscape) {
             FrameLayout.LayoutParams(dp(148), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END or Gravity.CENTER_VERTICAL).apply {
                 marginEnd = dp(12)
@@ -757,6 +800,7 @@ class MainActivity : ComponentActivity() {
         applyStatusPlacement(landscape)
         updateLongExposureHint()
         applyControlSizing(landscape)
+        updateSphereControls()
     }
 
     private fun applyStatusPlacement(landscape: Boolean) {
@@ -821,6 +865,7 @@ class MainActivity : ComponentActivity() {
                 }
             })
             view.setOnTouchListener { _, event ->
+                if(activeMode==ReferenceRenderer.Mode.SPHERE)return@setOnTouchListener true
                 zoomDetector.onTouchEvent(event)
                 tapDetector.onTouchEvent(event)
                 true
@@ -1107,6 +1152,10 @@ class MainActivity : ComponentActivity() {
     private fun bindCamera() {
         focusMotion.stop()
         val provider = cameraProvider ?: return
+        if(activeMode==ReferenceRenderer.Mode.SPHERE){
+            if(::sphereSession.isInitialized)sphereSession.bind(provider)
+            return
+        }
         zoomObserver?.let { boundCamera?.cameraInfo?.zoomState?.removeObserver(it) }
         zoomObserver = null
         val baseSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
@@ -1523,11 +1572,21 @@ class MainActivity : ComponentActivity() {
 
     private fun selectMode(mode: ReferenceRenderer.Mode) {
         if (longExposureHoldActive) return
-        if (mode == ReferenceRenderer.Mode.SPHERE) {
-            if (!isBusy) startActivity(Intent(this, SphereCaptureActivity::class.java))
-            updateModeButtons()
+        if(activeMode==ReferenceRenderer.Mode.SPHERE){
+            if(mode==activeMode)return
+            if(!sphereSession.canLeave){updateModeButtons();return}
+            sphereSession.requestLeave{leaveSphereMode(mode)}
             return
         }
+        if(mode==ReferenceRenderer.Mode.SPHERE){
+            if(isBusy){message("Wait for the current capture to finish");return}
+            enterSphereMode()
+            return
+        }
+        applyOrdinaryMode(mode)
+    }
+
+    private fun applyOrdinaryMode(mode:ReferenceRenderer.Mode){
         activeMode = mode
         updateFlashButtonAvailability()
         updateDetailMergeButton()
@@ -1540,6 +1599,130 @@ class MainActivity : ComponentActivity() {
         sourceBitmap?.let { renderImported(it) }
         if (previewView.visibility == View.VISIBLE && cameraProvider != null) requestCameraRebind()
         updateLongExposureHint()
+    }
+
+    private fun enterSphereMode(zip:Uri?=null){
+        if(activeMode==ReferenceRenderer.Mode.SPHERE||isBusy||longExposureHoldActive)return
+        previousSphereMode=activeMode
+        activeMode=ReferenceRenderer.Mode.SPHERE
+        moreMenuExpanded=false
+        sphereBackCallback.isEnabled=true
+        focusMotion.stop()
+        focusIndicatorHandler.removeCallbacks(hideFocusIndicator)
+        focusIndicator.visibility=View.GONE
+        zoomObserver?.let{boundCamera?.cameraInfo?.zoomState?.removeObserver(it)}
+        zoomObserver=null
+        imageAnalysis?.clearAnalyzer()
+        cameraProvider?.unbindAll()
+        sensorDepth?.close();sensorDepth=null
+        imageCapture=null;imageAnalysis=null;previewUseCase=null;boundCamera=null
+        livePreviewAvailable=false;nightExtensionActive=false
+        cameraRebindPending=false
+        analysisExecutor.execute {livePortraitProcessor?.close();livePortraitProcessor=null}
+        sourceBitmap=null;renderedBitmap=null
+        imageView.setImageDrawable(null);imageView.visibility=View.GONE
+        processedPreviewView.setImageDrawable(null);processedPreviewView.visibility=View.GONE
+        retirePreviewBitmap(processedPreviewBitmap);processedPreviewBitmap=null
+        previewView.visibility=View.INVISIBLE
+        status.visibility=View.GONE
+        statusMessageGeneration++
+        editControls.visibility=View.GONE
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setNightCaptureActive(false)
+        if(zip==null){
+            sphereSession.enter(cameraProvider)
+            if(cameraProvider==null){
+                if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)startCamera()
+                else requestCamera.launch(Manifest.permission.CAMERA)
+            }
+        }else sphereSession.reprocess(zip)
+        updateModeButtons();updateMoreMenu();updateSphereControls()
+        updateLongExposureHint()
+    }
+
+    private fun requestSphereBack(){
+        if(activeMode==ReferenceRenderer.Mode.SPHERE&&sphereSession.canLeave)
+            sphereSession.requestLeave{leaveSphereMode(previousSphereMode)}
+    }
+
+    private fun leaveSphereMode(mode:ReferenceRenderer.Mode){
+        sphereBackCallback.isEnabled=false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        moreMenuExpanded=false
+        activeMode=mode
+        previewView.visibility=View.VISIBLE
+        zoomRow.visibility=View.VISIBLE
+        infinityFocusButton.visibility=View.VISIBLE
+        updateInfinityFocusButton()
+        setCaptureControlsVisible(true)
+        editControls.visibility=View.GONE
+        updateSphereControls()
+        applyOrdinaryMode(mode)
+        refreshShutterAvailability()
+    }
+
+    private fun onSphereFinished(message:String,uri:Uri?){
+        if(isDestroyed||isFinishing)return
+        leaveSphereMode(previousSphereMode)
+        if(uri!=null)refreshLatestThumbnail()
+        setStatusMessage(message,5_000L)
+        // The verified private recovery copy remains viewable if Android
+        // could not publish it. No additional engineering menu is needed.
+        if(uri?.authority==packageName+".spherefiles"){
+            android.app.AlertDialog.Builder(this).setTitle("Photo Sphere retained")
+                .setMessage("Android could not save to the gallery. The completed image is available to view.")
+                .setPositiveButton("View"){_,_->
+                    val intent=Intent(Intent.ACTION_VIEW).setDataAndType(uri,"image/jpeg")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    runCatching{startActivity(intent)}.onFailure{setStatusMessage("No image viewer available",4_000L)}
+                }
+                .setNegativeButton("Close",null).show()
+        }
+    }
+
+    private fun showSphereDev(){
+        val sphere=activeMode==ReferenceRenderer.Mode.SPHERE
+        if(sphere&&!sphereSession.canLeave)return
+        moreMenuExpanded=false;updateMoreMenu()
+        if(sphere)sphereSession.setMenuOpen(true)
+        var chosen=false
+        android.app.AlertDialog.Builder(this).setTitle("DEV")
+            .setItems(arrayOf("Reprocess ZIP")){_,_->
+                chosen=true
+                if(activeMode==ReferenceRenderer.Mode.SPHERE){
+                    sphereSession.requestLeave{leaveSphereMode(previousSphereMode);sphereZipPicker.launch(arrayOf("application/zip","application/octet-stream"))}
+                }else if(!isBusy&&!longExposureHoldActive)sphereZipPicker.launch(arrayOf("application/zip","application/octet-stream"))
+            }.setOnDismissListener{
+                if(sphere&&!chosen&&activeMode==ReferenceRenderer.Mode.SPHERE)sphereSession.setMenuOpen(false)
+            }.show()
+    }
+
+    private fun updateSphereControls(){
+        if(!::sphereSession.isInitialized||!::sphereControls.isInitialized||!::shutterButton.isInitialized)return
+        val sphere=activeMode==ReferenceRenderer.Mode.SPHERE
+        sphereControls.visibility=if(sphere)View.VISIBLE else View.GONE
+        if(sphere){
+            zoomRow.visibility=View.GONE
+            shutterButton.visibility=View.INVISIBLE
+            finishRow.visibility=View.GONE
+            flashButton.visibility=View.INVISIBLE
+            infinityFocusButton.visibility=View.INVISIBLE
+            switchCameraButton.visibility=View.INVISIBLE
+            val blocked=sphereSession.isProcessing||sphereSession.isCapturing
+            if(sphereSession.isProcessing && moreMenuExpanded){moreMenuExpanded=false;updateMoreMenu()}
+            modeDial.isEnabled=!blocked
+            modeButtons.values.forEach{it.isEnabled=!blocked}
+            thumbnailButton.isEnabled=!blocked
+            moreButton.isEnabled=!blocked
+            val buttons=listOf(sphereStop to sphereSession.canStop,sphereUndo to sphereSession.canUndo,sphereBack to sphereSession.canLeave)
+            for((button,enabled) in buttons){button.isEnabled=enabled;button.alpha=if(enabled)1f else .42f}
+        }else{
+            finishRow.visibility=View.VISIBLE
+            if(::modeDial.isInitialized)modeDial.isEnabled=true
+            modeButtons.values.forEach{it.isEnabled=true}
+            thumbnailButton.isEnabled=true
+            moreButton.isEnabled=true
+        }
     }
 
     /**
@@ -1572,6 +1755,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateLiveLook() {
+        if(activeMode==ReferenceRenderer.Mode.SPHERE)return
         liveCameraEffect?.setLook(activeMode, activeFinish, styleStrength, currentZoomRatio, nightEnhancementEnabled, infinityFocusEnabled, currentEffects(), bokehLevel == PortraitBlur.RINGS)
     }
 
@@ -1911,14 +2095,20 @@ class MainActivity : ComponentActivity() {
 
     private fun updateMoreMenu() {
         if (!::detailMergeButton.isInitialized || !::bokehButton.isInitialized || !::nightEnhancementButton.isInitialized) return
-        val show = moreMenuExpanded && previewView.visibility == View.VISIBLE
+        val sphere=activeMode==ReferenceRenderer.Mode.SPHERE
+        val show=moreMenuExpanded && (previewView.visibility==View.VISIBLE || (sphere&&!sphereSession.isProcessing))
         if (::moreMenuPanel.isInitialized) moreMenuPanel.visibility = if (show) View.VISIBLE else View.GONE
-        strengthRow.visibility = if (show) View.VISIBLE else View.GONE
-        detailMergeButton.visibility = if (show) View.VISIBLE else View.GONE
-        bokehButton.visibility = if (show) View.VISIBLE else View.GONE
-        nightEnhancementButton.visibility = if (show && activeMode == ReferenceRenderer.Mode.NIGHT) View.VISIBLE else View.GONE
-        creativeEffectsRow.visibility = if (show) View.VISIBLE else View.GONE
-        if (::exposureRow.isInitialized && previewView.visibility == View.VISIBLE) updateExposureControl(show)
+        val photoSettings=show&&!sphere
+        strengthRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        detailMergeButton.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        bokehButton.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        nightEnhancementButton.visibility = if (photoSettings && activeMode == ReferenceRenderer.Mode.NIGHT) View.VISIBLE else View.GONE
+        creativeEffectsRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        if (::exposureRow.isInitialized){
+            if(sphere)exposureRow.visibility=View.GONE
+            else if(previewView.visibility==View.VISIBLE)updateExposureControl(show)
+        }
+        if(sphere&&::sphereSession.isInitialized)sphereSession.setMenuOpen(show)
     }
 
     private fun updateModeButtons() {
@@ -1928,6 +2118,7 @@ class MainActivity : ComponentActivity() {
             modeDial.contentDescription = "Camera mode, ${modeName(activeMode)}. Swipe to change mode"
         }
         highlightMode(activeMode)
+        updateSphereControls()
         if (::shutterButton.isInitialized) {
             shutterButton.contentDescription = if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) {
                 "Hold shutter to capture a longer exposure; release to save"
@@ -2146,6 +2337,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun capture() {
+        if(activeMode==ReferenceRenderer.Mode.SPHERE)return
         if (isBusy) return
         if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) {
             startLongExposureHold()
@@ -2589,6 +2781,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         focusIndicatorHandler.removeCallbacks(queueRefresh)
         focusIndicatorHandler.post(queueRefresh)
+        if(::sphereSession.isInitialized)sphereSession.resume()
+        refreshLatestThumbnail()
+    }
+
+    private fun refreshLatestThumbnail(){
         if (!::thumbnailButton.isInitialized) return
         val generation = ++thumbnailGeneration
         thumbnailExecutor.execute {
@@ -2752,6 +2949,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setStatusMessage(text: String, hideAfterMs: Long? = null) {
+        if(activeMode==ReferenceRenderer.Mode.SPHERE)return
         val generation = ++statusMessageGeneration
         status.text = text
         status.visibility = View.VISIBLE
@@ -2770,6 +2968,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshShutterAvailability() {
         if (!::shutterButton.isInitialized) return
+        if(activeMode==ReferenceRenderer.Mode.SPHERE){shutterButton.isEnabled=false;return}
         shutterButton.isEnabled = longExposureHoldActive ||
             (imageCapture != null && !isBusy && PhotoProcessingService.pendingCount < maxPendingPhotos)
         updateLongExposureHint()
@@ -2808,6 +3007,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         if (longExposureHoldActive) finishLongExposureHold()
+        if(::sphereSession.isInitialized)sphereSession.pause()
         focusIndicatorHandler.removeCallbacks(queueRefresh)
         super.onPause()
     }
@@ -2818,6 +3018,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if(::sphereSession.isInitialized)sphereSession.destroy()
         focusIndicatorHandler.removeCallbacks(queueRefresh)
         helpTour?.dismiss()
         helpPrompt?.dismiss()

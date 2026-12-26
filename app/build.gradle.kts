@@ -116,8 +116,8 @@ android {
         applicationId = "ca.pwalker.ultratone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 68
-        versionName = "1.1.0-alpha1"
+        versionCode = 69
+        versionName = "1.1.0"
     }
 
     // Preserve the established signing identity so V1 installs over existing UltraTone builds.

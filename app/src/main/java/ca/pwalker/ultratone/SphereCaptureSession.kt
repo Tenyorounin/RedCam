@@ -1,10 +1,8 @@
 package ca.pwalker.ultratone
 
-import android.os.Bundle
 import android.hardware.*
 import android.view.*
 import android.widget.*
-import androidx.activity.ComponentActivity
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -13,39 +11,64 @@ import java.io.File
 import org.json.JSONObject
 import kotlin.math.*
 
-/** Capture-only engineering build. Source JPEGs and sensor poses are retained for stitching tests. */
-@androidx.camera.camera2.interop.ExperimentalCamera2Interop
-class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
-    private lateinit var sensors: SensorManager
+/** Photo Sphere capture/processing inside MainActivity's camera screen. */
+@OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
+class SphereCaptureSession(
+    private val host: MainActivity,
+    private val container: FrameLayout,
+    private val onControlsChanged: () -> Unit,
+    private val onFinished: (String, android.net.Uri?) -> Unit
+) : SensorEventListener {
+    private val sensors=host.getSystemService(android.content.Context.SENSOR_SERVICE) as SensorManager
     private lateinit var preview: PreviewView
     private lateinit var status: TextView
     private lateinit var assist: TextView
-    private var options=SphereStitcher.Options()
-    private fun devPanel(){
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere DEV")
-            .setItems(arrayOf("Reprocess ZIP","Processing options","Open last sphere","Recover completed sphere")){_,i->
-                when(i){
-                    0->importZip.launch(arrayOf("application/zip","application/octet-stream"))
-                    1->processingOptions()
-                    2->openLastSphere()
-                    3->recoverZip.launch(arrayOf("application/zip","application/octet-stream"))
-                }
-            }.show()
+    private lateinit var animation: SphereProcessingView
+    private val options=SphereStitcher.Options()
+    private val prefs=host.getSharedPreferences("SphereCaptureActivity",android.content.Context.MODE_PRIVATE)
+    private val cacheDir get()=host.cacheDir
+    private val filesDir get()=host.filesDir
+    private val contentResolver get()=host.contentResolver
+    private val windowManager get()=host.windowManager
+    private fun runOnUiThread(action: () -> Unit) = host.runOnUiThread {
+        if(!host.isDestroyed && !host.isFinishing) action()
     }
-    private fun processingOptions(){
-        val labels=arrayOf("Fast preview (2048 × 1024)","Export diagnostics","Local AI gap fill")
-        val checked=booleanArrayOf(options.fastPreview,options.diagnostics,options.aiGapCleanup)
-        android.app.AlertDialog.Builder(this).setTitle("Photo Sphere processing")
-            .setMultiChoiceItems(labels,checked){_,i,v->checked[i]=v}
-            .setPositiveButton("Apply"){_,_->options=options.copy(fastPreview=checked[0],diagnostics=checked[1],aiGapCleanup=checked[2])}
-            .setNegativeButton("Cancel",null).show()
+    private fun dp(value:Int)=(value*host.resources.displayMetrics.density).toInt()
+    var entered=false
+        private set
+    private var resumed=false
+    private var sensorsRegistered=false
+    private var inputPaused=false
+    private var binding=false
+    private var undoTarget=-1
+    val canStop get()=entered && active && !busy && !processing && done.isNotEmpty()
+    val canUndo get()=canStop
+    val canLeave get()=entered && !busy && !processing
+    val isProcessing get()=processing
+    val isCapturing get()=busy
+    private fun controlsChanged()=onControlsChanged()
+    private fun stage(message:String){
+        // Detailed native stage names remain in diagnostic ZIPs. Compress the
+        // consumer display into a few stable, readable processing phases.
+        val m=message.lowercase(java.util.Locale.ROOT)
+        val phase=when {
+            "gallery" in m || "publish" in m || "saving" in m -> "Saving photo sphere"
+            "local ai" in m || "gap fill" in m || "inpaint" in m -> "Finishing image"
+            "compos" in m || "blend" in m || "render" in m || "warp" in m -> "Stitching photos"
+            "reading dataset" in m || "capture dataset" in m || "export" in m -> "Preparing photos"
+            "align" in m || "rew" in m || "surface" in m || "plane" in m || "seam" in m -> "Aligning photos"
+            else -> "Matching photos"
+        }
+        if(processing) animation.setPhase(phase)
     }
     private lateinit var guide: View
     private lateinit var directory: File
+    private var ownsDirectory=false
     private var capture: ImageCapture? = null
     private var provider: ProcessCameraProvider? = null
     private var active = false
     private var busy = false
+        set(value){field=value;controlsChanged()}
     private var sensorRotation = FloatArray(9)
     private var origin: FloatArray? = null
     private var timestamp = 0L
@@ -60,30 +83,35 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var processing = false
         set(value) {
             field=value
-            // Hide both CameraX's live surface and the captured-tile guide
-            // throughout capture export and ZIP reprocessing.
             if(::preview.isInitialized)preview.visibility=if(value)View.INVISIBLE else View.VISIBLE
             if(::guide.isInitialized)guide.visibility=if(value)View.INVISIBLE else View.VISIBLE
-            if(value && ::assist.isInitialized)assist.visibility=View.GONE
+            if(::assist.isInitialized)assist.visibility=View.GONE
+            if(::status.isInitialized)status.visibility=if(value)View.GONE else View.VISIBLE
+            if(::animation.isInitialized)animation.visibility=if(value)View.VISIBLE else View.GONE
+            if(value){
+                active=false
+                unregisterSensors()
+                // Release camera resources while the offline stitch runs.
+                provider?.unbindAll()
+                capture=null
+                animation.setPhase("Preparing photos")
+            }
+            controlsChanged()
         }
     private var sensorWidthMm=0.0
     private var sensorHeightMm=0.0
-    private var lastPublicUri: android.net.Uri? = null
-    @Volatile private var lastSphereUri: android.net.Uri? = null
-    @Volatile private var lastSphereCopy: File? = null
     private data class PublishedSphere(val uri:android.net.Uri,val location:String,val name:String,val isPublic:Boolean)
     private var documentTree: android.net.Uri? = null
-    private val importZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
-        if(uri!=null && !active && !busy && !processing) reprocess(uri)
-    }
-    private val recoverZip=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()){ uri ->
-        if(uri!=null && !active && !busy && !processing) recoverSphere(uri)
-    }
-    private fun reprocess(uri:android.net.Uri){
-        processing=true;status.text="Reading dataset…"
+    fun reprocess(uri:android.net.Uri){
+        check(!processing && !busy)
+        entered=true
+        container.visibility=View.VISIBLE
+        processing=true;stage("Reading dataset")
         Thread {
             val work=File(cacheDir,"sphere-import-"+System.currentTimeMillis()).apply{mkdirs()}
             var retained=false
+            var saved:PublishedSphere?=null
+            var failure:String?=null
             try {
                 var bytes=0L;var entries=0
                 java.util.zip.ZipInputStream(contentResolver.openInputStream(uri) ?: error("Cannot open ZIP")).use { zip ->
@@ -99,27 +127,22 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                         zip.closeEntry()
                     }
                 }
-                val frames=work.listFiles()?.filter{it.extension=="jpg"} ?: emptyList()
-                require(frames.isNotEmpty()){"Missing source frames or poses"}
+                require(work.listFiles()?.any{it.extension=="jpg"}==true){"Missing source frames or poses"}
                 val output=File(work,"result.tmp")
-                SphereStitcher.stitch(work,output,options,applicationContext){msg->runOnUiThread{status.text=msg}}
-                val saved=publishSphere(output,"UltraTone-REW-reprocessed-"+System.currentTimeMillis()+".jpg",work)
+                SphereStitcher.stitch(work,output,options,host.applicationContext){msg->runOnUiThread{stage(msg)}}
+                saved=publishSphere(output,"UltraTone-REW-reprocessed-"+System.currentTimeMillis()+".jpg",work)
                 retained=true
-                val summary=openCvFrameSummary(work) ?: "Reprocessed ${frames.size} images"
-                runOnUiThread{status.text="$summary • ${saved.location} • DEV > Open last sphere"}
-            }catch(e:Exception){runOnUiThread{status.text="Reprocess failed: "+e.message}}
+            }catch(e:Exception){failure=e.message?:e.javaClass.simpleName}
             finally{
-                val diagnostic=runCatching{exportSphereDiagnostics(work)}
-                diagnostic.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
-                // If a valid rendered file could not be retained or published,
-                // preserve the private work directory rather than erase it.
+                runCatching{exportSphereDiagnostics(work)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
                 if(retained||!File(work,"result.tmp").isFile)work.deleteRecursively()
-                runOnUiThread{
-                    processing=false
-                    val name=diagnostic.getOrNull()
-                    if(name!=null)status.append(" • Diagnostics ZIP saved: "+name)
-                    else if(diagnostic.isFailure)status.append(" • Diagnostics export failed")
+                val result=saved
+                val message=when{
+                    failure!=null -> "Reprocess failed: $failure"
+                    result?.isPublic==true -> if(result.location.startsWith("Saved to Download"))"Photo Sphere saved to Downloads" else "Photo Sphere saved"
+                    else -> "Gallery save failed; recovery copy retained"
                 }
+                runOnUiThread{finishProcessing(message,result?.uri)}
             }
         }.start()
     }
@@ -150,16 +173,15 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
     private var angle = 180.0
     private fun dot(a: FloatArray,b: FloatArray) = (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]).coerceIn(-1f,1f)
     private fun distance(a: FloatArray,b: FloatArray) = Math.toDegrees(acos(dot(a,b).toDouble()))
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        documentTree=getPreferences(MODE_PRIVATE).getString("sphereDocumentTree",null)?.let { android.net.Uri.parse(it) }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        sensors = getSystemService(SENSOR_SERVICE) as SensorManager
-        directory = File(getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
-        val root = FrameLayout(this).apply { setBackgroundColor(0xff000000.toInt()); setOnApplyWindowInsetsListener { v, insets -> v.setPadding(0,insets.systemWindowInsetTop,0,insets.systemWindowInsetBottom + (16*resources.displayMetrics.density).toInt()); insets } }
-        preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
-        root.addView(preview, FrameLayout.LayoutParams(-1,-1))
-        guide = object : View(this) {
+    init {
+        documentTree=prefs.getString("sphereDocumentTree",null)?.let { android.net.Uri.parse(it) }
+        preview = PreviewView(host).apply {
+            scaleType=PreviewView.ScaleType.FIT_CENTER
+            implementationMode=PreviewView.ImplementationMode.COMPATIBLE
+            contentDescription="Photo Sphere camera viewfinder"
+        }
+        container.addView(preview, FrameLayout.LayoutParams(-1,-1))
+        guide = object : View(host) {
             private val paint = android.graphics.Paint(3)
             override fun onDraw(c: android.graphics.Canvas) {
                 super.onDraw(c)
@@ -219,41 +241,127 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 }
             }
         }
-        root.addView(guide,FrameLayout.LayoutParams(-1,-1))
-        assist=TextView(this).apply { setTextColor(0xffffd54f.toInt());textSize=22f;gravity=Gravity.CENTER;setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);setShadowLayer(5f,0f,1f,0xff000000.toInt());visibility=View.GONE }
-        root.addView(assist,FrameLayout.LayoutParams(-1,-2,Gravity.CENTER).apply { topMargin=(110*resources.displayMetrics.density).toInt() })
-        val controls = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(0xcc000000.toInt()) }
-        status = TextView(this).apply { setTextColor(-1); text="Stand still at head height. Start facing forward."; gravity=Gravity.CENTER; textSize=16f }
-        controls.addView(status)
-        val buttons = LinearLayout(this)
-        fun button(label:String, action:()->Unit) { buttons.addView(Button(this).apply { text=label;setTextColor(0xffffd54f.toInt());setBackgroundColor(0xff151515.toInt());textSize=12f; setOnClickListener { action() } },LinearLayout.LayoutParams(0,-2,1f)) }
-        button("Start") { if (!active && !busy && !processing && timestamp!=0L && capture!=null && done.isEmpty()) startSession() }
-        button("Undo") { if (!busy && !processing && done.isNotEmpty()) { val i=done.last(); done.remove(i); tiles.remove(i)?.recycle(); poses.remove(i); tileRotations.remove(i); File(directory,"frame-$i.jpg").delete(); File(directory,"frame-$i.json").delete(); active=true } }
-        button("Finish") { if (!busy && !processing) { active=false; assist.visibility=View.GONE; exportDataset() } }
-        button("DEV") { if(!active && !busy && !processing) devPanel() }
-        button("Back") { if (!busy && !processing) finish() }
-        controls.addView(buttons)
-        root.addView(controls,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
-        setContentView(root)
-        val future=ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            if (isFinishing || isDestroyed) return@addListener
+        container.addView(guide,FrameLayout.LayoutParams(-1,-1))
+        assist=TextView(host).apply { setTextColor(0xffffd54f.toInt());textSize=22f;gravity=Gravity.CENTER;setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);setShadowLayer(5f,0f,1f,0xff000000.toInt());visibility=View.GONE }
+        container.addView(assist,FrameLayout.LayoutParams(-1,-2,Gravity.CENTER).apply { topMargin=dp(110) })
+        status=TextView(host).apply {
+            setTextColor(-1);textSize=14f;gravity=Gravity.CENTER
+            setPadding(dp(12),dp(6),dp(12),dp(6))
+            background=android.graphics.drawable.GradientDrawable().apply {setColor(0xcc111216.toInt());cornerRadius=dp(20).toFloat()}
+            text="Point toward the horizon"
+        }
+        container.addView(status,FrameLayout.LayoutParams(-2,-2,Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin=dp(158) })
+        animation=SphereProcessingView(host).apply {visibility=View.GONE}
+        container.addView(animation,FrameLayout.LayoutParams(-1,-1))
+        container.visibility=View.GONE
+    }
+    fun layout(landscape:Boolean,previewOffset:Float){
+        preview.translationY=previewOffset
+        guide.translationY=previewOffset
+        assist.translationY=previewOffset
+        val lp=status.layoutParams as FrameLayout.LayoutParams
+        lp.gravity=Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+        lp.bottomMargin=dp(if(landscape) 32 else 166)
+        status.layoutParams=lp
+    }
+    fun enter(cameraProvider:ProcessCameraProvider?){
+        if(entered)return
+        entered=true
+        active=false;inputPaused=false;undoTarget=-1;timestamp=0L
+        container.visibility=View.VISIBLE;preview.visibility=View.VISIBLE;guide.visibility=View.VISIBLE
+        status.visibility=View.VISIBLE;status.text="Point toward the horizon"
+        animation.visibility=View.GONE
+        if(resumed)registerSensors()
+        cameraProvider?.let{bind(it)}
+        controlsChanged()
+    }
+    fun bind(cameraProvider:ProcessCameraProvider){
+        if(!entered||processing||capture!=null||binding)return
+        binding=true
+        provider=cameraProvider
+        try {
+            val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
+            val ic=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF).build()
+            val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(320,240)).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+            analysis.setAnalyzer(ContextCompat.getMainExecutor(host)){image->analyzeQuality(image)}
+            cameraProvider.unbindAll()
+            val camera=try{cameraProvider.bindToLifecycle(host,CameraSelector.DEFAULT_BACK_CAMERA,p,ic,analysis)}
+                catch(_:IllegalArgumentException){cameraProvider.unbindAll();cameraProvider.bindToLifecycle(host,CameraSelector.DEFAULT_BACK_CAMERA,p,ic)}
             try {
-                provider=future.get()
-                val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
-                val ic=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF).build()
-                val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(320,240)).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-                analysis.setAnalyzer(ContextCompat.getMainExecutor(this)){image->analyzeQuality(image)}
-                val camera=try{provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic,analysis)}catch(_:IllegalArgumentException){provider!!.unbindAll();provider!!.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,p,ic)}
-                try {
-                    val info=androidx.camera.camera2.interop.Camera2CameraInfo.from(camera.cameraInfo)
-                    val size=info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-                    sensorWidthMm=size?.width?.toDouble() ?: 0.0
-                    sensorHeightMm=size?.height?.toDouble() ?: 0.0
-                } catch(_:Exception) { }
-                capture=ic
-            } catch(e:Exception) { status.text="Camera unavailable: "+e.message }
-        },ContextCompat.getMainExecutor(this))
+                val info=androidx.camera.camera2.interop.Camera2CameraInfo.from(camera.cameraInfo)
+                val size=info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                sensorWidthMm=size?.width?.toDouble() ?: 0.0
+                sensorHeightMm=size?.height?.toDouble() ?: 0.0
+            } catch(_:Exception) { }
+            capture=ic
+        }catch(e:Exception){status.text="Camera unavailable"}
+        finally{binding=false;controlsChanged()}
+    }
+    fun stop(){
+        if(!canStop)return
+        active=false;assist.visibility=View.GONE
+        exportDataset()
+    }
+    fun undo(){
+        if(!canUndo)return
+        val i=done.last();done.remove(i);tiles.remove(i)?.recycle();poses.remove(i);tileRotations.remove(i)
+        File(directory,"frame-$i.jpg").delete();File(directory,"frame-$i.json").delete()
+        undoTarget=i;stableSince=0L;previous=null;active=true;guide.invalidate();controlsChanged()
+    }
+    fun setMenuOpen(open:Boolean){
+        inputPaused=open
+        stableSince=0L;previous=null
+        if(open)assist.visibility=View.GONE
+    }
+    fun requestLeave(onLeave:()->Unit){
+        if(!canLeave)return
+        if(done.isEmpty()){leave();onLeave();return}
+        inputPaused=true;stableSince=0L
+        android.app.AlertDialog.Builder(host).setTitle("Leave Photo Sphere?")
+            .setMessage("Stop to stitch the captured photos, or discard this unfinished capture.")
+            .setPositiveButton("Discard"){_,_->leave();onLeave()}
+            .setNegativeButton("Stay"){_,_->inputPaused=false}
+            .setOnCancelListener{inputPaused=false}
+            .show()
+    }
+    private fun clearCapture(){
+        tiles.values.forEach{it.recycle()};tiles.clear();poses.clear();tileRotations.clear();done.clear();targets.clear()
+        origin=null;previous=null;stableSince=0L;softSince=0L;undoTarget=-1
+        guide.invalidate()
+    }
+    private fun leave(){
+        active=false;entered=false;unregisterSensors()
+        provider?.unbindAll();capture=null;provider=null
+        // Explicitly cancelled capture: only remove this unprocessed session.
+        if(ownsDirectory&&::directory.isInitialized)directory.deleteRecursively()
+        ownsDirectory=false
+        clearCapture();container.visibility=View.GONE;controlsChanged()
+    }
+    private fun finishProcessing(message:String,uri:android.net.Uri?){
+        active=false;entered=false;unregisterSensors();clearCapture();ownsDirectory=false;provider=null
+        processing=false;container.visibility=View.GONE
+        controlsChanged();onFinished(message,uri)
+    }
+    fun resume(){
+        resumed=true
+        if(entered&&!processing)registerSensors()
+    }
+    fun pause(){
+        resumed=false;unregisterSensors();stableSince=0L;previous=null
+    }
+    fun destroy(){
+        resumed=false;unregisterSensors()
+        if(!processing){active=false;entered=false;capture=null;clearCapture()}
+    }
+    private fun registerSensors(){
+        if(sensorsRegistered)return
+        val sensor=sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        if(sensor==null)status.text="Orientation sensor unavailable"
+        else sensorsRegistered=sensors.registerListener(this,sensor,SensorManager.SENSOR_DELAY_GAME)
+    }
+    private fun unregisterSensors(){
+        if(sensorsRegistered)sensors.unregisterListener(this)
+        sensorsRegistered=false;stableSince=0L;previous=null
     }
     private fun startSession() {
         // Establish a level reference frame using gravity and the initial optical heading.
@@ -270,20 +378,17 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
             }
         }
-        directory = File(getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
+        directory = File(host.getExternalFilesDir(null) ?: filesDir, "sphere-"+System.currentTimeMillis()).apply { mkdirs() }
+        ownsDirectory=true
         previous=null; stableSince=0L
         active=true
     }
-    override fun onResume() {
-        super.onResume()
-        val sensor=sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        if(sensor==null) status.text="Orientation sensor unavailable" else sensors.registerListener(this,sensor,SensorManager.SENSOR_DELAY_GAME)
-    }
-    override fun onPause() { active=false; sensors.unregisterListener(this); super.onPause() }
     override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int) {}
     override fun onSensorChanged(event:SensorEvent) {
         SensorManager.getRotationMatrixFromVector(sensorRotation,event.values)
         timestamp=event.timestamp
+        if(!entered||!resumed||processing||inputPaused)return
+        if(origin==null&&capture!=null)startSession()
         val b=origin ?: return
         val world=floatArrayOf(-sensorRotation[2],-sensorRotation[5],-sensorRotation[8])
         current=FloatArray(3){ j -> b[j]*world[0]+b[3+j]*world[1]+b[6+j]*world[2] }
@@ -292,6 +397,10 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         angle=if(nearest>=0) distance(current,targets[nearest]) else 180.0
         guide.invalidate()
         if(!active || busy) { assist.visibility=View.GONE;return }
+        if(undoTarget>=0){
+            if(distance(current,targets[undoTarget])<6.0){assist.visibility=View.VISIBLE;assist.text="MOVE";status.text="${done.size}/${targets.size}";return}
+            undoTarget=-1;stableSince=0L
+        }
         if(nearest<0) { active=false; exportDataset(); return }
         val target=targets[nearest]
         val w=FloatArray(3){j->b[j*3]*target[0]+b[j*3+1]*target[1]+b[j*3+2]*target[2]}
@@ -321,7 +430,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
         val captureRotation=windowManager.defaultDisplay.rotation
         ic.targetRotation=captureRotation
         val file=File(directory,"frame-$i.jpg")
-        ic.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(this),object:ImageCapture.OnImageSavedCallback {
+        ic.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(host),object:ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(result:ImageCapture.OutputFileResults) {
                 try {
                     File(directory,"frame-$i.json").writeText(JSONObject().put("sensorWidthMm",sensorWidthMm).put("sensorHeightMm",sensorHeightMm).put("displayRotation",captureRotation).put("target",i).put("sensorTimestampNs",time).put("rotationMatrix",org.json.JSONArray(pose.toList())).put("targetDirection",org.json.JSONArray(targets[i].toList())).toString())
@@ -339,45 +448,42 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     done.add(i)
                 } catch(e:Exception) { file.delete(); status.text="Metadata save failed" }
                 busy=false; guide.invalidate()
-                if(done.size==targets.size && active) { active=false; exportDataset() }
+                if(done.size==targets.size && active && entered && !host.isDestroyed && !host.isFinishing) { active=false; exportDataset() }
             }
             override fun onError(exception:ImageCaptureException) { busy=false; status.text="Capture failed; try again" }
         })
     }
     private fun exportDataset() {
-        if(done.isEmpty()) { status.text="No photographs captured"; return }
-        if(processing) return
-        processing=true
-        status.text="Processing capture dataset…"
+        if(done.isEmpty() || processing)return
+        processing=true;stage("Preparing capture dataset")
+        val work=directory
         Thread {
+            var saved:PublishedSphere?=null
+            var error:String?=null
+            var datasetError:String?=null
             try {
-                val zip=File(directory.parentFile,directory.name+".zip")
+                val zip=File(work.parentFile,work.name+".zip")
                 java.util.zip.ZipOutputStream(zip.outputStream()).use { out ->
-                    directory.listFiles()?.sortedBy { it.name }?.forEach { f -> out.putNextEntry(java.util.zip.ZipEntry(f.name)); f.inputStream().use { it.copyTo(out) }; out.closeEntry() }
+                    work.listFiles()?.sortedBy{it.name}?.forEach{f->out.putNextEntry(java.util.zip.ZipEntry(f.name));f.inputStream().use{it.copyTo(out)};out.closeEntry()}
                 }
-                var datasetError:String?=null
-                try { lastPublicUri=saveDataset(zip) } catch(e:Exception){datasetError=e.message ?: "Dataset export failed"}
-                val output=File(cacheDir,directory.name+".jpg")
-                var stitchError:String?=null
-                var saved:PublishedSphere?=null
+                try{saveDataset(zip)}catch(e:Exception){datasetError=e.message?:"Dataset export failed"}
+                val output=File(cacheDir,work.name+".jpg")
                 try {
-                    SphereStitcher.stitch(directory,output,options,applicationContext){ msg -> runOnUiThread { status.text=msg } }
-                    saved=publishSphere(output,"UltraTone-"+directory.name+"-REW.jpg",directory)
-                } catch(e:Exception){stitchError=e.message ?: "Unknown stitching or saving error"}
-                finally { if(saved!=null)output.delete() }
-                val diagnostic=runCatching{exportSphereDiagnostics(directory)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
-                val summary=openCvFrameSummary(directory)
-                if(lastPublicUri!=null && datasetError==null) directory.deleteRecursively()
-                runOnUiThread {
-                    if(isFinishing || isDestroyed) return@runOnUiThread
-                    active=false
-                    val count=done.size
-                    tiles.values.forEach { it.recycle() }; tiles.clear(); poses.clear(); tileRotations.clear(); done.clear(); targets.clear()
-                    origin=null; previous=null; stableSince=0L; processing=false
-                    guide.invalidate()
-                    status.text=listOfNotNull(if(stitchError==null) listOfNotNull(summary,saved?.location,"DEV > Open last sphere").joinToString(" • ") else "Sphere processing or saving failed: $stitchError",if(datasetError==null) (if(documentTree==null) "Dataset saved in Download/UltraTone/PhotoSphere" else "Dataset saved in selected folder") else "Dataset retained privately: $datasetError",diagnostic.getOrNull()?.let{"Diagnostics ZIP saved: $it"} ?: if(diagnostic.isFailure)"Diagnostics export failed" else null).joinToString(" • ")
-                }
-            } catch(e:Exception) { runOnUiThread { processing=false; status.text="Export failed: "+e.message } }
+                    SphereStitcher.stitch(work,output,options,host.applicationContext){msg->runOnUiThread{stage(msg)}}
+                    saved=publishSphere(output,"UltraTone-"+work.name+"-REW.jpg",work)
+                }catch(e:Exception){error=e.message?:"Stitching failed"}
+                finally{if(saved!=null)output.delete()}
+                runCatching{exportSphereDiagnostics(work)}.onFailure{android.util.Log.e("UltraToneSphere","Diagnostics export failed",it)}
+                if(datasetError==null)work.deleteRecursively()
+            }catch(e:Exception){error=e.message?:"Export failed"}
+            val result=saved
+            val message=when{
+                error!=null -> "Photo Sphere failed: $error"
+                result?.isPublic==true && datasetError==null -> if(result.location.startsWith("Saved to Download"))"Photo Sphere saved to Downloads" else "Photo Sphere saved"
+                result?.isPublic==true -> "Photo Sphere saved; source dataset retained privately"
+                else -> "Gallery save failed; recovery copy retained"
+            }
+            runOnUiThread{finishProcessing(message,result?.uri)}
         }.start()
     }
     // A completed native stitch is not proof that Android published the JPEG.
@@ -463,17 +569,15 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                 check(temp.length()==output.length()&&digest(temp.inputStream()).contentEquals(originalHash)){"Recovery copy verification failed"}
                 check(temp.renameTo(savedCopy)){"Could not retain rendered sphere"}
             }finally{temp.delete()}
-            val privateUri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",savedCopy)
-            val prefs=getPreferences(MODE_PRIVATE)
+            val privateUri=androidx.core.content.FileProvider.getUriForFile(host,host.packageName+".spherefiles",savedCopy)
             val previousCopy=prefs.getString("lastSphereCopy",null)
             val previousPublic=prefs.getBoolean("lastSpherePublic",false)
             // Store recovery state before attempting MediaStore. A failed
             // publication or a closed activity must not discard the image.
-            lastSphereCopy=savedCopy;lastSphereUri=privateUri
             prefs.edit().putString("lastSphereCopy",savedCopy.absolutePath).putString("lastSphereUri",privateUri.toString())
                 .putBoolean("lastSpherePublic",false).commit()
             result.put("privateCopyRetained",true).put("sha256",originalHash.joinToString(""){"%02x".format(it.toInt() and 255)})
-            runOnUiThread{status.text="Sphere rendered • verifying Android gallery save…"}
+            runOnUiThread{stage("Saving gallery image")}
             val published=if(android.os.Build.VERSION.SDK_INT>=29) {
                 val media=android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 val downloads=android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
@@ -483,7 +587,6 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     ?:publishToCollection(savedCopy,originalHash,name,downloads,"Download/UltraTone/PhotoSphere/",attempts)
             }else null
             val saved=published?:PublishedSphere(privateUri,"Rendered successfully • gallery save failed; recovery copy retained",name,false)
-            lastSphereUri=saved.uri
             prefs.edit().putString("lastSphereUri",saved.uri.toString()).putBoolean("lastSpherePublic",saved.isPublic).commit()
             // Keep the latest verified result and every failed-publication
             // recovery. Only retire a previous private duplicate after it was
@@ -563,7 +666,7 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
                     if(physical?.isFile==true&&physical.length()==source.length()){
                         val latch=java.util.concurrent.CountDownLatch(1)
                         val scanUri=java.util.concurrent.atomic.AtomicReference<android.net.Uri?>()
-                        android.media.MediaScannerConnection.scanFile(this,arrayOf(physical.absolutePath),arrayOf("image/jpeg")){_,scanned->
+                        android.media.MediaScannerConnection.scanFile(host,arrayOf(physical.absolutePath),arrayOf("image/jpeg")){_,scanned->
                             scanUri.set(scanned);latch.countDown()
                         }
                         val finished=latch.await(6,java.util.concurrent.TimeUnit.SECONDS)
@@ -586,66 +689,6 @@ class SphereCaptureActivity : ComponentActivity(), SensorEventListener {
             return null
         }
     }
-    private fun openLastSphere(){
-        val prefs=getPreferences(MODE_PRIVATE)
-        val preferred=lastSphereUri?:prefs.getString("lastSphereUri",null)?.let{android.net.Uri.parse(it)}
-        val copy=lastSphereCopy?:prefs.getString("lastSphereCopy",null)?.let{File(it)}
-        val uri=preferred?.takeIf{u->runCatching{contentResolver.openFileDescriptor(u,"r")?.use{true}?:false}.getOrDefault(false)}
-            ?:copy?.takeIf{it.isFile}?.let{androidx.core.content.FileProvider.getUriForFile(this,packageName+".spherefiles",it)}
-        if(uri==null){status.text="No retained sphere. Use DEV > Recover completed sphere.";return}
-        val intent=android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-            setDataAndType(uri,"image/jpeg")
-            clipData=android.content.ClipData.newRawUri("Photo Sphere",uri)
-            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        try{startActivity(android.content.Intent.createChooser(intent,"Open Photo Sphere"))}
-        catch(e:Exception){status.text="Sphere exists but cannot open the viewer: "+(e.message?:"No viewer available")}
-    }
-    private fun recoverSphere(uri:android.net.Uri){
-        processing=true;status.text="Recovering completed sphere from diagnostics ZIP…"
-        Thread {
-            var temporary:File?=null
-            try {
-                val temp=File.createTempFile("sphere-recover-",".jpg",cacheDir)
-                temporary=temp
-                var found=false;var entries=0
-                java.util.zip.ZipInputStream(contentResolver.openInputStream(uri)?:error("Cannot open diagnostics ZIP")).use { zip ->
-                    while(true){
-                        val entry=zip.nextEntry?:break
-                        require(++entries<=100){"Too many diagnostics entries"}
-                        if(!entry.isDirectory&&entry.name=="result.jpg"){
-                            require(!found){"Multiple result images in diagnostics"}
-                            found=true
-                            temp.outputStream().use { out ->
-                                val buffer=ByteArray(65536);var bytes=0L
-                                while(true){val n=zip.read(buffer);if(n<0)break;bytes+=n;require(bytes<=40_000_000L){"Result image too large"};out.write(buffer,0,n)}
-                            }
-                            break
-                        }
-                        zip.closeEntry()
-                    }
-                }
-                require(found){"Diagnostics ZIP contains no completed result.jpg"}
-                val saved=publishSphere(temp,"UltraTone-sphere-recovered-"+System.currentTimeMillis()+".jpg",null)
-                runOnUiThread{status.text="${saved.location} • DEV > Open last sphere"}
-            }catch(e:Exception){runOnUiThread{status.text="Recovery failed: "+(e.message?:"Unknown error")}}
-            finally{temporary?.delete();runOnUiThread{processing=false}}
-        }.start()
-    }
-    private fun openCvFrameSummary(work:File):String? = runCatching{
-        val data=org.json.JSONObject(File(work,"sphere-diagnostics/report.json").readText())
-        if(data.optString("engine")!="OpenCV-REW")return@runCatching null
-        val ai=data.optJSONObject("aiVisualCleanup")
-        val fill=when {
-            !data.optBoolean("aiVisualCleanupRequested") -> "AI fill off"
-            ai==null -> "AI fill unavailable"
-            ai.optString("status")=="applied" -> "AI filled ${ai.optInt("synthesizedPixels")} px, ${ai.optInt("remainingNativeHoles")} missing"
-            ai.optInt("nativeMissingPixels",-1)==0 -> "No gaps"
-            ai.optString("status")=="fallback_original" -> "AI fill failed, kept original"
-            else -> "AI fill skipped"
-        }
-        "$fill • OpenCV connected ${data.getInt("connectedFrames")}/${data.getInt("frames")} frames"
-    }.getOrNull()
     private fun exportSphereDiagnostics(work:File):String?{
         val folder=File(work,"sphere-diagnostics");if(!folder.isDirectory)return null
         val zip=File(work,"sphere-diagnostics-"+System.currentTimeMillis()+".zip")
