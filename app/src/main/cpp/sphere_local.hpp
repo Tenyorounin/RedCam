@@ -46,6 +46,18 @@ struct NarrowWarp {
     float x=0,top=0,bottom=0,widthA=42,widthB=42;
     Vec2f da=Vec2f(0,0),db=Vec2f(0,0);
     bool legacy=false;
+    // Common-mode ground displacement, evaluated identically for both
+    // source views. Relative alignment at the seam is preserved.
+    float commonY=0,commonTilt=0,commonLeft=48,commonRight=32,commonStart=0,commonEnd=0;
+    float common(float u,float v) const {
+        if(std::abs(commonY)+std::abs(commonTilt)<1e-5f)return 0.f;
+        float dx=u-x;while(dx>localW/2)dx-=localW;while(dx<-localW/2)dx+=localW;
+        float width=dx<0?commonLeft:commonRight;
+        if(std::abs(dx)>=width||v<=commonStart||v>=commonEnd)return 0.f;
+        float wx=smooth(1.f-std::abs(dx)/width);
+        float wy=smooth((v-commonStart)/12.f)*smooth((commonEnd-v)/22.f);
+        return (commonY+commonTilt*dx)*wx*wy;
+    }
     Vec2f direct(int id,float u,float v) const {
         if(id!=a&&id!=b)return Vec2f(0,0);
         float dx=u-x;while(dx>localW/2)dx-=localW;while(dx<-localW/2)dx+=localW;
@@ -61,7 +73,7 @@ struct NarrowWarp {
     }
     Vec2f shift(int id,float u,float v)const{
         if(id!=a&&id!=b)return Vec2f(0,0);
-        if(!legacy)return direct(id,u,v);
+        if(!legacy)return direct(id,u,v)+Vec2f(0,common(u,v));
         // Reproduce Build 286's bilinear residual grid for the baseline
         // of the shape test. The candidate uses a continuous analytic map.
         float gx=u/localStep,gy=v/localStep;
@@ -69,7 +81,7 @@ struct NarrowWarp {
         float fx=gx-ix,fy=gy-iy;
         float x0=float(ix*localStep),y0=float(iy*localStep);
         return (direct(id,x0,y0)*(1-fx)+direct(id,x0+localStep,y0)*fx)*(1-fy)
-             +(direct(id,x0,y0+localStep)*(1-fx)+direct(id,x0+localStep,y0+localStep)*fx)*fy;
+             +(direct(id,x0,y0+localStep)*(1-fx)+direct(id,x0+localStep,y0+localStep)*fx)*fy+Vec2f(0,common(u,v));
     }
 };
 struct LocalAlignment {
@@ -1131,6 +1143,7 @@ static double shapeLineError(const NarrowShapeLine& line,const NarrowWarp& warp,
 }
 struct NarrowShapeResult {
     bool accepted=false;
+    const char* reason="not_tested";
     int tracks=0,better=0,junctionChecks=0;
     float split=.5f;
     double before=0,after=0,fitBefore=0,fitAfter=0,junctionBefore=0,junctionAfter=0;
@@ -1166,7 +1179,7 @@ static NarrowShapeResult optimizeNarrowShape(const std::vector<Frame>& frames,co
         if(lines.size()>=12)break;
     }
     res.tracks=int(lines.size());
-    if(lines.size()<3)return res;
+    if(lines.size()<2){res.reason="insufficient_independent_lines";return res;}
     NarrowWarp baseline;baseline.a=a;baseline.b=b;baseline.x=cx;baseline.top=y0;baseline.bottom=y1;
     baseline.da=Vec2f(0,float(da.y)/scale);baseline.db=Vec2f(0,float(db.y)/scale);baseline.legacy=true;
     const float oldSplit=-baseline.da[1]/relative;
@@ -1176,7 +1189,7 @@ static NarrowShapeResult optimizeNarrowShape(const std::vector<Frame>& frames,co
         return total/lines.size();
     };
     res.fitBefore=score(baseline,0);res.before=score(baseline,1);
-    if(res.fitBefore>20||res.before>20)return res;
+    if(res.fitBefore>20||res.before>20){res.reason="invalid_anchor_error";return res;}
     // Match or lower the original maximum horizontal strain. A more
     // heavily moved image gets a wider fade, not a more abrupt bend.
     const float maxShift=std::max(std::abs(baseline.da[1]),std::abs(baseline.db[1]));
@@ -1197,9 +1210,41 @@ static NarrowShapeResult optimizeNarrowShape(const std::vector<Frame>& frames,co
         double value=score(w,0)+.035*std::abs(split-oldSplit);
         if(value<best){best=value;choice=w;res.split=split;}
     }
-    if(choice.legacy)return res;
+    // The narrow-overlap offset fixes the relative position, but bisecting
+    // that offset can put BOTH edges on the wrong absolute great circle.
+    // Fit a common-mode adjustment against the unchanged outer line anchors.
+    // The support is ground-only, shorter on either side where the measured
+    // line has already recovered, and identical for the two source views.
+    // This does not change the accepted relative displacement at any ray.
+    std::vector<float> centers;
+    for(const auto& line:lines){
+        float y=float((std::atan(line.planeB)+CV_PI/2)*localH/CV_PI-.5);
+        if(std::isfinite(y))centers.push_back(y);
+    }
+    std::sort(centers.begin(),centers.end());
+    if(!centers.empty()){
+        float center=centers[centers.size()/2];
+        NarrowWarp base=choice;
+        // The fit and holdout blocks are distinct; the width never reaches
+        // the outer anchor samples (|x|>=65). Avoid the architecture and
+        // person above the paving, and fade before the lower ring.
+        for(float leftWidth:{32.f,48.f,64.f})for(float rightWidth:{24.f,40.f,56.f})
+            for(int step=-7;step<=7;++step)for(float tilt:{-.05f,0.f,.05f}){
+                NarrowWarp w=base;w.commonY=.5f*step;w.commonTilt=tilt;
+                w.commonLeft=leftWidth;w.commonRight=rightWidth;
+                w.commonStart=std::max(y0+6.f,center-26.f);
+                w.commonEnd=std::min(y1+34.f,center+34.f);
+                if(w.commonEnd-w.commonStart<28.f)continue;
+                // Enforce bounded common-mode gradients; this is an
+                // additional shape adjustment, not a new pair alignment.
+                if(std::abs(w.commonY)+std::abs(tilt)*std::max(leftWidth,rightWidth)*.25f>3.8f)continue;
+                double v=score(w,0)+.015*std::abs(w.commonY)+.15*std::abs(tilt);
+                if(v<best){best=v;choice=w;}
+            }
+    }
+    if(choice.legacy&&std::abs(choice.commonY)+std::abs(choice.commonTilt)<1e-5f){res.reason="no_improving_shape";return res;}
     res.fitAfter=score(choice,0);res.after=score(choice,1);
-    if(res.fitBefore-res.fitAfter<.035||res.before-res.after<std::max(.035,res.before*.04))return res;
+    if(res.fitBefore-res.fitAfter<.035||res.before-res.after<std::max(.035,res.before*.04)){res.reason="heldout_line_error";return res;}
     int better=0,worse=0;
     for(const auto& line:lines){
         double p=shapeLineError(line,baseline,1),q=shapeLineError(line,choice,1);
@@ -1207,7 +1252,7 @@ static NarrowShapeResult optimizeNarrowShape(const std::vector<Frame>& frames,co
         if(q>p+.32||q>p*1.35+.10)++worse;
     }
     res.better=better;
-    if(better<2||worse>int(lines.size())/5)return res;
+    if(better<2||worse>int(lines.size())/5){res.reason="inconsistent_line_improvement";return res;}
     // The lower ring may take ownership just below the narrow seam.
     // Preserve any already verified agreement at that three-view junction.
     // Use identical valid samples for the old and proposed projections.
@@ -1236,7 +1281,7 @@ static NarrowShapeResult optimizeNarrowShape(const std::vector<Frame>& frames,co
             double p=previous.correlation(),q=current.correlation();
             if(p<-1.5||q<-1.5)continue;
             ++res.junctionChecks;res.junctionBefore+=p;res.junctionAfter+=q;
-            if(p>.48&&q<p-.13)return res;
+            if(p>.48&&q<p-.13){res.reason="lower_junction_regression";return res;}
         }
     }
     if(res.junctionChecks){res.junctionBefore/=res.junctionChecks;res.junctionAfter/=res.junctionChecks;}
@@ -1252,10 +1297,10 @@ static NarrowShapeResult optimizeNarrowShape(const std::vector<Frame>& frames,co
         if(old&&!now){
             bool other=false;float sx,sy,s;
             for(int id=0;id<int(frames.size());++id)if(id!=a&&id!=b&&projectLocal(frames[id],id,local,localRay(x,y),x,y,sx,sy,s)){other=true;break;}
-            if(!other)return res;
+            if(!other){res.reason="coverage_regression";return res;}
         }
     }
-    res.warp=choice;res.accepted=true;
+    res.warp=choice;res.accepted=true;res.reason="accepted";
     return res;
 }
 static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& local,
@@ -1360,7 +1405,8 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
         bool accept=fit.valid||anchor>=0;
         NarrowShapeResult shape;
         if(accept&&lineContinuation){
-            shape=optimizeNarrowShape(frames,local,r.a,r.b,cx,y0,y1,da,db,scale);
+            try{shape=optimizeNarrowShape(frames,local,r.a,r.b,cx,y0,y1,da,db,scale);}
+            catch(const cv::Exception&){shape.reason="shape_opencv_exception";}
         }
         // Require a smooth, spatially bounded correction. A constant
         // translation in the measured region cannot bend grout lines
@@ -1387,12 +1433,16 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
            <<",\"medianOverlap\":"<<common<<",\"lineContinuation\":"<<(lineContinuation?"true":"false")<<",\"lineSlope\":"<<lineSlope<<",\"applied\":"<<(accept?"true":"false")<<",\"anchor\":"<<anchor
            <<",\"dxA\":"<<float(da.x)/scale<<",\"dyA\":"<<float(da.y)/scale
            <<",\"dxB\":"<<float(db.x)/scale<<",\"dyB\":"<<float(db.y)/scale
-           <<",\"shapeApplied\":"<<(shape.accepted?"true":"false")<<",\"shapeTracks\":"<<shape.tracks
+           <<",\"shapeApplied\":"<<(shape.accepted?"true":"false")<<",\"shapeReason\":\""<<shape.reason<<"\""
+           <<",\"shapeTracks\":"<<shape.tracks
            <<",\"shapeBetterTracks\":"<<shape.better<<",\"shapeSplit\":"<<shape.split<<",\"shapeBefore\":"<<shape.before
            <<",\"shapeAfter\":"<<shape.after<<",\"shapeFitBefore\":"<<shape.fitBefore<<",\"shapeFitAfter\":"<<shape.fitAfter
            <<",\"shapeJunctionChecks\":"<<shape.junctionChecks<<",\"shapeJunctionBefore\":"<<shape.junctionBefore<<",\"shapeJunctionAfter\":"<<shape.junctionAfter
            <<",\"shapeActualDyA\":"<<(shape.accepted?shape.warp.da[1]:float(da.y)/scale)
            <<",\"shapeActualDyB\":"<<(shape.accepted?shape.warp.db[1]:float(db.y)/scale)
+           <<",\"shapeCommonY\":"<<shape.warp.commonY<<",\"shapeCommonTilt\":"<<shape.warp.commonTilt
+           <<",\"shapeCommonLeft\":"<<shape.warp.commonLeft<<",\"shapeCommonRight\":"<<shape.warp.commonRight
+           <<",\"shapeCommonStart\":"<<shape.warp.commonStart<<",\"shapeCommonEnd\":"<<shape.warp.commonEnd
            <<",\"shapeFadeA\":"<<(shape.accepted?shape.warp.widthA:42.f)<<",\"shapeFadeB\":"<<(shape.accepted?shape.warp.widthB:42.f)
            <<",\"directBefore\":"<<fit.before<<",\"directAfter\":"<<fit.after<<",\"directHoldout\":"<<fit.samples
            <<",\"anchorBeforeA\":"<<fa.before<<",\"anchorAfterA\":"<<fa.after
