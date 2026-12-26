@@ -481,10 +481,11 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 }
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
-struct Result {Mat image,mask;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+struct Result {Mat image,mask,ownership;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew=true){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
+    result.ownership=Mat::zeros(height,width,CV_16U);
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
     Rays rays(width,height);
     report("OpenCV: matching brightness and colour across overlapping original photographs");
@@ -538,7 +539,12 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     // REW runs after the legacy line/column geometry modifiers so they cannot
     // overwrite its field before seam planning and final source sampling.
     if(useRew)applyRew(result.local,frames,report);
-    const auto seams=planSeams(frames,result.local,result.gains,report);result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
+    auto seams=planSeams(frames,result.local,result.gains,report);
+    // Re-check the actual boundaries using fully REW-corrected sources.
+    // The accepted residuals change geometry, so re-plan ownership once.
+    if(useRew&&refineRemainingSeams(frames,result.local,seams.labels,report))
+        seams=planSeams(frames,result.local,result.gains,report);
+    result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // Retain the complete Build 221 geometry, even if subject detection
     // or the optional model is unavailable.
     try{result.subjects=planSubjects(subjectModel,frames,result.local,result.gains,seams.labels,report);}
@@ -614,7 +620,10 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // full resolution; otherwise retain the valid best source.
                     int preferred=seams.labels.at<short>(std::min(seams.labels.rows-1,y*seams.labels.rows/height),std::min(seams.labels.cols-1,x*seams.labels.cols/width));
                     if(preferred>=0&&a.index>=0&&preferred!=a.index){
-                        for(const auto& p:candidates)if(p.index==preferred&&a.score-p.score<=.28f){b=a;a=p;break;}
+                        // The planner has already evaluated source-centre
+                        // loss and structural agreement. Do not silently
+                        // substitute a new seam just for a score fluctuation.
+                        for(const auto& p:candidates)if(p.index==preferred){b=a;a=p;break;}
                     }
                     // Ground placement can leave a hole despite true camera
                     // coverage. Never render the floor pole twice with conflicting
@@ -669,6 +678,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     if(!sourceClipped&&peak(unprotected)>=254.5f)++h.predictedClipped;
                     if(peak(c)<peak(unprotected)-.05f)++h.protectedPixels;
                     ++selected[a.index];mask[x]=255;
+                    result.ownership.ptr<ushort>(y)[x]=ushort(a.index+1);
                     const float band=ray[1]>.30f?.008f:.015f;
                     const bool blocked=contaminated(a);
                     if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[y];

@@ -1810,6 +1810,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"fittedFrames\":"<<localDiagnostics.rewFitted
              <<",\"meanMeasuredResidualBefore\":"<<localDiagnostics.rewErrorBefore
              <<",\"meanMeasuredResidualAfter\":"<<localDiagnostics.rewErrorAfter<<"}"
+             <<",\"seamResidual\":"<<localDiagnostics.seamResidualDiagnostics
              <<",\"verifiedEdgeNormalMeasurements\":"<<localDiagnostics.edgeMeasurements.size()
              <<",\"coherentForegroundBands\":"<<localDiagnostics.bands.size()
              <<",\"compositionStripRows\":64,\"compositionThreads\":"<<cv::getNumThreads()
@@ -1904,6 +1905,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         };
         saveProjection("oriented");
         auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true);
+        cv::imwrite(diagnosticRoot+"/actual-render-ownership.png",composed.ownership);
+        composed.ownership.release();
         upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
         if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}

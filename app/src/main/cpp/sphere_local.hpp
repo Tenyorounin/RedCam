@@ -32,7 +32,8 @@ struct EdgeBand {
     }
 };
 struct LocalAlignment {
-    std::vector<Mat> field;
+    std::vector<Mat> field, seamResidual;
+    std::string seamResidualDiagnostics="{}";
     std::vector<int> accepted;
     std::vector<LocalPair> pairs;
     std::vector<LocalMatch> measurements,edgeMeasurements;
@@ -42,9 +43,9 @@ struct LocalAlignment {
     int rewCorners=0,rewEdges=0,rewFitted=0;
     std::vector<uchar> rewApplied;
     double rewErrorBefore=0,rewErrorAfter=0;
-    Vec2f baseOffset(int id,float x,float y) const {
-        if(id<0||id>=static_cast<int>(field.size())||field[id].empty())return Vec2f(0,0);
-        const auto& m=field[id];
+    static Vec2f sampleField(const std::vector<Mat>& maps,int id,float x,float y) {
+        if(id<0||id>=static_cast<int>(maps.size())||maps[id].empty())return Vec2f(0,0);
+        const auto& m=maps[id];
         float gx=x/localStep,gy=std::max(0.f,std::min(float(m.rows-1),y/localStep));
         int ix=static_cast<int>(std::floor(gx)),iy=static_cast<int>(gy);
         float fx=gx-ix,fy=gy-iy;
@@ -52,6 +53,8 @@ struct LocalAlignment {
         return (m.at<Vec2f>(iy,ix)*(1-fx)+m.at<Vec2f>(iy,jx)*fx)*(1-fy)
              +(m.at<Vec2f>(jy,ix)*(1-fx)+m.at<Vec2f>(jy,jx)*fx)*fy;
     }
+    Vec2f baseOffset(int id,float x,float y) const {return sampleField(field,id,x,y);}
+    Vec2f residualOffset(int id,float x,float y) const {return sampleField(seamResidual,id,x,y);}
     Vec2f offset(int id,float x,float y) const {
         float dy=0.f;
         for(const auto& band:bands)dy+=band.shift(id,x,y);
@@ -62,7 +65,7 @@ inline Vec3f localRay(float x,float y){
     float yaw=(x+.5f)*(2.f*CV_PI/localW)-CV_PI,v=(y+.5f)*(CV_PI/localH);
     float s=std::sin(v);return Vec3f(std::sin(yaw)*s,-std::cos(v),std::cos(yaw)*s);
 }
-inline bool projectLocal(const Frame& f,int id,const LocalAlignment& local,const Vec3f& ray,
+inline bool projectLocalBase(const Frame& f,int id,const LocalAlignment& local,const Vec3f& ray,
                           float u,float v,float& x,float& y,float& score){
     if(!project(f,ray,x,y,score))return false;
     // Avoid a second local floor warp where the joint plane is active,
@@ -79,10 +82,21 @@ inline bool projectLocal(const Frame& f,int id,const LocalAlignment& local,const
     }
     if(std::abs(d[0])+std::abs(d[1])>.03f){
         float px,py,ps;
-        if(project(f,localRay(u+d[0],v+d[1]),px,py,ps)){x=px;y=py;score=ps;}
+        // Never silently switch to the unwarped image when the corrected
+        // ray leaves the source. That creates a second, unplanned seam.
+        if(!project(f,localRay(u+d[0],v+d[1]),px,py,ps))return false;
+        x=px;y=py;score=ps;
     }
-    // Never sacrifice genuine base coverage to a local correction.
     return true;
+}
+inline bool projectLocal(const Frame& f,int id,const LocalAlignment& local,const Vec3f& ray,
+                          float u,float v,float& x,float& y,float& score){
+    // Compose the residual in output coordinates with the already solved
+    // REW/plane map: do not replace it or add a second image resampling.
+    const Vec2f d=local.residualOffset(id,u,v);
+    if(std::abs(d[0])+std::abs(d[1])>.03f)
+        return projectLocalBase(f,id,local,localRay(u+d[0],v+d[1]),u+d[0],v+d[1],x,y,score);
+    return projectLocalBase(f,id,local,ray,u,v,x,y,score);
 }
 struct ProjectedPatch {
     Rect roi;
@@ -120,8 +134,8 @@ static ProjectedPatch projectedPatch(const Frame& frame,const LocalAlignment* lo
     }
     return out;
 }
-static bool patchMatch(const ProjectedPatch& a,const ProjectedPatch& b,Point p,Point& q,float& quality){
-    constexpr int r=6,s=18;
+static bool patchMatch(const ProjectedPatch& a,const ProjectedPatch& b,Point p,Point& q,float& quality,int s=18){
+    constexpr int r=6;
     if(!a.patch(p.x,p.y)||a.high.empty()||b.high.empty())return false;
     Rect ta(p.x-r-a.roi.x,p.y-r-a.roi.y,2*r+1,2*r+1);
     if((ta&Rect(0,0,a.high.cols,a.high.rows))!=ta)return false;
@@ -529,7 +543,7 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
     // once. Independent cell updates cannot move a seam across several
     // pavers to a less visible path. This bounded DP never warps a source:
     // it chooses which already projected, genuinely covered pixel to use.
-    constexpr int radius=12,choices=2*radius+1;
+    constexpr int radius=24,choices=2*radius+1;
     const float inf=1e8f;
     auto wrap=[&](int x){return (x%w+w)%w;};
     auto candidate=[&](int x,int y,short id){return find(cells[y*w+wrap(x)],id);};
@@ -538,6 +552,7 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
     auto solvePath=[&](const std::vector<Point>& run,short left,short right){
         if(run.size()<10)return;
         auto cost=[&](int row,int base,int off){
+            if(row<h*45/100&&std::abs(off)>12)return inf;
             int cut=base+off;
             const auto* a=candidate(cut,row,left);const auto* b=candidate(cut,row,right);
             const auto* c=candidate(cut+1,row,left);const auto* d=candidate(cut+1,row,right);
@@ -600,20 +615,27 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
         }
         if(changed){plan.groundPathMoved+=changed;++plan.groundPaths;plan.groundCostBefore+=baseline;plan.groundCostAfter+=optimum;}
     };
-    for(int ia=0;ia<int(frames.size());++ia)for(int ib=0;ib<int(frames.size());++ib){
-        const auto& a=frames[ia];const auto& b=frames[ib];
-        const bool ground=a.ground&&b.ground&&a.target>=1&&a.target<=8&&b.target>=1&&b.target<=8;
-        const bool middle=a.target>=9&&a.target<=18&&b.target>=9&&b.target<=18;
-        const bool upper=a.target>=19&&a.target<=26&&b.target>=19&&b.target<=26;
-        if(!(ground||middle||upper))continue;
-        const int ringSize=ground||upper?8:10;
-        const int separation=std::abs(a.target-b.target);
-        if(separation!=1&&separation!=ringSize-1)continue;
+    // Enumerate actual directed boundaries instead of assuming that an
+    // owner to the left always has a smaller target index or is in the
+    // same capture ring. Mixed middle/lower and reverse seams are common.
+    std::set<std::pair<int,int>> directed;
+    for(int y=10;y<h-10;++y)for(int x=0;x<w;++x){
+        int a=plan.labels.at<short>(y,x),b=plan.labels.at<short>(y,wrap(x+1));
+        if(a>=0&&b>=0&&a!=b)directed.emplace(a,b);
+    }
+    for(auto pair:directed){
+        const int ia=pair.first,ib=pair.second;
         std::vector<Point> run;
         auto flush=[&](){solvePath(run,short(ia),short(ib));run.clear();};
-        const int start=ground?int(h*.57f):upper?int(h*.10f):int(h*.36f);
-        const int end=ground?h-10:upper?int(h*.46f):int(h*.75f);
-        for(int y=start;y<end;++y){
+        for(int y=10;y<h-10;++y){
+            if(y<h*45/100){
+                int a=frames[ia].target,b=frames[ib].target;
+                bool upper=a>=19&&a<=26&&b>=19&&b<=26&&
+                    (std::abs(a-b)==1||std::abs(a-b)==7)&&y>=int(h*.10f);
+                bool middle=a>=9&&a<=18&&b>=9&&b<=18&&
+                    (std::abs(a-b)==1||std::abs(a-b)==9)&&y>=int(h*.36f);
+                if(!(upper||middle)){flush();continue;}
+            }
             int cut=-1,count=0;
             for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)==ia&&plan.labels.at<short>(y,wrap(x+1))==ib){cut=x;++count;}
             if(count!=1){flush();continue;}
@@ -624,4 +646,156 @@ static SeamPlan planSeams(const std::vector<Frame>& frames,const LocalAlignment&
     if(plan.groundPaths)report("OpenCV: optimized "+std::to_string(plan.groundPaths)+" continuous structural seam paths");
     for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(plan.labels.at<short>(y,x)!=cells[y*w+x].v[0].id)++plan.moved;
     return plan;
+}
+
+// The camera graph can connect an image indirectly through another ring
+// even when its immediate neighbor has no reliable match. Re-measure the
+// remaining *actual* boundaries after REW, rather than fitting those pairs
+// on raw images again. Use coherent local translations only if independent
+// texture windows verify the result.
+static bool refineRemainingSeams(const std::vector<Frame>& frames,LocalAlignment& local,
+        const Mat& owners,const std::function<void(const std::string&)>& report){
+    const int w=owners.cols,h=owners.rows,n=int(frames.size());
+    struct Region {int a,b;Point2f p;float priority=0;};
+    std::vector<Region> regions;
+    std::map<std::array<int,4>,std::pair<Point2f,int>> bins;
+    // Include every actual seam orientation in the lower middle and ground
+    // bands; no restriction to nominal adjacent targets.
+    for(int y=h*45/100;y<h*89/100;++y)for(int x=0;x<w;++x){
+        int a=owners.at<short>(y,x);if(a<0)continue;
+        for(Point q:{Point((x+1)%w,y),Point(x,y+1)}){
+            int b=owners.at<short>(q);if(b<0||a==b)continue;
+            int i=std::min(a,b),j=std::max(a,b);
+            Point2f p((x+.5f)*localW/w-.5f,(y+.5f)*localH/h-.5f);
+            auto& bin=bins[{i,j,int(p.x/60),int(p.y/60)}];
+            bin.first+=p;++bin.second;
+        }
+    }
+    std::vector<ProjectedPatch> patches(n);
+    std::vector<char> needed(n,0);
+    for(const auto& e:bins)if(e.second.second>=3){needed[e.first[0]]=needed[e.first[1]]=1;}
+    report("REW: checking actual post-alignment source boundaries");
+    for(int i=0;i<n;++i)if(needed[i])patches[i]=projectedPatch(frames[i],&local,i);
+    auto wrap=[](float x){while(x<0)x+=localW;while(x>=localW)x-=localW;return x;};
+    auto distance=[&](Point2f a,Point2f b){float dx=std::abs(a.x-b.x);dx=std::min(dx,localW-dx);return std::hypot(dx,a.y-b.y);};
+    // Texture window correlation, with only common valid source samples.
+    auto corr=[&](int a,int b,Point2f p,Point2f da,Point2f db){
+        BandCorrelation c;
+        for(int y=-6;y<=6;y+=2)for(int x=-6;x<=6;x+=2){
+            float va,vb;
+            if(!highSample(patches[a],wrap(p.x+x+da.x),p.y+y+da.y,va)||
+               !highSample(patches[b],wrap(p.x+x+db.x),p.y+y+db.y,vb))continue;
+            c.add(va,vb);
+        }
+        return c.correlation();
+    };
+    for(const auto& e:bins){
+        if(e.second.second<3)continue;
+        Region r{e.first[0],e.first[1],e.second.first*(1.f/e.second.second)};
+        double sum=0;int count=0;
+        for(int y=-24;y<=24;y+=12)for(int x:{-12,0,12}){
+            auto c=corr(r.a,r.b,r.p+Point2f(float(x),float(y)),{0,0},{0,0});
+            if(c>-1){sum+=c;++count;}
+        }
+        // Insufficient common texture is not evidence of alignment.
+        if(count<3||sum/count>.62)continue;
+        r.priority=float(1.-sum/count)+.007f*std::min(40,e.second.second);
+        regions.push_back(r);
+    }
+    std::sort(regions.begin(),regions.end(),[](const auto& a,const auto& b){return a.priority>b.priority;});
+    if(regions.size()>112)regions.resize(112);
+    struct Trial {Region r;Point2f shift;float split=0.5f;int tracks=0,windows=0;double before=0,after=0,merit=0;};
+    std::vector<Trial> trials;
+    int checked=0,coherent=0;
+    // The larger search is justified only at unresolved, textured seams,
+    // bounded to 32 px on the 1536x768 registration sphere.
+    for(const auto& r:regions){
+        ++checked;
+        if(checked%16==0)report("REW: checking residual seam "+std::to_string(checked)+"/"+std::to_string(regions.size()));
+        const auto& a=patches[r.a];const auto& b=patches[r.b];
+        struct Match {Point2f p,d;};
+        std::vector<Match> matches;
+        for(int oy=-30;oy<=30;oy+=15)for(int ox=-30;ox<=30;ox+=15){
+            Point p(cvRound(wrap(r.p.x+ox))%localW+localPad,cvRound(r.p.y+oy)),q,back;float fwd,rev;
+            if(!patchMatch(a,b,p,q,fwd,32)||!patchMatch(b,a,q,back,rev,32)||
+               norm(back-p)>1.5||std::min(fwd,rev)<.76f)continue;
+            Point2f d(float(q.x-p.x),float(q.y-p.y));
+            if(norm(d)>32.)continue;
+            matches.push_back({Point2f(float(ox),float(oy)),d});
+        }
+        if(matches.size()<5)continue;
+        std::vector<Match> best;
+        for(const auto& m:matches){
+            std::vector<Match> group;
+            for(const auto& k:matches)if(norm(m.d-k.d)<=3.5)group.push_back(k);
+            if(group.size()>best.size())best=std::move(group);
+        }
+        // Distinct patches in both spatial dimensions are required; a
+        // repeated grout stripe or a single moving person is not enough.
+        if(best.size()<5||best.size()*2<matches.size())continue;
+        float minX=1000,maxX=-1000,minY=1000,maxY=-1000;Point2f d(0,0);
+        for(const auto& m:best){minX=std::min(minX,m.p.x);maxX=std::max(maxX,m.p.x);
+            minY=std::min(minY,m.p.y);maxY=std::max(maxY,m.p.y);d+=m.d;}
+        d*=1.f/best.size();
+        if(maxX-minX<25||maxY-minY<25||norm(d)<2.5f)continue;
+        ++coherent;
+        // Anchor the established ground plane where it has genuine
+        // support; otherwise split the correction symmetrically.
+        const auto ray=localRay(r.p.x,r.p.y);
+        float wa=jointWeight(frames[r.a],ray),wb=jointWeight(frames[r.b],ray);
+        float split=.5f;
+        if(norm(d)<=20.){
+            if(wa>.5f&&wb<.1f)split=0.f;
+            if(wb>.5f&&wa<.1f)split=1.f;
+        }
+        double before=0,after=0;int nw=0,better=0,worse=0;
+        // Hold-out patch centers offset from the measurement lattice.
+        // Validate the same pair on both sides of the actual boundary.
+        for(int oy=-24;oy<=24;oy+=12)for(int ox=-24;ox<=24;ox+=12){
+            Point2f p=r.p+Point2f(float(ox+5),float(oy+5));
+            double c0=corr(r.a,r.b,p,{0,0},{0,0});
+            double c1=corr(r.a,r.b,p,d*(-split),d*(1.f-split));
+            if(c0<-1||c1<-1)continue;
+            before+=c0;after+=c1;++nw;
+            if(c1-c0>.12&&c1>.43)++better;
+            if(c0>.50&&c1<c0-.15)++worse;
+        }
+        if(nw<6||better<4||worse>nw/8||after/nw<.40||(after-before)/nw<.16)continue;
+        trials.push_back({r,d,split,int(best.size()),nw,before/nw,after/nw,(after-before)/nw});
+    }
+    std::sort(trials.begin(),trials.end(),[](const auto& a,const auto& b){return a.merit>b.merit;});
+    local.seamResidual.resize(n);
+    constexpr int gw=localW/localStep,gh=localH/localStep+1;
+    std::vector<Trial> accepted;
+    std::ostringstream log;
+    log<<"{\"testedRegions\":"<<checked<<",\"coherentRegions\":"<<coherent<<",\"validatedRegions\":"<<trials.size()<<",\"applied\":[";
+    for(const auto& t:trials){
+        bool conflicts=false;
+        for(const auto& q:accepted)if((t.r.a==q.r.a||t.r.a==q.r.b||t.r.b==q.r.a||t.r.b==q.r.b)&&distance(t.r.p,q.r.p)<156.f){
+            conflicts=true;break;
+        }
+        if(conflicts)continue;
+        for(int id:{t.r.a,t.r.b}){
+            Point2f shift=t.shift*(id==t.r.a?-t.split:1.f-t.split);
+            if(norm(shift)<.05)continue;
+            if(local.seamResidual[id].empty())local.seamResidual[id]=Mat::zeros(gh,gw,CV_32FC2);
+            auto& field=local.seamResidual[id];
+            // Wide, smooth taper so the translation cannot create another
+            // hard step or significantly shear neighboring structure.
+            for(int gy=0;gy<gh;++gy)for(int gx=0;gx<gw;++gx){
+                float r=distance(t.r.p,Point2f(float(gx*localStep),float(gy*localStep)));
+                float weight=smooth((77.f-r)/37.f);
+                field.at<Vec2f>(gy,gx)+=Vec2f(shift.x,shift.y)*weight;
+            }
+        }
+        if(!accepted.empty())log<<",";
+        log<<"{\"a\":"<<t.r.a<<",\"b\":"<<t.r.b<<",\"targetA\":"<<frames[t.r.a].target<<",\"targetB\":"<<frames[t.r.b].target
+           <<",\"x\":"<<t.r.p.x<<",\"y\":"<<t.r.p.y<<",\"dx\":"<<t.shift.x<<",\"dy\":"<<t.shift.y
+           <<",\"matches\":"<<t.tracks<<",\"holdoutWindows\":"<<t.windows<<",\"correlationBefore\":"<<t.before<<",\"correlationAfter\":"<<t.after<<"}";
+        accepted.push_back(t);
+    }
+    log<<"],\"appliedRegions\":"<<accepted.size()<<"}";
+    local.seamResidualDiagnostics=log.str();
+    report("REW: "+std::to_string(accepted.size())+" independently validated residual boundary repairs");
+    return !accepted.empty();
 }

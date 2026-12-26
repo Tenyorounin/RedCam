@@ -142,7 +142,7 @@ struct SubjectPixel {
     Point2f source;Vec3b color;
 };
 struct SubjectCell {
-    SubjectPixel p[4];uint32_t subjectMask=0;
+    SubjectPixel p[6];uint32_t subjectMask=0;
 };
 struct ProjectedSubject {
     int box=-1,visible=0,covered=0;
@@ -178,9 +178,9 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
         std::vector<SubjectBox> all=detector.detect(frames[i],i,Rect(0,0,im.cols,im.rows));++out.passes;
         // Distant people on the middle ring may occupy too few pixels in
         // the overview. Two overlapping central crops retain more detail.
-        if(frames[i].target>=9&&frames[i].target<=18&&im.cols>=500&&im.rows>=500){
+        if(frames[i].target>=1&&frames[i].target<=18&&im.cols>=500&&im.rows>=500){
             int side=std::min(im.cols,int(im.rows*.59f));
-            int y=std::max(0,std::min(im.rows-side,int(im.rows*.54f-side*.5f)));
+            int y=std::max(0,std::min(im.rows-side,int(im.rows*(frames[i].target<=8?.30f:.54f)-side*.5f)));
             for(int x:{0,im.cols-side}){
                 auto q=detector.detect(frames[i],i,Rect(x,y,side,side));++out.passes;
                 all.insert(all.end(),q.begin(),q.end());
@@ -211,12 +211,12 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
                     const auto& box=out.boxes[k].box;
                     if(box.contains(v)){cell.subjectMask|=uint32_t(1)<<i;break;}
                 }
-                if(s<=cell.p[3].score)continue;
+                if(s<=cell.p[5].score)continue;
                 Vec3f c=color(frames[i],{i,sx,sy,s}).mul(gains[i]);
                 SubjectPixel p;p.id=short(i);p.score=s;p.source=v;
                 p.color=Vec3b(saturate_cast<uchar>(c[0]),saturate_cast<uchar>(c[1]),saturate_cast<uchar>(c[2]));
-                for(int k=0;k<4;++k)if(s>cell.p[k].score){
-                    for(int t=3;t>k;--t)cell.p[t]=cell.p[t-1];cell.p[k]=p;break;
+                for(int k=0;k<6;++k)if(s>cell.p[k].score){
+                    for(int t=5;t>k;--t)cell.p[t]=cell.p[t-1];cell.p[k]=p;break;
                 }
             }
         }
@@ -514,4 +514,3 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
     report("OpenCV: "+std::to_string(out.cleanRegions)+" background regions, "+std::to_string(out.keptRegions)+" complete-subject regions");
     return out;
 }
-
