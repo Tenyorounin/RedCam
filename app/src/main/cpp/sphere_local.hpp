@@ -31,6 +31,47 @@ struct EdgeBand {
         return vertical(v)*wx*(id==a?-split:1.f-split);
     }
 };
+// Analytic, strain-limited transition for a verified narrow ground seam.
+// The relative displacement remains fixed in its core. Only the common
+// position and the blend into the surrounding surface are optimized.
+static float narrowEase(float t){
+    t=clamp01(t);constexpr float e=.22f;
+    auto ramp=[](float x){constexpr float a=.22f;return .5f*(x-a/float(CV_PI)*std::sin(float(CV_PI)*x/a))/(1.f-a);};
+    if(t<e)return ramp(t);
+    if(t>1.f-e)return 1.f-ramp(1.f-t);
+    return (t-.5f*e)/(1.f-e);
+}
+struct NarrowWarp {
+    int a=-1,b=-1;
+    float x=0,top=0,bottom=0,widthA=42,widthB=42;
+    Vec2f da=Vec2f(0,0),db=Vec2f(0,0);
+    bool legacy=false;
+    Vec2f direct(int id,float u,float v) const {
+        if(id!=a&&id!=b)return Vec2f(0,0);
+        float dx=u-x;while(dx>localW/2)dx-=localW;while(dx<-localW/2)dx+=localW;
+        float width=id==a?widthA:widthB;
+        // Fast rejection outside the compact support, including the
+        // periodic longitude. The rest of the sphere is untouched.
+        float start=std::max(localH*.50f,top-30.f);
+        if(std::abs(dx)>=30.f+width||v<=start||v>=bottom+42.f)return Vec2f(0,0);
+        auto ease=[&](float t){return legacy?smooth(t):narrowEase(t);};
+        float wx=ease((30.f+width-std::abs(dx))/width);
+        float wy=ease((v-start)/std::max(8.f,top-start))*ease((bottom+42.f-v)/42.f);
+        return (id==a?da:db)*(wx*wy);
+    }
+    Vec2f shift(int id,float u,float v)const{
+        if(id!=a&&id!=b)return Vec2f(0,0);
+        if(!legacy)return direct(id,u,v);
+        // Reproduce Build 286's bilinear residual grid for the baseline
+        // of the shape test. The candidate uses a continuous analytic map.
+        float gx=u/localStep,gy=v/localStep;
+        int ix=int(std::floor(gx)),iy=int(std::floor(gy));
+        float fx=gx-ix,fy=gy-iy;
+        float x0=float(ix*localStep),y0=float(iy*localStep);
+        return (direct(id,x0,y0)*(1-fx)+direct(id,x0+localStep,y0)*fx)*(1-fy)
+             +(direct(id,x0,y0+localStep)*(1-fx)+direct(id,x0+localStep,y0+localStep)*fx)*fy;
+    }
+};
 struct LocalAlignment {
     std::vector<Mat> field, seamResidual;
     std::string seamResidualDiagnostics="{}",narrowSeamDiagnostics="{}";
@@ -39,6 +80,7 @@ struct LocalAlignment {
     std::vector<LocalMatch> measurements,edgeMeasurements;
     std::vector<LocalPair> edgePairs;
     std::vector<EdgeBand> bands;
+    std::vector<NarrowWarp> narrowWarps;
     int count=0;
     int rewCorners=0,rewEdges=0,rewFitted=0;
     std::vector<uchar> rewApplied;
@@ -54,7 +96,11 @@ struct LocalAlignment {
              +(m.at<Vec2f>(jy,ix)*(1-fx)+m.at<Vec2f>(jy,jx)*fx)*fy;
     }
     Vec2f baseOffset(int id,float x,float y) const {return sampleField(field,id,x,y);}
-    Vec2f residualOffset(int id,float x,float y) const {return sampleField(seamResidual,id,x,y);}
+    Vec2f residualOffset(int id,float x,float y) const {
+        Vec2f d=sampleField(seamResidual,id,x,y);
+        for(const auto& warp:narrowWarps)d+=warp.shift(id,x,y);
+        return d;
+    }
     Vec2f offset(int id,float x,float y) const {
         float dy=0.f;
         for(const auto& band:bands)dy+=band.shift(id,x,y);
@@ -806,26 +852,37 @@ static bool refineRemainingSeams(const std::vector<Frame>& frames,LocalAlignment
 // samples in a small, oversampled strip, without eroding the longitude
 // coverage away. No source pixels are invented or stretched at the border.
 struct NarrowStrip {
-    Mat gradient,valid;
+    Mat gradient,valid,chroma1,chroma2;
 };
 static NarrowStrip narrowStrip(const Frame& frame,int id,const LocalAlignment& local,
-        float left,float top,int width,int height,int scale){
-    Mat gray(height,width,CV_32F,Scalar(0)),mask(height,width,CV_8U,Scalar(0));
+        float left,float top,int width,int height,int scale,bool colorEdges=false){
+    Mat gray(height,width,CV_32F,Scalar(0)),mask(height,width,CV_8U,Scalar(0)),chroma1,chroma2;
+    if(colorEdges){chroma1=Mat::zeros(height,width,CV_32F);chroma2=Mat::zeros(height,width,CV_32F);}
     parallel_for_(Range(0,height),[&](const Range& rows){
         for(int y=rows.start;y<rows.end;++y)for(int x=0;x<width;++x){
             float u=left+float(x)/scale,v=top+float(y)/scale,sx,sy,score;
             if(projectLocal(frame,id,local,localRay(u,v),u,v,sx,sy,score)){
-                gray.at<float>(y,x)=luminance(color(frame,{id,sx,sy,score}));
+                auto rgb=color(frame,{id,sx,sy,score});
+                gray.at<float>(y,x)=luminance(rgb);
+                if(colorEdges){
+                    chroma1.at<float>(y,x)=rgb[2]-rgb[0];
+                    chroma2.at<float>(y,x)=rgb[1]-.5f*(rgb[0]+rgb[2]);
+                }
                 mask.at<uchar>(y,x)=255;
             }
         }
     });
     NarrowStrip out;out.gradient=Mat::zeros(height,width,CV_32F);out.valid=Mat::zeros(height,width,CV_8U);
+    if(colorEdges){out.chroma1=Mat::zeros(height,width,CV_32F);out.chroma2=Mat::zeros(height,width,CV_32F);}
     // The vertically oriented derivative sees horizontal grout/step edges
     // with only one valid column, and never sees invalid black borders.
     for(int y=2;y<height-2;++y)for(int x=0;x<width;++x){
         if(mask.at<uchar>(y-2,x)&&mask.at<uchar>(y,x)&&mask.at<uchar>(y+2,x)){
             out.gradient.at<float>(y,x)=gray.at<float>(y+2,x)-gray.at<float>(y-2,x);
+            if(colorEdges){
+                out.chroma1.at<float>(y,x)=chroma1.at<float>(y+2,x)-chroma1.at<float>(y-2,x);
+                out.chroma2.at<float>(y,x)=chroma2.at<float>(y+2,x)-chroma2.at<float>(y-2,x);
+            }
             out.valid.at<uchar>(y,x)=255;
         }
     }
@@ -981,6 +1038,226 @@ static NarrowFit fitLineContinuation(const NarrowStrip& a,const NarrowStrip& b,
     chosenSlope=c.slope;
     return best;
 }
+// A straight physical edge projects to a great circle on the sphere.
+// Detect long, signed luminance/chroma edges on both sides of the
+// underconstrained seam, including the color edges of bands of pavers.
+// The outer portions of these same edges are the fixed geometry anchors.
+struct NarrowLine {
+    int channel=0,sign=0;
+    float y=0,slope=0,strength=0;
+    std::vector<Point2f> points; // longitude offset and chart y
+};
+static float narrowLineY(float y,float slope,float dx){
+    const float a=std::tan((y+.5f)*float(CV_PI)/localH-float(CV_PI)/2.f);
+    const float v=dx*2.f*float(CV_PI)/localW;
+    return (std::atan(a*std::cos(v)+slope*(1.f+a*a)*std::sin(v))+float(CV_PI)/2.f)*localH/float(CV_PI)-.5f;
+}
+static std::vector<NarrowLine> traceNarrowLines(const NarrowStrip& strip,int side,float center,
+        float left,float top,float y0,float y1,int scale){
+    std::vector<NarrowLine> found;
+    const Mat* bands[]={&strip.gradient,&strip.chroma1,&strip.chroma2};
+    for(int k=0;k<3;++k){
+        if(bands[k]->empty())continue;
+        for(float y=y0+1;y<y1-1;y+=1.f)for(int sk=-13;sk<=13;++sk){
+            float slope=.05f*sk;
+            for(int sign:{-1,1}){
+                NarrowLine line;line.channel=k;line.sign=sign;line.y=y;line.slope=slope;
+                int samples=0,near=0,far=0;float merit=0;
+                for(float d=10.f;d<94.f;d+=2.5f){
+                    float dx=side*d;
+                    int x=cvRound((center+dx-left)*scale);
+                    int yy=cvRound((narrowLineY(y,slope,dx)-top)*scale);
+                    ++samples;
+                    if(x<0||x>=strip.valid.cols||yy<scale+2||yy>=strip.valid.rows-scale-2)continue;
+                    float best=0;int by=yy;
+                    // Track a thin, consistently signed edge around the
+                    // physical great-circle hypothesis, not repeated tiles.
+                    for(int t=-scale;t<=scale;++t)if(strip.valid.at<uchar>(yy+t,x)){
+                        float v=sign*bands[k]->at<float>(yy+t,x);
+                        if(v>best){best=v;by=yy+t;}
+                    }
+                    merit+=std::min(35.f,best);
+                    if(best<=5)continue;
+                    line.points.emplace_back(dx,top+float(by)/scale);
+                    if(d<40)++near;
+                    if(d>=65)++far;
+                }
+                if(line.points.size()<.65f*samples||near<7||far<7||merit/samples<7)continue;
+                line.strength=merit/samples;found.push_back(std::move(line));
+            }
+        }
+    }
+    std::sort(found.begin(),found.end(),[](const auto& a,const auto& b){return a.strength>b.strength;});
+    std::vector<NarrowLine> keep;
+    for(auto& p:found){
+        bool same=false;
+        for(const auto& q:keep)if(p.channel==q.channel&&p.sign==q.sign&&std::abs(p.y-q.y)<3&&std::abs(p.slope-q.slope)<.12f){same=true;break;}
+        if(same)continue;
+        keep.push_back(std::move(p));if(keep.size()>=30)break;
+    }
+    return keep;
+}
+struct NarrowShapeLine {
+    std::vector<Point2f> a,b;
+    double planeA=0,planeB=0;
+};
+static bool anchorNarrowShapeLine(NarrowShapeLine& line){
+    double ss=0,cc=0,sc=0,sz=0,cz=0;int na=0,nb=0;
+    for(const auto* points:{&line.a,&line.b})for(auto p:*points){
+        if(std::abs(p.x)<65)continue;
+        double x=p.x*2.*CV_PI/localW,s=std::sin(x),c=std::cos(x),z=std::tan((p.y+.5)*CV_PI/localH-CV_PI/2);
+        ss+=s*s;cc+=c*c;sc+=s*c;sz+=s*z;cz+=c*z;
+        if(p.x<0)++na;else ++nb;
+    }
+    const double det=ss*cc-sc*sc;
+    if(na<5||nb<5||det<1e-9)return false;
+    line.planeA=(sz*cc-cz*sc)/det;line.planeB=(cz*ss-sz*sc)/det;
+    return true;
+}
+static double shapeLineError(const NarrowShapeLine& line,const NarrowWarp& warp,int partition){
+    double sum=0;int n=0;
+    for(const auto* points:{&line.a,&line.b})for(auto p:*points){
+        if(std::abs(p.x)>=65||int(std::floor(std::abs(p.x)/5))%2!=partition)continue;
+        const int id=p.x<0?warp.a:warp.b;
+        float x=warp.x+p.x,y=p.y;
+        // Invert the candidate output-to-source map. Nothing is resampled
+        // while testing: this just evaluates the measured line coordinates.
+        for(int i=0;i<5;++i)y=p.y-warp.shift(id,x,y)[1];
+        const double phi=p.x*2.*CV_PI/localW;
+        const double expected=(std::atan(line.planeA*std::sin(phi)+line.planeB*std::cos(phi))+CV_PI/2)*localH/CV_PI-.5;
+        sum+=std::min(8.,std::abs(y-expected));++n;
+    }
+    return n>=6?sum/n:999.;
+}
+struct NarrowShapeResult {
+    bool accepted=false;
+    int tracks=0,better=0,junctionChecks=0;
+    float split=.5f;
+    double before=0,after=0,fitBefore=0,fitAfter=0,junctionBefore=0,junctionAfter=0;
+    NarrowWarp warp;
+};
+static NarrowShapeResult optimizeNarrowShape(const std::vector<Frame>& frames,const LocalAlignment& local,
+        int a,int b,float cx,float y0,float y1,Point da,Point db,int scale){
+    NarrowShapeResult res;
+    const float relative=float(db.y-da.y)/scale;
+    if(std::abs(relative)<1.5f||da.x!=0||db.x!=0)return res;
+    const float left=cx-108,top=y0-48;
+    const int width=217*scale,height=(int(std::ceil(y1-y0))+97)*scale;
+    const auto pa=narrowStrip(frames[a],a,local,left,top,width,height,scale,true);
+    const auto pb=narrowStrip(frames[b],b,local,left,top,width,height,scale,true);
+    auto la=traceNarrowLines(pa,-1,cx,left,top,y0,y1,scale);
+    auto lb=traceNarrowLines(pb,1,cx,left,top,y0,y1,scale);
+    struct Pair{int a,b;float merit;};std::vector<Pair> pairs;
+    for(int i=0;i<int(la.size());++i)for(int j=0;j<int(lb.size());++j){
+        const auto& p=la[i];const auto& q=lb[j];
+        if(p.channel!=q.channel||p.sign!=q.sign||std::abs(q.y-p.y-relative)>2.2f||std::abs(q.slope-p.slope)>.18f)continue;
+        pairs.push_back({i,j,std::min(p.strength,q.strength)-.7f*std::abs(q.y-p.y-relative)-4.f*std::abs(q.slope-p.slope)});
+    }
+    std::sort(pairs.begin(),pairs.end(),[](const auto& p,const auto& q){return p.merit>q.merit;});
+    std::set<int> ua,ub;std::vector<NarrowShapeLine> lines;std::vector< std::pair<float,float> > used;
+    for(auto p:pairs){
+        if(ua.count(p.a)||ub.count(p.b))continue;
+        const auto& r=la[p.a];const auto& s=lb[p.b];
+        bool duplicate=false;for(auto q:used)if(std::abs(r.y-q.first)<3&&std::abs(r.slope-q.second)<.15f){duplicate=true;break;}
+        if(duplicate)continue;
+        NarrowShapeLine line{r.points,s.points};
+        if(!anchorNarrowShapeLine(line))continue;
+        ua.insert(p.a);ub.insert(p.b);used.emplace_back(r.y,r.slope);lines.push_back(std::move(line));
+        if(lines.size()>=12)break;
+    }
+    res.tracks=int(lines.size());
+    if(lines.size()<3)return res;
+    NarrowWarp baseline;baseline.a=a;baseline.b=b;baseline.x=cx;baseline.top=y0;baseline.bottom=y1;
+    baseline.da=Vec2f(0,float(da.y)/scale);baseline.db=Vec2f(0,float(db.y)/scale);baseline.legacy=true;
+    const float oldSplit=-baseline.da[1]/relative;
+    res.split=oldSplit;
+    auto score=[&](const NarrowWarp& w,int partition){
+        double total=0;for(const auto& line:lines)total+=shapeLineError(line,w,partition);
+        return total/lines.size();
+    };
+    res.fitBefore=score(baseline,0);res.before=score(baseline,1);
+    if(res.fitBefore>20||res.before>20)return res;
+    // Match or lower the original maximum horizontal strain. A more
+    // heavily moved image gets a wider fade, not a more abrupt bend.
+    const float maxShift=std::max(std::abs(baseline.da[1]),std::abs(baseline.db[1]));
+    const float strain=std::max(.025f,maxShift*1.5f/42.f);
+    const float upper=std::max(8.f,y0-std::max(localH*.50f,y0-30.f));
+    const float upperStrain=maxShift*1.5f/upper;
+    double best=res.fitBefore;NarrowWarp choice=baseline;
+    for(int j=4;j<=12;++j){
+        const float split=float(j)/16.f;
+        NarrowWarp w=baseline;w.legacy=false;
+        w.da[1]=-relative*split;w.db[1]=relative*(1.f-split);
+        w.widthA=std::max(36.f,std::abs(w.da[1])/(.78f*strain));
+        w.widthB=std::max(36.f,std::abs(w.db[1])/(.78f*strain));
+        if(w.widthA>64||w.widthB>64)continue;
+        if(std::max(std::abs(w.da[1]),std::abs(w.db[1]))/(.78f*upper)>upperStrain*1.12f)continue;
+        // Fit on alternating longitudinal blocks, with a mild preference
+        // for the already proven allocation when candidates are equivalent.
+        double value=score(w,0)+.035*std::abs(split-oldSplit);
+        if(value<best){best=value;choice=w;res.split=split;}
+    }
+    if(choice.legacy)return res;
+    res.fitAfter=score(choice,0);res.after=score(choice,1);
+    if(res.fitBefore-res.fitAfter<.035||res.before-res.after<std::max(.035,res.before*.04))return res;
+    int better=0,worse=0;
+    for(const auto& line:lines){
+        double p=shapeLineError(line,baseline,1),q=shapeLineError(line,choice,1);
+        if(q<p-.03)++better;
+        if(q>p+.32||q>p*1.35+.10)++worse;
+    }
+    res.better=better;
+    if(better<2||worse>int(lines.size())/5)return res;
+    // The lower ring may take ownership just below the narrow seam.
+    // Preserve any already verified agreement at that three-view junction.
+    // Use identical valid samples for the old and proposed projections.
+    for(int k=0;k<int(frames.size());++k){
+        if(frames[k].target<1||frames[k].target>8)continue;
+        int visible=0;for(float y=y1-3;y<=y1+30;y+=6)for(float dx:{-40.f,0.f,40.f}){
+            float x=cx+dx,sx,sy,s;
+            if(projectLocal(frames[k],k,local,localRay(x,y),x,y,sx,sy,s))++visible;
+        }
+        if(visible<5)continue;
+        auto ground=narrowStrip(frames[k],k,local,left,top,width,height,scale);
+        for(int id:{a,b}){
+            const auto& strip=id==a?pa:pb;BandCorrelation previous,current;
+            for(float y=y1-3;y<y1+33;y+=1.5f)for(float dx=8;dx<68;dx+=1.5f){
+                float x=cx+(id==a?-dx:dx);
+                auto old=baseline.shift(id,x,y),now=choice.shift(id,x,y);
+                int px=cvRound((x-left)*scale),py=cvRound((y-top)*scale);
+                int oy=cvRound((y+old[1]-top)*scale),ny=cvRound((y+now[1]-top)*scale);
+                if(px<0||px>=ground.valid.cols||py<0||py>=ground.valid.rows||oy<0||oy>=strip.valid.rows||ny<0||ny>=strip.valid.rows)continue;
+                if(!ground.valid.at<uchar>(py,px)||!strip.valid.at<uchar>(oy,px)||!strip.valid.at<uchar>(ny,px))continue;
+                float v=ground.gradient.at<float>(py,px);
+                previous.add(strip.gradient.at<float>(oy,px),v);
+                current.add(strip.gradient.at<float>(ny,px),v);
+            }
+            if(previous.n<80)continue;
+            double p=previous.correlation(),q=current.correlation();
+            if(p<-1.5||q<-1.5)continue;
+            ++res.junctionChecks;res.junctionBefore+=p;res.junctionAfter+=q;
+            if(p>.48&&q<p-.13)return res;
+        }
+    }
+    if(res.junctionChecks){res.junctionBefore/=res.junctionChecks;res.junctionAfter/=res.junctionChecks;}
+    // Coverage must remain intact. Test on actual source rays at the
+    // seam, and retain the previous geometry if this introduces holes.
+    for(float y=y0-8;y<=y1+42;y+=3)for(float dx=-75;dx<=75;dx+=3){
+        float x=cx+dx;bool old=false,now=false;
+        for(int id:{a,b}){
+            auto covered=[&](const NarrowWarp& w){auto d=w.shift(id,x,y);float sx,sy,s;
+                return projectLocal(frames[id],id,local,localRay(x+d[0],y+d[1]),x+d[0],y+d[1],sx,sy,s);};
+            old|=covered(baseline);now|=covered(choice);
+        }
+        if(old&&!now){
+            bool other=false;float sx,sy,s;
+            for(int id=0;id<int(frames.size());++id)if(id!=a&&id!=b&&projectLocal(frames[id],id,local,localRay(x,y),x,y,sx,sy,s)){other=true;break;}
+            if(!other)return res;
+        }
+    }
+    res.warp=choice;res.accepted=true;
+    return res;
+}
 static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& local,
         const Mat& owners,const std::function<void(const std::string&)>& report){
     const int w=owners.cols,h=owners.rows,n=int(frames.size()),scale=3;
@@ -1081,11 +1358,17 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
             if(line.valid){fit=line;da=line.a;db=line.b;lineContinuation=true;}
         }
         bool accept=fit.valid||anchor>=0;
+        NarrowShapeResult shape;
+        if(accept&&lineContinuation){
+            shape=optimizeNarrowShape(frames,local,r.a,r.b,cx,y0,y1,da,db,scale);
+        }
         // Require a smooth, spatially bounded correction. A constant
         // translation in the measured region cannot bend grout lines
         // within that region. The upper taper stays below the storefront.
         if(accept){
-            for(int id:{r.a,r.b}){
+            if(shape.accepted){
+                local.narrowWarps.push_back(shape.warp);
+            }else for(int id:{r.a,r.b}){
                 Point d=id==r.a?da:db;
                 if(norm(d)<.05)continue;
                 if(local.seamResidual[id].empty())local.seamResidual[id]=Mat::zeros(gh,gw,CV_32FC2);
@@ -1104,6 +1387,13 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
            <<",\"medianOverlap\":"<<common<<",\"lineContinuation\":"<<(lineContinuation?"true":"false")<<",\"lineSlope\":"<<lineSlope<<",\"applied\":"<<(accept?"true":"false")<<",\"anchor\":"<<anchor
            <<",\"dxA\":"<<float(da.x)/scale<<",\"dyA\":"<<float(da.y)/scale
            <<",\"dxB\":"<<float(db.x)/scale<<",\"dyB\":"<<float(db.y)/scale
+           <<",\"shapeApplied\":"<<(shape.accepted?"true":"false")<<",\"shapeTracks\":"<<shape.tracks
+           <<",\"shapeBetterTracks\":"<<shape.better<<",\"shapeSplit\":"<<shape.split<<",\"shapeBefore\":"<<shape.before
+           <<",\"shapeAfter\":"<<shape.after<<",\"shapeFitBefore\":"<<shape.fitBefore<<",\"shapeFitAfter\":"<<shape.fitAfter
+           <<",\"shapeJunctionChecks\":"<<shape.junctionChecks<<",\"shapeJunctionBefore\":"<<shape.junctionBefore<<",\"shapeJunctionAfter\":"<<shape.junctionAfter
+           <<",\"shapeActualDyA\":"<<(shape.accepted?shape.warp.da[1]:float(da.y)/scale)
+           <<",\"shapeActualDyB\":"<<(shape.accepted?shape.warp.db[1]:float(db.y)/scale)
+           <<",\"shapeFadeA\":"<<(shape.accepted?shape.warp.widthA:42.f)<<",\"shapeFadeB\":"<<(shape.accepted?shape.warp.widthB:42.f)
            <<",\"directBefore\":"<<fit.before<<",\"directAfter\":"<<fit.after<<",\"directHoldout\":"<<fit.samples
            <<",\"anchorBeforeA\":"<<fa.before<<",\"anchorAfterA\":"<<fa.after
            <<",\"anchorBeforeB\":"<<fb.before<<",\"anchorAfterB\":"<<fb.after<<"}";
