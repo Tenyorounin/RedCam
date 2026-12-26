@@ -895,6 +895,92 @@ static NarrowFit fitNarrowStrip(const NarrowStrip& a,const NarrowStrip& b,Rect w
     best.valid=bands>=2&&best.better>=2&&best.worse==0;
     return best;
 }
+// Match the *continuation* of grout/step profiles on opposite sides
+// of a seam. Unlike overlapping-patch registration, the two strips need
+// not contain any of the same pixels. Extrapolate directional derivatives
+// to a common longitude; separate inner/outer strips verify the offset.
+static NarrowFit fitLineContinuation(const NarrowStrip& a,const NarrowStrip& b,
+        Rect core,int scale,float& chosenSlope){
+    const int cx=core.x+core.width/2,top=core.y,length=core.height;
+    // A source boundary can wander by several chart pixels. The strips
+    // lie outside that thin boundary, on the respective owning sides.
+    auto profile=[&](const NarrowStrip& image,int side,int lo,int hi,float slope){
+        std::vector<float> v(length,std::numeric_limits<float>::quiet_NaN());
+        for(int y=0;y<length;++y){
+            float sum=0;int count=0;
+            for(int dx=lo*scale;dx<hi*scale;dx+=2){
+                int x=cx+side*dx,yy=top+y+cvRound(slope*side*dx);
+                if(x<0||x>=image.gradient.cols||yy<0||yy>=image.gradient.rows||!image.valid.at<uchar>(yy,x))continue;
+                sum+=image.gradient.at<float>(yy,x);++count;
+            }
+            if(count>=std::max(3,(hi-lo)*scale/4))v[y]=sum/count;
+        }
+        return v;
+    };
+    auto compare=[&](const std::vector<float>& u,const std::vector<float>& v,int dy){
+        BandCorrelation c;
+        for(int i=0;i<length;++i)if(i+dy>=0&&i+dy<length&&std::isfinite(u[i])&&std::isfinite(v[i+dy]))
+            c.add(u[i],v[i+dy]);
+        if(c.n<length*.45f)return -2.;
+        return c.correlation();
+    };
+    // Fit both longitudinal slope and relative vertical intercept on
+    // the inner strips. Score an entirely different outer strip later.
+    NarrowFit best;double merit=-1e9;
+    struct C{int shift;float slope;double fit;};
+    std::vector<C> candidates;
+    for(int k=-16;k<=16;++k){
+        float slope=.05f*k;
+        auto u=profile(a,-1,9,18,slope),v=profile(b,1,9,18,slope);
+        for(int d=-16*scale;d<=16*scale;++d){
+            if(std::abs(d)<2*scale)continue;
+            double score=compare(u,v,d)-.0015*std::abs(d)/scale;
+            candidates.push_back({d,slope,score});
+        }
+    }
+    std::sort(candidates.begin(),candidates.end(),[](const auto& x,const auto& y){return x.fit>y.fit;});
+    if(candidates.empty())return best;
+    // One line family can fit the inner strip but be a false extrapolation.
+    // Fit on two disjoint strips, then verify an untouched third strip.
+    // This also resolves the slope/intercept ambiguity of a short seam.
+    C c{0,0,-2};double selected=-1e9;
+    std::vector<C> compatible;
+    for(const auto& t:candidates){
+        if(t.fit<.48)break;
+        auto u=profile(a,-1,18,24,t.slope),v=profile(b,1,18,24,t.slope);
+        double base=compare(u,v,0),after=compare(u,v,t.shift);
+        if(base<-1.5||after<.30||after-base<.14)continue;
+        double combined=t.fit+after;
+        compatible.push_back({t.shift,t.slope,combined});
+        if(combined>selected){selected=combined;c=t;}
+    }
+    if(compatible.empty())return best;
+    double rival=-2;
+    for(const auto& q:compatible)if(std::abs(q.shift-c.shift)>5*scale)rival=std::max(rival,q.fit);
+    if(selected-rival<.035)return best;
+    auto u=profile(a,-1,24,30,c.slope),v=profile(b,1,24,30,c.slope);
+    double before=compare(u,v,0),after=compare(u,v,c.shift);
+    if(before<-1.5||after<.30||after-before<.14)return best;
+    // Require agreement in independent rows as well. The strongest line
+    // may dominate, but a contradictory second structure must reject it.
+    int good=0,bad=0;
+    for(int begin=0;begin<length;begin+=12*scale){
+        BandCorrelation pre,post;
+        for(int y=begin;y<std::min(length,begin+12*scale);++y){
+            if(y+c.shift<0||y+c.shift>=length||!std::isfinite(u[y])||!std::isfinite(v[y])||!std::isfinite(v[y+c.shift]))continue;
+            pre.add(u[y],v[y]);post.add(u[y],v[y+c.shift]);
+        }
+        double p=pre.correlation(),q=post.correlation();
+        if(p<-1.5||q<-1.5)continue;
+        if(q-p>.10&&q>.25)++good;
+        if(p>.50&&q<p-.20)++bad;
+    }
+    if(!good||bad) return best;
+    best.a=Point(0,-c.shift/2);best.b=Point(0,c.shift-c.shift/2);
+    best.before=before;best.after=after;best.samples=length;best.better=good;best.valid=true;
+    chosenSlope=c.slope;
+    return best;
+}
 static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& local,
         const Mat& owners,const std::function<void(const std::string&)>& report){
     const int w=owners.cols,h=owners.rows,n=int(frames.size()),scale=3;
@@ -954,7 +1040,7 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
         if(common>18)continue;
         ++checked;
         auto fit=fitNarrowStrip(a,b,core,scale,false,3,19);
-        Point da=fit.a,db=fit.b;int anchor=-1;
+        Point da=fit.a,db=fit.b;int anchor=-1;float lineSlope=0;bool lineContinuation=false;
         NarrowFit fa,fb;
         // A third, lower-ring view may see the same static paving on both
         // sides of a very narrow direct seam. Measure each neighbor
@@ -990,6 +1076,10 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
                 if(value>merit){merit=value;anchor=k;fa=pa;fb=pb;da=pa.a;db=pb.a;}
             }
         }
+        if(!fit.valid&&anchor<0){
+            auto line=fitLineContinuation(a,b,core,scale,lineSlope);
+            if(line.valid){fit=line;da=line.a;db=line.b;lineContinuation=true;}
+        }
         bool accept=fit.valid||anchor>=0;
         // Require a smooth, spatially bounded correction. A constant
         // translation in the measured region cannot bend grout lines
@@ -1003,7 +1093,7 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
                 for(int gy=0;gy<gh;++gy)for(int gx=0;gx<gw;++gx){
                     float x=float(gx*localStep),y=float(gy*localStep);
                     float wx=smooth((72.f-std::abs(diff(x,cx)))/42.f);
-                    float wy=smooth((y-std::max(localH*.50f,y0-30.f))/30.f)*smooth((y1+42.f-y)/42.f);
+                    float wy=smooth((y-std::max(localH*.50f,y0-30.f))/std::max(8.f,y0-std::max(localH*.50f,y0-30.f)))*smooth((y1+42.f-y)/42.f);
                     field.at<Vec2f>(gy,gx)+=Vec2f(float(d.x)/scale,float(d.y)/scale)*(wx*wy);
                 }
             }
@@ -1011,7 +1101,7 @@ static bool refineNarrowSeams(const std::vector<Frame>& frames,LocalAlignment& l
         }
         if(comma)log<<",";comma=true;
         log<<"{\"a\":"<<r.a<<",\"b\":"<<r.b<<",\"x\":"<<cx<<",\"top\":"<<y0<<",\"bottom\":"<<y1
-           <<",\"medianOverlap\":"<<common<<",\"applied\":"<<(accept?"true":"false")<<",\"anchor\":"<<anchor
+           <<",\"medianOverlap\":"<<common<<",\"lineContinuation\":"<<(lineContinuation?"true":"false")<<",\"lineSlope\":"<<lineSlope<<",\"applied\":"<<(accept?"true":"false")<<",\"anchor\":"<<anchor
            <<",\"dxA\":"<<float(da.x)/scale<<",\"dyA\":"<<float(da.y)/scale
            <<",\"dxB\":"<<float(db.x)/scale<<",\"dyB\":"<<float(db.y)/scale
            <<",\"directBefore\":"<<fit.before<<",\"directAfter\":"<<fit.after<<",\"directHoldout\":"<<fit.samples

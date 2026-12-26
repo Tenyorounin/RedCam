@@ -11,6 +11,7 @@
 #include <map>
 #include <sstream>
 #include <cstdint>
+#include <limits>
 #include <opencv2/dnn.hpp>
 #include "sphere_line_registration.hpp"
 using namespace cv;
@@ -1883,7 +1884,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"subjectSelection\":{\"status\":\"" <<subjectDiagnostics.status<<"\",\"geometryUntouched\":true,\"framesInferred\":"<<subjectDiagnostics.inferred
              <<",\"inferencePasses\":"<<subjectDiagnostics.passes<<",\"candidateRegions\":"<<subjectDiagnostics.regions
              <<",\"changedCells\":"<<subjectDiagnostics.changedCells<<",\"cleanRegions\":"<<subjectDiagnostics.cleanRegions
-             <<",\"keptCompleteRegions\":"<<subjectDiagnostics.keptRegions<<",\"fullResolutionFallbackPixels\":"<<subjectDiagnostics.fallback<<",\"detections\":[";
+             <<",\"silhouetteKept\":"<<subjectDiagnostics.silhouetteKept<<",\"silhouetteRemoved\":"<<subjectDiagnostics.silhouetteRemoved<<",\"sceneRepairCells\":"<<subjectDiagnostics.sceneRepairCells<<",\"keptCompleteRegions\":"<<subjectDiagnostics.keptRegions<<",\"fullResolutionFallbackPixels\":"<<subjectDiagnostics.fallback<<",\"detections\":[";
             for(size_t k=0;k<subjectDiagnostics.boxes.size();++k){
                 if(k)f<<",";const auto& d=subjectDiagnostics.boxes[k];
                 f<<"{\"inputIndex\":"<<included[d.frame]<<",\"classId\":"<<d.kind<<",\"confidence\":"<<d.confidence
@@ -1907,6 +1908,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         saveProjection("oriented");
         auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true);
         cv::imwrite(diagnosticRoot+"/actual-render-ownership.png",composed.ownership);
+        if(!composed.sceneRepair.empty())cv::imwrite(diagnosticRoot+"/scene-repair-mask.png",composed.sceneRepair);
         composed.ownership.release();
         upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
@@ -1927,11 +1929,13 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         saveReport(2,static_cast<int>(Stitcher::OK),composed.image.cols,composed.image.rows);
         saveProjection("composed");
         reportStage("OpenCV: encoding upright 2:1 photo sphere");
-        // Only the true full-resolution coverage mask defines repairable
-        // holes. Never classify naturally dark source pixels as missing.
-        if(aiCleanupRequested && cv::countNonZero(composed.mask)<composed.mask.total()){
+        // Keep native coverage separate from explicitly identified
+        // truncated foreground. The AI may write only the supplied masks.
+        const bool sceneRepair=!composed.sceneRepair.empty()&&cv::countNonZero(composed.sceneRepair)>0;
+        if(aiCleanupRequested && (sceneRepair||cv::countNonZero(composed.mask)<composed.mask.total())){
             try{
                 cv::imwrite(diagnosticRoot+"/ai-coverage-full.png",composed.mask);
+                if(sceneRepair)cv::imwrite(diagnosticRoot+"/ai-scene-repair-full.png",composed.sceneRepair);
                 cv::imwrite(diagnosticRoot+"/ai-baseline.png",composed.image,{cv::IMWRITE_PNG_COMPRESSION,1});
             }catch(const std::exception&){ /* optional AI must not block the original JPEG */ }
         }

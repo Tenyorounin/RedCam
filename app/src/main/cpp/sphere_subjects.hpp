@@ -22,6 +22,8 @@ struct SubjectDecision {
 struct SubjectPlan {
     Mat labels; // -1 retains the baseline blend.
     Mat baselineLabels; // exact pre-subject coarse owner map, diagnostics only.
+    Mat sceneRepair; // source id for unresolved, explicitly segmented foreground fragments
+    int silhouetteKept=0,silhouetteRemoved=0,sceneRepairCells=0;
     std::vector<SubjectBox> boxes;
     std::vector<SubjectDecision> decisions;
     int inferred=0,passes=0,regions=0,changedCells=0,cleanRegions=0,keptRegions=0,fallback=0;
@@ -151,6 +153,42 @@ struct ProjectedSubject {
 };
 static float subjectDifference(Vec3b a,Vec3b b){
     return (std::abs(int(a[0])-int(b[0]))+std::abs(int(a[1])-int(b[1]))+std::abs(int(a[2])-int(b[2])))/3.f;
+}
+// Segment within the detector rectangle, instead of treating every
+// background pixel in an overlapping pair of boxes as a person.
+// Small source ROIs keep GrabCut bounded on the phone.
+struct SubjectSilhouette {
+    Rect roi;Mat mask;
+    bool contains(Point2f p)const{
+        int x=cvRound(p.x)-roi.x,y=cvRound(p.y)-roi.y;
+        return !mask.empty()&&x>=0&&x<mask.cols&&y>=0&&y<mask.rows&&mask.at<uchar>(y,x)!=0;
+    }
+};
+static SubjectSilhouette subjectSilhouette(const Frame& f,const SubjectBox& box){
+    SubjectSilhouette out;
+    const auto& im=*f.image;
+    Rect r(cvFloor(box.box.x),cvFloor(box.box.y),cvCeil(box.box.width),cvCeil(box.box.height));
+    r&=Rect(0,0,im.cols,im.rows);
+    if(r.width<7||r.height<12||r.area()>im.total()*.12)return out;
+    int padding=std::max(10,std::min(35,cvRound(r.height*.16f)));
+    out.roi=(Rect(r.x-padding,r.y-padding,r.width+2*padding,r.height+2*padding)&Rect(0,0,im.cols,im.rows));
+    Rect inner(r.x-out.roi.x,r.y-out.roi.y,r.width,r.height);
+    Mat labels(out.roi.size(),CV_8U,Scalar(GC_BGD)),bg,fg;
+    try{
+        grabCut(im(out.roi),labels,inner,bg,fg,2,GC_INIT_WITH_RECT);
+    }catch(const cv::Exception&){return SubjectSilhouette();}
+    Mat m=(labels==GC_FGD)|(labels==GC_PR_FGD);
+    int count=countNonZero(m);
+    if(count<r.area()*.075||count>r.area()*.90)return SubjectSilhouette();
+    // Retain only substantial connected foreground, with a small margin
+    // to include antialiased clothing edges. Never fill a whole rectangle.
+    Mat ids,stats,centers;int num=connectedComponentsWithStats(m,ids,stats,centers,8,CV_32S);
+    Mat keep=Mat::zeros(m.size(),CV_8U);
+    for(int k=1;k<num;++k)if(stats.at<int>(k,CC_STAT_AREA)>=std::max(8,r.area()/70))
+        keep.setTo(255,ids==k);
+    if(countNonZero(keep)<r.area()*.075)return SubjectSilhouette();
+    dilate(keep,out.mask,getStructuringElement(MORPH_ELLIPSE,Size(5,5)));
+    return out;
 }
 static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame>& frames,
         const LocalAlignment& local,const std::vector<Vec3f>& gains,const Mat& baseline,
@@ -612,6 +650,103 @@ static SubjectPlan planSubjects(const std::string& model,const std::vector<Frame
             decision.resolved=int(complete.size());++out.keptRegions;
         }
         out.decisions.push_back(decision);
+    }
+    // Last resort for genuine cut detections: resolve silhouettes, rather
+    // than requiring overlapping bounding rectangles to share one owner.
+    // Complete people are kept from one photograph. Clipped people can
+    // instead be removed using clean observed background, or explicitly
+    // marked for local, masked AI fill if no clean photograph covers them.
+    std::vector<std::vector<int>> silhouettes(projected.size());
+    std::vector<uchar> segmented(projected.size(),0);
+    for(int k=0;k<int(projected.size());++k){
+        const auto& box=out.boxes[k];
+        if(box.kind!=0||projected[k].visible<=0)continue;
+        auto shape=subjectSilhouette(frames[box.frame],box);
+        if(shape.mask.empty())continue;
+        for(int p:projected[k].region){
+            const auto* q=sample(p,box.frame);
+            if(q&&shape.contains(q->source))silhouettes[k].push_back(p);
+        }
+        if(silhouettes[k].size()>=5)segmented[k]=1;
+    }
+    Mat keepOwner(rows,w,CV_16S,Scalar(-1));
+    // Existing full subjects get first refusal on their measured foreground.
+    for(int k=0;k<int(projected.size());++k){
+        const auto& box=out.boxes[k];
+        if(box.kind!=0||box.clipped||box.cropClipped||!segmented[k])continue;
+        for(int p:silhouettes[k])if(currentOwner(p)==box.frame)keepOwner.at<short>(p/w,p%w)=short(box.frame);
+    }
+    for(int k:pending){
+        const auto& box=out.boxes[k];int id=box.frame;
+        if(box.kind!=0||box.clipped||box.cropClipped||!segmented[k]||!isCut(k,currentOwner))continue;
+        int visible=0,missing=0;bool valid=true;
+        for(int p:silhouettes[k]){
+            if(currentOwner(p)==id)++visible;else ++missing;
+            int forced=out.labels.at<short>(p/w+first,p%w),kept=keepOwner.at<short>(p/w,p%w);
+            const auto* q=sample(p,id);
+            if(!q||(forced>=0&&forced!=id)||(kept>=0&&kept!=id)){valid=false;break;}
+        }
+        if(!valid||!missing||visible<3||visible<.30f*silhouettes[k].size())continue;
+        // No candidate is required to cover the surrounding rectangles:
+        // the entire foreground itself is available in this photograph.
+        for(int p:silhouettes[k]){
+            if(currentOwner(p)!=id)++out.changedCells;
+            out.labels.at<short>(p/w+first,p%w)=short(id);
+            keepOwner.at<short>(p/w,p%w)=short(id);
+        }
+        ++out.silhouetteKept;
+    }
+    out.sceneRepair=Mat(h,w,CV_16S,Scalar(-1));
+    // Bound synthetic repairs to genuinely visible cut-off foreground.
+    // Nearby complete silhouettes are protected, even if their boxes overlap.
+    for(int k:pending){
+        const auto& box=out.boxes[k];int id=box.frame;
+        if(box.kind!=0||!box.clipped||!segmented[k]||!isCut(k,currentOwner))continue;
+        std::vector<int> region;
+        for(int p:silhouettes[k]){
+            if(currentOwner(p)!=id)continue;
+            bool protectedPixel=keepOwner.at<short>(p/w,p%w)>=0;
+            for(int t:neighbors(p))if(keepOwner.at<short>(t/w,t%w)>=0)protectedPixel=true;
+            if(!protectedPixel)region.push_back(p);
+        }
+        if(region.size()<5||region.size()>500||out.sceneRepairCells+int(region.size())>1300)continue;
+        int best=-1,bestCovered=0;float bestAgreement=0;
+        for(int i=0;i<n;++i)if(i!=id&&inferredFrames[i]){
+            int covered=0,evidence=0,changed=0,compared=0,agree=0;
+            for(int p:region){
+                const auto* a=sample(p,i);const auto* b=sample(p,id);
+                int forced=out.labels.at<short>(p/w+first,p%w);
+                if(!a||!b||a->score<=0||(cells[p].subjectMask&(uint32_t(1)<<i))||(forced>=0&&forced!=i))continue;
+                ++covered;++evidence;if(subjectDifference(a->color,b->color)>20)++changed;
+                for(int t:neighbors(p)){
+                    if(cells[t].subjectMask)continue;
+                    const auto* u=sample(t,i);const auto* v=sample(t,id);
+                    if(u&&v){++compared;if(subjectDifference(u->color,v->color)<30)++agree;}
+                }
+            }
+            if(covered<3||evidence<3||changed<.20f*evidence)continue;
+            if(compared>=4&&agree<.55f*compared)continue;
+            float quality=compared?float(agree)/compared:0.f;
+            if(covered>bestCovered||(covered==bestCovered&&quality>bestAgreement)){best=i;bestCovered=covered;bestAgreement=quality;}
+        }
+        int replaced=0,masked=0;
+        for(int p:region){
+            // Prefer real, unoccluded data. Do not use boundary samples
+            // from a different detected person, or invalidate a kept subject.
+            const auto* q=best>=0?sample(p,best):nullptr;
+            int forced=out.labels.at<short>(p/w+first,p%w);
+            if(q&&q->score>0&&!(cells[p].subjectMask&(uint32_t(1)<<best))&&(forced<0||forced==best)){
+                out.labels.at<short>(p/w+first,p%w)=short(best);++replaced;++out.changedCells;
+            }else if(forced<0||forced==id){
+                out.sceneRepair.at<short>(p/w+first,p%w)=short(id);++masked;
+            }
+        }
+        if(replaced||masked){
+            ++out.silhouetteRemoved;out.sceneRepairCells+=masked;
+            SubjectDecision d;d.seedBox=k;d.source=best;d.changed=replaced;d.cells=int(region.size());
+            d.method="silhouette_fragment";d.reason=masked?"clean_background_and_masked_scene_fill":"clean_background_silhouette";
+            d.borderAgreement=bestAgreement;out.decisions.push_back(d);
+        }
     }
     for(int k=0;k<int(projected.size());++k)
         out.boxes[k].cutAfter=isCut(k,currentOwner,&out.boxes[k].visibleAfter);

@@ -198,6 +198,7 @@ object SphereStitcher {
             report.put("aiVisualCleanupRequested",visualRequested)
             val baseline=File(diagnostics,"ai-baseline.png")
             val coverage=File(diagnostics,"ai-coverage-full.png")
+            val sceneRepair=File(diagnostics,"ai-scene-repair-full.png")
             if(visualRequested&&context!=null){
                 val aiReport=JSONObject().put("model","MI-GAN").put("status","not_run")
                 report.put("aiVisualCleanup",aiReport)
@@ -210,7 +211,7 @@ object SphereStitcher {
                             out.copyTo(before,overwrite=true)
                             writeSphereMetadata(before,width,height,used.length())
                         }
-                        if(SphereInpainting.repair(context,baseline,coverage,candidate,aiReport,progress)){
+                        if(SphereInpainting.repair(context,baseline,coverage,sceneRepair,candidate,aiReport,progress)){
                             check(candidate.renameTo(out)){"Could not install AI repair"}
                             aiReport.put("status","applied")
                         }
@@ -219,7 +220,7 @@ object SphereStitcher {
                     aiReport.put("status","fallback_original").put("error",e.message?:e.javaClass.simpleName)
                 }catch(e:OutOfMemoryError){
                     aiReport.put("status","fallback_original").put("error","Insufficient memory for local AI")
-                }finally{baseline.delete();coverage.delete();candidate.delete()}
+                }finally{baseline.delete();coverage.delete();sceneRepair.delete();candidate.delete()}
             }
             writeSphereMetadata(out,width,height,used.length())
             if(options.diagnostics)out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)

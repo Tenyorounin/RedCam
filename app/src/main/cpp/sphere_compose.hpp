@@ -481,7 +481,7 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 }
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
-struct Result {Mat image,mask,ownership;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+struct Result {Mat image,mask,ownership,sceneRepair;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew=true){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
@@ -564,6 +564,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     try{if(!joint)result.sharedLower=upper::validate(lowerProposal,frames,result.local,seams.labels,result.overhead,report,1);
         else result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"joint_geometry_already_validated\"}";}
     catch(const std::exception&){result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
+    if(result.subjects.sceneRepairCells>0)result.sceneRepair=Mat::zeros(height,width,CV_8U);
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -681,6 +682,11 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     if(peak(c)<peak(unprotected)-.05f)++h.protectedPixels;
                     ++selected[a.index];mask[x]=255;
                     result.ownership.ptr<ushort>(y)[x]=ushort(a.index+1);
+                    if(!result.sceneRepair.empty()){
+                        const auto& m=result.subjects.sceneRepair;
+                        int id=m.at<short>(std::min(m.rows-1,y*m.rows/height),std::min(m.cols-1,x*m.cols/width));
+                        if(id==a.index)result.sceneRepair.at<uchar>(y,x)=255;
+                    }
                     const float band=ray[1]>.30f?.008f:.015f;
                     const bool blocked=contaminated(a);
                     if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[y];

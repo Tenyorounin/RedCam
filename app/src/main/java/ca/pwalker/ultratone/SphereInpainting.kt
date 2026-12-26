@@ -14,10 +14,9 @@ import org.json.JSONObject
 import kotlin.math.*
 
 /**
- * Experimental, offline MI-GAN visual repair. It operates in a perspective
- * chart looking directly at each pole, rather than the stretched spherical
- * image. Only native coverage holes can receive generated pixels. Existing
- * photographed pixels and all OpenCV camera/warp solutions remain untouched.
+ * Offline MI-GAN visual repair. Native pole coverage holes use perspective
+ * charts; explicitly segmented cropped foreground uses small local crops.
+ * Only the respective masks can receive generated pixels.
  */
 internal object SphereInpainting {
     private const val MODEL = "sphere_migan_pipeline_v2.onnx"
@@ -25,7 +24,7 @@ internal object SphereInpainting {
     private const val RADIUS = 1.05
     private const val MAX_MISSING_FRACTION = 0.02
 
-    fun repair(context:Context,baseline:File,coverage:File,candidate:File,
+    fun repair(context:Context,baseline:File,coverage:File,sceneRepair:File?,candidate:File,
                report:JSONObject,progress:(String)->Unit):Boolean {
         val started=android.os.SystemClock.elapsedRealtime()
         val image=BitmapFactory.decodeFile(baseline.absolutePath,BitmapFactory.Options().apply{inMutable=true})
@@ -50,37 +49,150 @@ internal object SphereInpainting {
             }finally{mask.recycle()}
             report.put("nativeMissingPixels",missing).put("northMissingPixels",poleCounts[0])
                 .put("southMissingPixels",poleCounts[1]).put("chartSize",SIDE)
-            if(missing==0||missing.toDouble()/(w*h)>MAX_MISSING_FRACTION){
-                report.put("status","skipped_coverage_limit");return false
+            val scene=BooleanArray(w*h)
+            var sceneCount=0
+            if(sceneRepair?.isFile==true){
+                val sm=BitmapFactory.decodeFile(sceneRepair.absolutePath)
+                if(sm!=null)try{
+                    check(sm.width==w&&sm.height==h){"Scene mask dimensions differ"}
+                    val row=IntArray(w)
+                    for(y in 0 until h){
+                        sm.getPixels(row,0,w,0,y,w,1)
+                        for(x in 0 until w)if((row[x] and 255)>127&&!holes[y*w+x]){
+                            scene[y*w+x]=true;sceneCount++
+                        }
+                    }
+                }finally{sm.recycle()}
             }
-            if(poleCounts.sum()==0){report.put("status","no_polar_holes");return false}
+            // Deliberately mask only small, explicitly detected fragments.
+            // Never reinterpret structural pixels/black areas as scene holes.
+            val sceneAllowed=sceneCount>0&&sceneCount.toDouble()/(w*h)<=.007
+            val poleAllowed=missing>0&&missing.toDouble()/(w*h)<=MAX_MISSING_FRACTION
+            report.put("sceneRepairRequestedPixels",sceneCount).put("sceneRepairAllowed",sceneAllowed)
+            if((!poleAllowed||poleCounts.sum()==0)&&!sceneAllowed){report.put("status","no_safe_repair_mask");return false}
             val pixels=IntArray(w*h);image.getPixels(pixels,0,w,0,0,w,h)
             val environment=OrtEnvironment.getEnvironment()
             val model=context.assets.open(MODEL).use{it.readBytes()}
             var filled=0
+            var sceneFilled=0
             val options=OrtSession.SessionOptions().apply{setIntraOpNumThreads(3)}
             try {
                 environment.createSession(model,options).use{session->
                     check(session.inputNames.containsAll(listOf("image","mask"))){"Unexpected MI-GAN inputs"}
                     for(pole in 0..1){
-                        if(poleCounts[pole]==0)continue
+                        if(!poleAllowed||poleCounts[pole]==0)continue
                         val north=pole==0
                         progress(if(north)"Local AI: repairing upper pole gaps" else "Local AI: repairing ground pole gaps")
                         val repaired=repairPole(environment,session,pixels,holes,w,h,north,report)
                         report.put(if(north)"northSynthesized" else "southSynthesized",repaired)
                         filled+=repaired
                     }
+                    if(sceneAllowed){
+                        progress("Local AI: repairing masked cropped foreground")
+                        try{
+                            sceneFilled=repairScene(environment,session,pixels,holes,scene,w,h,report)
+                        }catch(e:Exception){
+                            report.put("sceneRepairError",e.message?:e.javaClass.simpleName)
+                        }
+                    }
                 }
             }finally{options.close()}
-            report.put("synthesizedPixels",filled).put("remainingNativeHoles",missing-filled)
+            report.put("synthesizedPixels",filled+sceneFilled).put("nativeSynthesizedPixels",filled)
+                .put("sceneSynthesizedPixels",sceneFilled).put("remainingNativeHoles",missing-filled)
                 .put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
-            if(filled==0){report.put("status","no_safe_repair");return false}
-            // No shift, resampling or repainting of any covered input pixel.
-            // Encode once from the lossless baseline + synthetic hole pixels.
+            if(filled+sceneFilled==0){report.put("status","no_safe_repair");return false}
+            // Encode once. Outside the two explicit masks, retain the
+            // lossless native baseline exactly.
             image.setPixels(pixels,0,w,0,0,w,h)
             candidate.outputStream().use{check(image.compress(Bitmap.CompressFormat.JPEG,95,it)){"AI JPEG encode failed"}}
             return candidate.length()>0
         }finally{image.recycle()}
+    }
+
+    // A local equirectangular crop is appropriate in the scene band
+    // (not at the poles). Keep native pixel resolution and a large context.
+    // Group neighboring marked tiles, so each small person fragment
+    // is generated coherently in one inference rather than tiled seams.
+    private fun repairScene(env:OrtEnvironment,session:OrtSession,pixels:IntArray,
+                            holes:BooleanArray,scene:BooleanArray,w:Int,h:Int,report:JSONObject):Int {
+        val tile=192
+        val tw=(w+tile-1)/tile;val th=(h+tile-1)/tile
+        val active=BooleanArray(tw*th)
+        for(i in scene.indices)if(scene[i])active[(i/w/tile)*tw+(i%w/tile)]=true
+        val seen=BooleanArray(active.size)
+        val n=SIDE*SIDE
+        var filled=0;var charts=0
+        for(seed in active.indices){
+            if(!active[seed]||seen[seed])continue
+            val list=ArrayList<Int>();list.add(seed);seen[seed]=true
+            var pos=0
+            var minX=seed%tw;var maxX=minX;var minY=seed/tw;var maxY=minY
+            while(pos<list.size){
+                val i=list[pos++];val x=i%tw;val y=i/tw
+                minX=min(minX,x);maxX=max(maxX,x);minY=min(minY,y);maxY=max(maxY,y)
+                for(dy in -1..1)for(dx in -1..1){
+                    val a=x+dx;val b=y+dy
+                    if(a !in 0 until tw||b !in 0 until th)continue
+                    val j=b*tw+a
+                    if(active[j]&&!seen[j]){seen[j]=true;list.add(j)}
+                }
+            }
+            if(charts>=12)break
+            // Do not inpaint large portions of the scene.
+            if((maxX-minX+1)*tile>SIDE-128||(maxY-minY+1)*tile>SIDE-128)continue
+            val left=(minX*tile+min(w,(maxX+1)*tile))/2-SIDE/2
+            val top=((minY*tile+min(h,(maxY+1)*tile))/2-SIDE/2).coerceIn(0,h-SIDE)
+            val rgb=ByteBuffer.allocateDirect(3*n).order(ByteOrder.nativeOrder())
+            val mask=ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder())
+            var chartHoles=0
+            for(y in 0 until SIDE)for(x in 0 until SIDE){
+                val sx=((left+x)%w+w)%w
+                val at=(top+y)*w+sx
+                val bad=scene[at]||holes[at]
+                val i=y*SIDE+x
+                if(bad)chartHoles++
+                mask.put(i,if(bad)0.toByte() else 255.toByte())
+                val c=if(bad)0 else pixels[at]
+                rgb.put(i,(c shr 16).toByte());rgb.put(i+n,(c shr 8).toByte());rgb.put(i+2*n,c.toByte())
+            }
+            if(chartHoles==0||chartHoles>n*.12)continue
+            val chart=IntArray(n)
+            var dark=0
+            OnnxTensor.createTensor(env,rgb,longArrayOf(1,3,SIDE.toLong(),SIDE.toLong()),OnnxJavaType.UINT8).use{input->
+                OnnxTensor.createTensor(env,mask,longArrayOf(1,1,SIDE.toLong(),SIDE.toLong()),OnnxJavaType.UINT8).use{missing->
+                    session.run(mapOf("image" to input,"mask" to missing)).use{result->
+                        val output=result[0] as OnnxTensor
+                        check(output.info.shape.contentEquals(longArrayOf(1,3,SIDE.toLong(),SIDE.toLong()))){"Unexpected MI-GAN scene output"}
+                        val data=output.byteBuffer.duplicate().apply{rewind()}
+                        check(data.remaining()>=3*n){"Incomplete scene AI output"}
+                        for(i in 0 until n){
+                            val c=0xff000000.toInt() or ((data.get(i).toInt() and 255) shl 16) or
+                                ((data.get(i+n).toInt() and 255) shl 8) or (data.get(i+2*n).toInt() and 255)
+                            chart[i]=c
+                            if(mask.get(i).toInt()==0&&(c and 0xffffff)==0)dark++
+                        }
+                    }
+                }
+            }
+            if(dark>chartHoles/2)continue
+            charts++
+            // Copy exactly the marked cells of this component, not the
+            // surrounding crop, and never a protected person or native hole.
+            for(t in list){
+                val tx=t%tw;val ty=t/tw
+                for(y in ty*tile until min(h,(ty+1)*tile))for(x in tx*tile until min(w,(tx+1)*tile)){
+                    val i=y*w+x
+                    if(!scene[i])continue
+                    val cx=((x-left)%w+w)%w;val cy=y-top
+                    if(cx !in 0 until SIDE||cy !in 0 until SIDE)continue
+                    val c=chart[cy*SIDE+cx]
+                    if((c and 0xffffff)==0)continue
+                    pixels[i]=c;filled++
+                }
+            }
+        }
+        report.put("sceneRepairCharts",charts)
+        return filled
     }
 
     private fun repairPole(env:OrtEnvironment,session:OrtSession,pixels:IntArray,holes:BooleanArray,
@@ -271,3 +383,4 @@ internal object SphereInpainting {
         return 0xff000000.toInt() or (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
     }
 }
+
