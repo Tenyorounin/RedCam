@@ -86,7 +86,7 @@ struct NarrowWarp {
 };
 struct LocalAlignment {
     std::vector<Mat> field, seamResidual;
-    std::string seamResidualDiagnostics="{}",narrowSeamDiagnostics="{}";
+    std::string seamResidualDiagnostics="{}",narrowSeamDiagnostics="{}",visibleShapeDiagnostics="{}";
     std::vector<int> accepted;
     std::vector<LocalPair> pairs;
     std::vector<LocalMatch> measurements,edgeMeasurements;

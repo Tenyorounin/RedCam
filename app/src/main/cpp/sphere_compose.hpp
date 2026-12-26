@@ -208,6 +208,7 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
     return color(small,q);
 }
 #include "sphere_local.hpp"
+#include "sphere_visible_shape.hpp"
 #include "sphere_subjects.hpp"
 #include "sphere_ceiling.hpp"
 #include "sphere_upper.hpp"
@@ -482,6 +483,106 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
 struct Result {Mat image,mask,ownership,sceneRepair;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+// Measure the actual selected pixels, after all geometry and subject
+// ownership decisions. The correction is only a tiny, common-coordinate
+// patch inside a previously accepted narrow-overlap ground repair.
+static visible_shape::Strip visibleShapeStrip(const Result& result,const NarrowWarp& warp){
+    visible_shape::Strip s;s.cx=warp.x;s.left=warp.x-94;s.top=warp.top-28;
+    s.w=565;s.h=int(std::ceil(warp.bottom-warp.top+75))*3+1;
+    const int w=result.image.cols,h=result.image.rows;
+    const size_t count=size_t(s.w)*s.h;
+    std::vector<Vec3f> colors(count,Vec3f(0,0,0));s.owner.assign(count,-1);
+    for(auto& g:s.grad)g.assign(count,0);
+    for(int j=0;j<s.h;++j)for(int i=0;i<s.w;++i){
+        float u=s.left+i*visible_shape::step,v=s.top+j*visible_shape::step;
+        float x=(u+.5f)*w/localW-.5f,y=(v+.5f)*h/localH-.5f;
+        if(y<0||y>=h-1)continue;
+        int x0=int(std::floor(x)),y0=int(std::floor(y));float fx=x-x0,fy=y-y0;
+        x0=(x0%w+w)%w;int x1=(x0+1)%w,y1=y0+1;
+        if(!result.mask.at<uchar>(y0,x0)||!result.mask.at<uchar>(y0,x1)||
+           !result.mask.at<uchar>(y1,x0)||!result.mask.at<uchar>(y1,x1))continue;
+        const int q=(fx<.5f?x0:x1),r=(fy<.5f?y0:y1);
+        int owner=int(result.ownership.at<ushort>(r,q))-1;if(owner<0)continue;
+        const Vec3f c00=result.image.at<Vec3b>(y0,x0),c01=result.image.at<Vec3b>(y0,x1);
+        const Vec3f c10=result.image.at<Vec3b>(y1,x0),c11=result.image.at<Vec3b>(y1,x1);
+        const Vec3f c=(c00*(1-fx)+c01*fx)*(1-fy)+(c10*(1-fx)+c11*fx)*fy;
+        size_t k=size_t(j)*s.w+i;s.owner[k]=owner;
+        colors[k]=Vec3f(luminance(c),c[2]-c[0],c[1]-.5f*(c[0]+c[2]));
+    }
+    for(int j=2;j<s.h-2;++j)for(int i=0;i<s.w;++i){
+        size_t k=size_t(j)*s.w+i,lo=k-2*s.w,hi=k+2*s.w;
+        if(s.owner[k]<0||s.owner[lo]<0||s.owner[hi]<0){s.owner[k]=-1;continue;}
+        Vec3f d=colors[hi]-colors[lo];for(int l=0;l<3;++l)s.grad[l][k]=d[l];
+    }
+    for(int i=0;i<2*s.w;++i){s.owner[i]=-1;s.owner[count-1-i]=-1;}
+    return s;
+}
+static void refineVisibleNarrowShape(Result& result,const std::function<void(const std::string&)>& report){
+    const int w=result.image.cols,h=result.image.rows;
+    int applied=0;std::ostringstream json;json<<"{\"pairs\":[";bool comma=false;
+    for(const auto& warp:result.local.narrowWarps){
+        // Only narrow, line-validated ground seams. No global mesh pass.
+        auto strip=visibleShapeStrip(result,warp);
+        auto c=visible_shape::estimate(strip,warp.top,warp.bottom,warp.a,warp.b);
+        const char* reason=c.accepted?"rejected_safety":"no_coherent_rendered_band";
+        int changed=0;float before=0,after=0;
+        if(c.accepted){
+            struct Edit {int x,y;Vec3b oldColor,newColor;ushort oldOwner,newOwner;};
+            std::vector<Edit> edits;bool safe=true;
+            auto protectedPixel=[&](int x,int y){
+                if(!result.sceneRepair.empty()&&result.sceneRepair.at<uchar>(y,x))return true;
+                const auto& m=result.subjects.labels;
+                if(!m.empty()&&m.at<short>(std::min(m.rows-1,y*m.rows/h),std::min(m.cols-1,x*m.cols/w))>=0)return true;
+                return false;
+            };
+            int xmin=int(std::floor((warp.x-c.lw+.5f)*w/localW-.5f));
+            int xmax=int(std::ceil((warp.x+c.rw+.5f)*w/localW-.5f));
+            // Iterate only the local support, including periodic longitude.
+            for(int xi=xmin;xi<=xmax&&safe;++xi){
+                float dx=(xi+.5f)*localW/w-.5f-warp.x;
+                int x=(xi%w+w)%w;
+                float cy=visible_shape::lineY(c.a,c.b,dx),half=c.gap*.5f+23;
+                int ymin=std::max(1,int(std::floor((cy-half+.5f)*h/localH-.5f)));
+                int ymax=std::min(h-2,int(std::ceil((cy+half+.5f)*h/localH-.5f)));
+                for(int y=ymin;y<=ymax;++y){
+                    float v=(y+.5f)*localH/h-.5f;
+                    float d=c.displacement(dx,v)*h/localH;
+                    if(std::abs(d)<.08f)continue;
+                    float sy=y+d;int lo=int(std::floor(sy)),hi=lo+1;
+                    if(lo<0||hi>=h||!result.mask.at<uchar>(y,x)||!result.mask.at<uchar>(lo,x)||!result.mask.at<uchar>(hi,x)||
+                        protectedPixel(x,y)||protectedPixel(x,lo)||protectedPixel(x,hi)){safe=false;break;}
+                    float f=sy-lo;
+                    Vec3f rgb=Vec3f(result.image.at<Vec3b>(lo,x))*(1-f)+Vec3f(result.image.at<Vec3b>(hi,x))*f;
+                    Vec3b col(saturate_cast<uchar>(rgb[0]),saturate_cast<uchar>(rgb[1]),saturate_cast<uchar>(rgb[2]));
+                    ushort own=result.ownership.at<ushort>(f<.5f?lo:hi,x);
+                    if(!own){safe=false;break;}
+                    edits.push_back({x,y,result.image.at<Vec3b>(y,x),col,result.ownership.at<ushort>(y,x),own});
+                }
+            }
+            // Hard upper bound: a successful whole sphere remains unchanged
+            // outside this sub-percent local patch. No missing pixel is filled.
+            if(safe&&!edits.empty()&&edits.size()<result.image.total()/120){
+                for(const auto& e:edits){result.image.at<Vec3b>(e.y,e.x)=e.newColor;result.ownership.at<ushort>(e.y,e.x)=e.newOwner;}
+                auto rendered=visibleShapeStrip(result,warp);
+                if(visible_shape::verify(rendered,c,before,after)){
+                    ++applied;changed=int(edits.size());reason="verified_rendered_edges";
+                }else{
+                    for(const auto& e:edits){result.image.at<Vec3b>(e.y,e.x)=e.oldColor;result.ownership.at<ushort>(e.y,e.x)=e.oldOwner;}
+                    reason="rendered_holdout_not_improved";
+                }
+            }
+        }
+        if(comma)json<<",";comma=true;
+        json<<"{\"a\":"<<warp.a<<",\"b\":"<<warp.b<<",\"x\":"<<warp.x<<",\"tracks\":"<<c.tracks
+            <<",\"bands\":"<<c.pairs<<",\"accepted\":"<<(changed?"true":"false")<<",\"reason\":\""<<reason<<"\""
+            <<",\"shift\":"<<c.shift<<",\"left\":"<<c.lw<<",\"right\":"<<c.rw<<",\"bandCenter\":"<<c.y
+            <<",\"predictedBefore\":"<<c.heldBefore<<",\"predictedAfter\":"<<c.heldAfter
+            <<",\"measuredBefore\":"<<before<<",\"measuredAfter\":"<<after<<",\"changedPixels\":"<<changed<<"}";
+    }
+    json<<"],\"applied\":"<<applied<<"}";result.local.visibleShapeDiagnostics=json.str();
+    if(applied)report("REW: verified "+std::to_string(applied)+" final visible seam shape correction");
+}
+
 static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew=true){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
@@ -746,6 +847,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         ",\"unprotectedGainWouldClip\":"+std::to_string(h.predictedClipped)+",\"newClipsBeforeJpeg\":"+std::to_string(h.newlyClipped)+
         ",\"shoulderProtectedPixels\":"+std::to_string(h.protectedPixels)+"}";};
     result.highlightDiagnostics="{\"method\":\"channel_ratio_preserving_shoulder\",\"knee\":220,\"upper\":"+json(top)+",\"lower\":"+json(bottom)+"}";
+    if(useRew&&!result.local.narrowWarps.empty())refineVisibleNarrowShape(result,report);
     return result;
 }
 } // namespace sphere_render

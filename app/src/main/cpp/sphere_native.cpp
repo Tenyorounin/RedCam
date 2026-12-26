@@ -1913,6 +1913,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"meanMeasuredResidualAfter\":"<<localDiagnostics.rewErrorAfter<<"}"
              <<",\"seamResidual\":"<<localDiagnostics.seamResidualDiagnostics
              <<",\"narrowSeams\":"<<localDiagnostics.narrowSeamDiagnostics
+             <<",\"visibleShape\":"<<localDiagnostics.visibleShapeDiagnostics
              <<",\"verifiedEdgeNormalMeasurements\":"<<localDiagnostics.edgeMeasurements.size()
              <<",\"coherentForegroundBands\":"<<localDiagnostics.bands.size()
              <<",\"compositionStripRows\":64,\"compositionThreads\":"<<cv::getNumThreads()
