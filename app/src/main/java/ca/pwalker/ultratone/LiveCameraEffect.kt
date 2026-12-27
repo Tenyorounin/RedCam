@@ -9,6 +9,9 @@ import android.graphics.Shader
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Half
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.view.View
 import androidx.camera.view.PreviewView
 
@@ -21,9 +24,21 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
     private var hasFreshDepthGuide = false
     private var infinityFocus = false
     private var circlesBitmap: Bitmap? = null
+    private var boundLut: CubeLut? = null
+    private var lutBitmap: Bitmap? = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }
     init {
         shader.setInputShader("depthGuide", BitmapShader(depthBitmap!!, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
         shader.setInputShader("circles", BitmapShader(depthBitmap!!, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+        shader.setInputBuffer("lutTable", BitmapShader(lutBitmap!!, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+        shader.setIntUniform("lutEnabled", 0)
+        shader.setFloatUniform("lutStrength", 0f)
+        shader.setFloatUniform("lutSize", 2f)
+        shader.setFloatUniform("lutColumns", 1f)
+        shader.setFloatUniform("lutMin", 0f, 0f, 0f)
+        shader.setFloatUniform("lutMax", 1f, 1f, 1f)
+        shader.setFloatUniform("shadowRecovery", 0f)
+        shader.setIntUniform("nightEnhancement", 0)
+        shader.setFloatUniform("bokehRadius", 1f)
         shader.setFloatUniform("strength", 0.78f)
         shader.setFloatUniform("zoomRatio", 1f)
         shader.setIntUniform("mode", 0)
@@ -62,6 +77,13 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
         })
         shader.setIntUniform("sculptEnabled", if (effects.sculpt) 1 else 0)
         shader.setIntUniform("glowEnabled", if (effects.glow) 1 else 0)
+        val nightRecovery = nightEnhancement && mode == ReferenceRenderer.Mode.NIGHT
+        shader.setFloatUniform("shadowRecovery", effects.shadowRecovery.coerceIn(0f, 1f) * (if (nightRecovery) 0.65f else 1f))
+        val cube = effects.lut
+        val useLut = cube != null && effects.lutStrength > 0f
+        if (useLut && cube != null && cube !== boundLut) bindLut(cube)
+        shader.setIntUniform("lutEnabled", if (useLut) 1 else 0)
+        shader.setFloatUniform("lutStrength", effects.lutStrength.coerceIn(0f, 1f))
         shader.setIntUniform("vignetteEnabled", if (effects.vignette) 1 else 0)
         shader.setIntUniform("monochrome", if (finish == ReferenceRenderer.Finish.BLACK_AND_WHITE) 1 else 0)
         shader.setIntUniform("nightEnhancement", if (nightEnhancement && mode == ReferenceRenderer.Mode.NIGHT) 1 else 0)
@@ -74,6 +96,43 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
         view.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "cameraImage"))
         view.invalidate()
         view.postInvalidateOnAnimation()
+    }
+
+    /** RGB cube slices are packed into a 2D raw FP16 atlas. Manual tetrahedral
+     * sampling keeps CPU and AGSL interpolation consistent; no colour conversion
+     * or texture filtering is applied to the stored numerical data.
+     */
+    private fun bindLut(cube: CubeLut) {
+        val bitmap = Bitmap.createBitmap(cube.atlasWidth, cube.atlasHeight, Bitmap.Config.RGBA_F16)
+        try {
+            val pixels = ByteBuffer.allocateDirect(bitmap.rowBytes * bitmap.height).order(ByteOrder.nativeOrder())
+            val one = Half.toHalf(1f)
+            for (z in 0 until cube.size) {
+                val tileX = (z % cube.atlasColumns) * cube.size
+                val tileY = (z / cube.atlasColumns) * cube.size
+                for (y in 0 until cube.size) for (x in 0 until cube.size) {
+                    val offset = (tileY + y) * bitmap.rowBytes + (tileX + x) * 8
+                    for (c in 0..2) pixels.putShort(offset + c * 2, Half.toHalf(cube.valueAt(x, y, z, c)))
+                    pixels.putShort(offset + 6, one)
+                }
+            }
+            bitmap.copyPixelsFromBuffer(pixels)
+            val table = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                setFilterMode(BitmapShader.FILTER_MODE_NEAREST)
+            }
+            shader.setInputBuffer("lutTable", table)
+            shader.setFloatUniform("lutSize", cube.size.toFloat())
+            shader.setFloatUniform("lutColumns", cube.atlasColumns.toFloat())
+            shader.setFloatUniform("lutMin", cube.domainMinimum(0), cube.domainMinimum(1), cube.domainMinimum(2))
+            shader.setFloatUniform("lutMax", cube.domainMaximum(0), cube.domainMaximum(1), cube.domainMaximum(2))
+        } catch (e: Exception) {
+            bitmap.recycle()
+            throw e
+        }
+        val previous = lutBitmap
+        lutBitmap = bitmap
+        boundLut = cube
+        previous?.let { mainHandler.postDelayed({ if (it !== lutBitmap && !it.isRecycled) it.recycle() }, 2_000L) }
     }
 
     /** Takes ownership of the depth and foreground guides used by the lens blur. */
@@ -141,6 +200,10 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
         depthBitmap = null
         circlesBitmap?.recycle()
         circlesBitmap = null
+        val oldLut = lutBitmap
+        lutBitmap = null
+        boundLut = null
+        oldLut?.let { mainHandler.postDelayed({ if (!it.isRecycled) it.recycle() }, 2_000L) }
     }
 
     companion object {
@@ -153,6 +216,14 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
             uniform shader cameraImage;
             uniform shader depthGuide;
             uniform shader circles;
+            uniform shader lutTable;
+            uniform float lutSize;
+            uniform float lutColumns;
+            uniform float3 lutMin;
+            uniform float3 lutMax;
+            uniform float lutStrength;
+            uniform int lutEnabled;
+            uniform float shadowRecovery;
             uniform float strength;
             uniform float zoomRatio;
             uniform int mode;
@@ -188,9 +259,81 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
                 return clamp(float3(target) + (rgb - float3(current)) * saturation, 0.0, 1.0);
             }
 
+            float3 lutTap(float3 idx) {
+                float tileY = floor(idx.z / lutColumns);
+                float tileX = idx.z - tileY * lutColumns;
+                return lutTable.eval(float2(tileX * lutSize + idx.x + 0.5,
+                                            tileY * lutSize + idx.y + 0.5)).rgb;
+            }
+
+            float3 applyLut(float3 inputColor) {
+                float3 p = clamp((inputColor - lutMin) / (lutMax - lutMin), 0.0, 1.0) * (lutSize - 1.0);
+                float3 i = min(floor(p), float3(lutSize - 2.0));
+                float3 f = p - i;
+                float3 a = lutTap(i);
+                float3 d;
+                float3 e;
+                float w1;
+                float w2;
+                float w3;
+                if (f.x >= f.y) {
+                    if (f.y >= f.z) {
+                        d = lutTap(i + float3(1,0,0)); e = lutTap(i + float3(1,1,0));
+                        w1=f.x; w2=f.y; w3=f.z;
+                    } else if (f.x >= f.z) {
+                        d = lutTap(i + float3(1,0,0)); e = lutTap(i + float3(1,0,1));
+                        w1=f.x; w2=f.z; w3=f.y;
+                    } else {
+                        d = lutTap(i + float3(0,0,1)); e = lutTap(i + float3(1,0,1));
+                        w1=f.z; w2=f.x; w3=f.y;
+                    }
+                } else {
+                    if (f.x >= f.z) {
+                        d = lutTap(i + float3(0,1,0)); e = lutTap(i + float3(1,1,0));
+                        w1=f.y; w2=f.x; w3=f.z;
+                    } else if (f.y >= f.z) {
+                        d = lutTap(i + float3(0,1,0)); e = lutTap(i + float3(0,1,1));
+                        w1=f.y; w2=f.z; w3=f.x;
+                    } else {
+                        d = lutTap(i + float3(0,0,1)); e = lutTap(i + float3(0,1,1));
+                        w1=f.z; w2=f.y; w3=f.x;
+                    }
+                }
+                float3 endColor = lutTap(i + float3(1));
+                float3 mapped = a + w1*(d-a) + w2*(e-d) + w3*(endColor-e);
+                if (monochrome == 1) mapped = float3(lumaOf(mapped));
+                return clamp(inputColor + lutStrength * (mapped - inputColor), 0.0, 1.0);
+            }
+
+            float3 recoverShadow(float2 p, float3 rgb) {
+                float lum = lumaOf(rgb);
+                if (lum <= 0.012 || lum >= 0.62) return rgb;
+                float2 offset = max(floor(viewSize / 64.0), float2(1.0));
+                float2 lo = float2(0.5);
+                float2 hi = max(viewSize - 0.5, lo);
+                float left = lumaOf(cameraImage.eval(clamp(p - float2(offset.x, 0.0), lo, hi)).rgb);
+                float right = lumaOf(cameraImage.eval(clamp(p + float2(offset.x, 0.0), lo, hi)).rgb);
+                float up = lumaOf(cameraImage.eval(clamp(p - float2(0.0, offset.y), lo, hi)).rgb);
+                float down = lumaOf(cameraImage.eval(clamp(p + float2(0.0, offset.y), lo, hi)).rgb);
+                float4 samples = float4(left, right, up, down);
+                float4 weights = 1.0 - smoothstep(float4(0.045), float4(0.20), abs(samples - float4(lum)));
+                float local = (4.0*lum + dot(weights, samples)) / (4.0 + dot(weights, float4(1.0)));
+                float protectBlack = smoothstep(0.012, 0.065, lum);
+                float taper = clamp(1.0 - lum / 0.62, 0.0, 1.0);
+                float shadow = 1.0 - smoothstep(0.10, 0.48, local);
+                float desired = 1.0 + 1.25*shadowRecovery*protectBlack*taper*taper*shadow;
+                float gain = max(1.0, min(desired, 1.0 / max(0.001, max(rgb.r, max(rgb.g, rgb.b)))));
+                return rgb * gain;
+            }
+
             float3 grade(float3 rgb) {
                 float amount = clamp(strength, 0.0, 1.0);
                 float luma = lumaOf(rgb);
+                if (monochrome == 1) {
+                    float mono = dot(rgb, float3(0.28, 0.62, 0.10));
+                    float bw = clamp((mono - 0.46) * 1.16 + 0.46, 0.0, 1.0);
+                    return float3(mix(luma, bw, amount));
+                }
                 float target = (luma - 0.46) * 1.08 + 0.46 + clamp((0.46 - luma) * 0.08, -0.025, 0.025);
                 float toe = 1.0 - smoothstep(0.0, 0.30, target);
                 target += 0.014 * toe;
@@ -199,11 +342,6 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
                 float detail = clamp((luma - 0.46) * (0.035 + clamp((zoomRatio - 1.0) / 4.0, 0.0, 1.0) * 0.025), -0.025, 0.025);
                 target = clamp(mix(luma, target + detail, amount), 0.0, 1.0);
 
-                if (monochrome == 1) {
-                    float mono = dot(rgb, float3(0.28, 0.62, 0.10));
-                    float bw = clamp((mono - 0.46) * 1.16 + 0.46, 0.0, 1.0);
-                    return float3(mix(luma, bw, amount));
-                }
 
                 float saturation = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
                 float3 chroma = rgb - float3(luma);
@@ -281,7 +419,9 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
                         }
                     }
                 }
+                if (shadowRecovery > 0.0) rgb = recoverShadow(p, rgb);
                 float3 result = grade(rgb);
+                if (lutEnabled == 1) result = applyLut(result);
                 if (sculptEnabled == 1) {
                     float lum = lumaOf(base.rgb);
                     float total = lum * 2.0;
@@ -314,10 +454,8 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
                         max(lumaOf(cameraImage.eval(p + float2(0.0, haloOffset.y)).rgb),
                             lumaOf(cameraImage.eval(p - float2(0.0, haloOffset.y)).rgb))
                     );
-                    if (glowEnabled == 1) {
-                        float bloom = smoothstep(0.68, 0.97, halo) * 0.075;
-                        result += monochrome == 1 ? float3(bloom) : float3(bloom, bloom * 0.98, bloom * 0.92);
-                    }
+                    float bloom = smoothstep(0.68, 0.97, halo) * 0.075;
+                    result += monochrome == 1 ? float3(bloom) : float3(bloom, bloom * 0.98, bloom * 0.92);
                 }
                 if (vignetteEnabled == 1) {
                     float2 centered = (p / max(viewSize, float2(1.0)) - float2(0.5)) * 2.0;

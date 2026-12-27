@@ -1,7 +1,7 @@
 package ca.pwalker.ultratone
 
 import android.graphics.Bitmap
-import android.graphics.Color
+import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -14,7 +14,10 @@ object ReferenceRenderer {
     data class Effects(
         val glow: Boolean = false,
         val vignette: Boolean = false,
-        val sculpt: Boolean = false
+        val sculpt: Boolean = false,
+        val lut: CubeLut? = null,
+        val lutStrength: Float = 1f,
+        val shadowRecovery: Float = 0f
     )
 
     fun render(
@@ -25,42 +28,114 @@ object ReferenceRenderer {
         finish: Finish = Finish.COLOUR,
         effects: Effects = Effects()
     ): Bitmap {
-        val amount = strength.coerceIn(0f, 1f)
         val width = source.width
         val height = source.height
         val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            renderFrame(width, height, strength, mode, zoomRatio, finish, effects,
+                parallel = width.toLong() * height >= 2_000_000L && Runtime.getRuntime().availableProcessors() >= 4,
+                read = { buffer, top, rows -> source.getPixels(buffer, 0, width, 0, top, width, rows) },
+                write = { buffer, top, rows -> output.setPixels(buffer, 0, width, 0, top, width, rows) })
+            return output
+        } catch (e: Exception) {
+            output.recycle()
+            throw e
+        }
+    }
+
+    /** JVM-testable entry point uses the identical pixel engine without Android bitmaps. */
+    internal fun renderArgb(source: IntArray, width: Int, height: Int, strength: Float, mode: Mode,
+                            zoomRatio: Float, finish: Finish, effects: Effects, parallel: Boolean = false): IntArray {
+        require(width > 0 && height > 0 && source.size == width * height)
+        val output = IntArray(source.size)
+        renderFrame(width, height, strength, mode, zoomRatio, finish, effects, parallel,
+            read = { buffer, top, rows -> source.copyInto(buffer, 0, top * width, (top + rows) * width) },
+            write = { buffer, top, rows -> buffer.copyInto(output, top * width, 0, rows * width) })
+        return output
+    }
+
+    // Exact values of the original 8-bit normalization and luminance products.
+    // The floating-point addition order is unchanged.
+    private val normalized = FloatArray(256) { it / 255f }
+    private val redLuma = FloatArray(256) { 0.2126f * normalized[it] }
+    private val greenLuma = FloatArray(256) { 0.7152f * normalized[it] }
+    private val blueLuma = FloatArray(256) { 0.0722f * normalized[it] }
+    // One extra worker for a large image. Bitmap IO remains serial, and workers
+    // write disjoint rows of the same bounded tile buffers, not extra full images.
+    private val gradeWorker by lazy {
+        Executors.newSingleThreadExecutor { task ->
+            Thread(task, "UltraToneGrade").apply { isDaemon = true }
+        }
+    }
+
+    private fun renderFrame(
+        width: Int, height: Int, strength: Float, mode: Mode, zoomRatio: Float,
+        finish: Finish, effects: Effects, parallel: Boolean,
+        read: (IntArray, Int, Int) -> Unit,
+        write: (IntArray, Int, Int) -> Unit
+    ) {
+        val amount = strength.coerceIn(0f, 1f)
         val detailScale = 0.035f + ((zoomRatio - 1f) / 4f).coerceIn(0f, 1f) * 0.025f
         val night = if (mode == Mode.NIGHT) 1f else 0f
         val sunset = mode == Mode.SUNSET
         val haloX = max(1, width / 150)
         val haloY = max(1, height / 150)
-        val needHaloRows = effects.glow
         val rowsPerBatch = 128
+        val recoverStrength = effects.shadowRecovery.coerceIn(0f, 1f)
+        val recoveryX = max(1, width / 64)
+        val recoveryY = max(1, height / 64)
+        val lut = effects.lut?.takeIf { effects.lutStrength > 0f }
+        val lutStrength = effects.lutStrength.coerceIn(0f, 1f)
         val sculptX = max(1, width / 32)
         val sculptY = max(1, height / 32)
-        val readHalo = max(if (needHaloRows) haloY else 0, if (effects.sculpt) sculptY else 0)
+        val readHalo = maxOf(
+            if (effects.glow) haloY else 0,
+            if (effects.sculpt) sculptY else 0,
+            if (recoverStrength > 0f) recoveryY else 0
+        )
         val inputBatch = IntArray(width * (rowsPerBatch + readHalo * 2))
         val outputBatch = IntArray(width * rowsPerBatch)
+        // A neighbouring pixel may be read up to 12 times by spatial effects.
+        // Cache the exact legacy lumaOf value once per tile, including its halo.
+        val neighbourLuma = if (readHalo > 0) FloatArray(inputBatch.size) else null
+        val vignetteX2 = if (effects.vignette) FloatArray(width) { x ->
+            val u = if (width <= 1) 0f else (x.toFloat() / (width - 1) - 0.5f) * 2f
+            u * u
+        } else null
 
-        for (batchStart in 0 until height step rowsPerBatch) {
-            val batchRows = min(rowsPerBatch, height - batchStart)
-            val readTop = (batchStart - readHalo).coerceAtLeast(0)
-            val readBottom = (batchStart + batchRows - 1 + readHalo).coerceAtMost(height - 1)
-            val readRows = readBottom - readTop + 1
-            source.getPixels(inputBatch, 0, width, 0, readTop, width, readRows)
-            for (y in batchStart until batchStart + batchRows) {
+        fun renderRows(batchStart: Int, readTop: Int, fromY: Int, toY: Int) {
+            val lutOutput = if (lut != null) FloatArray(3) else null
+            for (y in fromY until toY) {
                 val inputRow = (y - readTop) * width
                 val upperRow = ((y - haloY).coerceIn(0, height - 1) - readTop) * width
                 val lowerRow = ((y + haloY).coerceIn(0, height - 1) - readTop) * width
                 val outputRow = (y - batchStart) * width
                 val v = if (height <= 1) 0f else (y.toFloat() / (height - 1) - 0.5f) * 2f
+                val v2 = v * v
+                val recoveryUpper = ((y - recoveryY).coerceIn(0, height - 1) - readTop) * width
+                val recoveryLower = ((y + recoveryY).coerceIn(0, height - 1) - readTop) * width
                 for (x in 0 until width) {
                 val pixel = inputBatch[inputRow + x]
                 val alpha = pixel ushr 24 and 0xff
-                val r = (pixel ushr 16 and 0xff) / 255f
-                val g = (pixel ushr 8 and 0xff) / 255f
-                val b = (pixel and 0xff) / 255f
-                val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                val ri = pixel ushr 16 and 0xff
+                val gi = pixel ushr 8 and 0xff
+                val bi = pixel and 0xff
+                var r = normalized[ri]
+                var g = normalized[gi]
+                var b = normalized[bi]
+                val baseLuma = redLuma[ri] + greenLuma[gi] + blueLuma[bi]
+                var luma = baseLuma
+                if (recoverStrength > 0f && baseLuma > 0.012f && baseLuma < 0.62f) {
+                    val map = neighbourLuma!!
+                    val local = ShadowRecovery.localLuma(
+                        baseLuma, map[inputRow + (x - recoveryX).coerceIn(0, width - 1)],
+                        map[inputRow + (x + recoveryX).coerceIn(0, width - 1)],
+                        map[recoveryUpper + x], map[recoveryLower + x]
+                    )
+                    val gain = ShadowRecovery.gain(baseLuma, local, max(r, max(g, b)), recoverStrength)
+                    r *= gain; g *= gain; b *= gain
+                    luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                }
                 var nr: Float
                 var ng: Float
                 var nb: Float
@@ -104,7 +179,26 @@ object ReferenceRenderer {
                     }
                 }
 
+                if (lut != null && lutOutput != null) {
+                    val cr = nr.coerceIn(0f, 1f)
+                    val cg = ng.coerceIn(0f, 1f)
+                    val cb = nb.coerceIn(0f, 1f)
+                    lut.sample(cr, cg, cb, lutOutput)
+                    if (finish == Finish.BLACK_AND_WHITE) {
+                        // A colour LUT may change monochrome contrast, not tint B&W.
+                        val grey = 0.2126f * lutOutput[0] + 0.7152f * lutOutput[1] + 0.0722f * lutOutput[2]
+                        nr = (cr + (grey - cr) * lutStrength).coerceIn(0f, 1f)
+                        ng = nr; nb = nr
+                    } else {
+                        nr = (cr + (lutOutput[0] - cr) * lutStrength).coerceIn(0f, 1f)
+                        ng = (cg + (lutOutput[1] - cg) * lutStrength).coerceIn(0f, 1f)
+                        nb = (cb + (lutOutput[2] - cb) * lutStrength).coerceIn(0f, 1f)
+                    }
+                }
+
                 if (effects.sculpt) {
+                    // Sculpt's original input-light geometry is independent of recovery/LUT.
+                    val luma = baseLuma
                     // Broad, range-weighted light shaping, not edge sharpening.
                     // Ignore strong discontinuities to limit halos at silhouettes.
                     var total = luma * 2f
@@ -113,7 +207,7 @@ object ReferenceRenderer {
                         if (dx == 0 && dy == 0) continue
                         val sx = (x + dx * sculptX).coerceIn(0, width - 1)
                         val sy = (y + dy * sculptY).coerceIn(0, height - 1)
-                        val sample = lumaOf(inputBatch[(sy - readTop) * width + sx])
+                        val sample = neighbourLuma!![(sy - readTop) * width + sx]
                         val weight = 1f - smoothstep(0.06f, 0.22f, kotlin.math.abs(sample - luma))
                         total += sample * weight
                         weights += weight
@@ -130,23 +224,21 @@ object ReferenceRenderer {
                 }
 
                 if (effects.glow) {
-                    val left = inputBatch[inputRow + (x - haloX).coerceIn(0, width - 1)]
-                    val right = inputBatch[inputRow + (x + haloX).coerceIn(0, width - 1)]
+                    val map = neighbourLuma!!
+                    val left = map[inputRow + (x - haloX).coerceIn(0, width - 1)]
+                    val right = map[inputRow + (x + haloX).coerceIn(0, width - 1)]
                     val glowSource = max(
-                        lumaOf(inputBatch[upperRow + x]),
-                        max(lumaOf(inputBatch[lowerRow + x]), max(lumaOf(left), lumaOf(right)))
+                        map[upperRow + x],
+                        max(map[lowerRow + x], max(left, right))
                     )
-                    if (effects.glow) {
-                        val bloom = smoothstep(0.68f, 0.97f, glowSource) * 0.075f
-                        nr += bloom
-                        ng += bloom * if (finish == Finish.BLACK_AND_WHITE) 1f else 0.98f
-                        nb += bloom * if (finish == Finish.BLACK_AND_WHITE) 1f else 0.92f
-                    }
+                    val bloom = smoothstep(0.68f, 0.97f, glowSource) * 0.075f
+                    nr += bloom
+                    ng += bloom * if (finish == Finish.BLACK_AND_WHITE) 1f else 0.98f
+                    nb += bloom * if (finish == Finish.BLACK_AND_WHITE) 1f else 0.92f
                 }
 
                 if (effects.vignette) {
-                    val u = if (width <= 1) 0f else (x.toFloat() / (width - 1) - 0.5f) * 2f
-                    val radius = sqrt(u * u + v * v)
+                    val radius = sqrt(vignetteX2!![x] + v2)
                     val falloff = smoothstep(0.48f, 1.32f, radius)
                     val scale = 1f - 0.20f * falloff
                     nr *= scale
@@ -154,12 +246,31 @@ object ReferenceRenderer {
                     nb *= scale
                 }
 
-                outputBatch[outputRow + x] = Color.argb(alpha, toByte(nr), toByte(ng), toByte(nb))
+                outputBatch[outputRow + x] = (alpha shl 24) or (toByte(nr) shl 16) or (toByte(ng) shl 8) or toByte(nb)
                 }
             }
-            output.setPixels(outputBatch, 0, width, 0, batchStart, width, batchRows)
         }
-        return output
+        for (batchStart in 0 until height step rowsPerBatch) {
+            val batchRows = min(rowsPerBatch, height - batchStart)
+            val readTop = (batchStart - readHalo).coerceAtLeast(0)
+            val readBottom = (batchStart + batchRows - 1 + readHalo).coerceAtMost(height - 1)
+            val readRows = readBottom - readTop + 1
+            read(inputBatch, readTop, readRows)
+            if (neighbourLuma != null) {
+                for (i in 0 until width * readRows) neighbourLuma[i] = lumaOf(inputBatch[i])
+            }
+            val end = batchStart + batchRows
+            if (parallel && batchRows >= 16) {
+                val middle = batchStart + batchRows / 2
+                val future = gradeWorker.submit { renderRows(batchStart, readTop, batchStart, middle) }
+                try {
+                    renderRows(batchStart, readTop, middle, end)
+                } finally {
+                    future.get() // Do not reuse or write shared tile buffers until both halves finish.
+                }
+            } else renderRows(batchStart, readTop, batchStart, end)
+            write(outputBatch, batchStart, batchRows)
+        }
     }
 
     private fun lumaOf(color: Int): Float =
