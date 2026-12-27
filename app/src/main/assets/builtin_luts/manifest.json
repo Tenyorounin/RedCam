@@ -2,7 +2,7 @@
   "format": "UTL1",
   "size": 65,
   "scale": 10000000,
-  "source": "UltraTone 3D LUT pack v2",
+  "source": "UltraTone 3D LUT pack v3",
   "looks": [
     {
       "id": "builtin-natural-chrome",
@@ -30,111 +30,111 @@
       "id": "builtin-warm-negative",
       "title": "Warm Negative",
       "asset": "warm-negative.utlut",
-      "bytes": 831364,
-      "fingerprint": 9170863467583268530,
-      "captureFloatSha256": "7345677b105d344cf4b0cc84d5cb622882339e416f1a0e9bc22a9b096ec43c9c",
-      "previewFloatSha256": "fe20a6044539983b8a78bc4001eddc9b8fedec73be10edc3ea10ed71a2a0288d",
+      "bytes": 912440,
+      "fingerprint": -627240930169618858,
+      "captureFloatSha256": "fca20e869ed097f1abf9915bf6019e26255e0382ccfdbbe71cec8bc26bc18f7f",
+      "previewFloatSha256": "3664e2e1b48d833d6cb3a3d0235d611a317eb14122e4877e43cede3d70e6e3f8",
       "adapted": false,
-      "sourceCubeSha256": "9e875c42ecbc1baf7c7f06a72b0eb394784ee2ec4f7f341afb532192690281b3"
+      "sourceCubeSha256": "3486ea2fde9ddebb49fa69dc35c9234e970e29748bb5183660edbb5fda4daea9"
     },
     {
       "id": "builtin-vivid-slide",
       "title": "Vivid Slide",
       "asset": "vivid-slide.utlut",
-      "bytes": 933085,
-      "fingerprint": 6215529070647974016,
-      "captureFloatSha256": "dcd2b19b2b8b3c6e38a5a9bd7b08b134d026347d2ccc26f290e21fb64aed48da",
-      "previewFloatSha256": "517be35e8f6cb9b5f43116c68ed0181f6a3f3363e5c89ea2e35cf2e4db2d8150",
+      "bytes": 979390,
+      "fingerprint": -2886232203807240037,
+      "captureFloatSha256": "0dceb8d20348f35226ed0baa0e5214b0b0532f0cb35f84de946288ccd219a815",
+      "previewFloatSha256": "c0255e5ccbfc6e8f9489519a763cd997960de5e90ba7e7e244be263ed742b17e",
       "adapted": false,
-      "sourceCubeSha256": "3f18c9617bd671955cf95f4921e89c2585a65d59826f7db49638067528f78e9f"
+      "sourceCubeSha256": "96150f9a6c1344f82c82c464f879f294a61a13b37b922e4368ec4e1c737ff710"
     },
     {
       "id": "builtin-quiet-documentary",
       "title": "Quiet Documentary",
       "asset": "quiet-documentary.utlut",
-      "bytes": 795835,
-      "fingerprint": -2916869323104986662,
-      "captureFloatSha256": "d2f45691a79cc6613ffc4792d67f30dcf960638e63ca250904337e7769074534",
-      "previewFloatSha256": "cfa71e7e9c6965573e73548b90415366e070be582efe85fdecfd132eda80ec74",
+      "bytes": 828715,
+      "fingerprint": -6142022460626821197,
+      "captureFloatSha256": "71b34d38dd10797211be66e0c3970d109fd13708cd83a429fc7395c2563b3270",
+      "previewFloatSha256": "b39f5ed79d7506fbe149c4412ae4e7172d0422e69738ae3d02654603de9338f0",
       "adapted": false,
-      "sourceCubeSha256": "5451078e710072a0b0fe20447803336dbe9ff9869a8efa671519089068bfe1f5"
+      "sourceCubeSha256": "8b97bdbcd51c33c0547edcacf8133791a39ae5e1517c0d36fbf23ecb375d3d31"
     },
     {
       "id": "builtin-teal-and-amber",
       "title": "Teal and Amber",
       "asset": "teal-and-amber.utlut",
-      "bytes": 888915,
-      "fingerprint": -5196141316733753773,
-      "captureFloatSha256": "2a9081934eb8200b9e0ae5ad05c5b08e8861144deabb1d64bed14a6ce8b84501",
-      "previewFloatSha256": "489651c93e2e985f9ada61982d3b1eb1f74e8158a58f8d7ac528a342dfeba1d0",
+      "bytes": 982215,
+      "fingerprint": 2299722664205499186,
+      "captureFloatSha256": "ffcad064b8c0e0b8f33eb44691bfb430db56eac35f90b32c8bc2b64e450ba363",
+      "previewFloatSha256": "c167f694f3fc19a0a4ae39375426a6671e7d975016b237e2ab991ea63241164b",
       "adapted": false,
-      "sourceCubeSha256": "df0592f3dbb6be32f29c592b3db2f9231aa1d35849a7f3b80fe150c2cfaeaa23"
+      "sourceCubeSha256": "7956943f0172cf49ceb0f1c991b49a0e6d3660e13b5253689451e5d9c6b5e517"
     },
     {
       "id": "builtin-cool-steel",
       "title": "Cool Steel",
       "asset": "cool-steel.utlut",
-      "bytes": 800816,
-      "fingerprint": -5130862847617101147,
-      "captureFloatSha256": "4b80382f977b7b793185334304d2fdc6bb03edd64b73f432d24d163841950428",
-      "previewFloatSha256": "b6a4435d956d3f8da33b59733feecad8302234e02deef59dd1f10f3bde1d2d1a",
+      "bytes": 834627,
+      "fingerprint": 4069123207116989482,
+      "captureFloatSha256": "7553585d0169574b404fcba6660fb7d75e966cd7141ad49a6a56f71e2a5c6ee1",
+      "previewFloatSha256": "7f96b1ef5f03ac5edaf7a0a7f611297ddfbb5d834a75df1579930ec5b7ac0be8",
       "adapted": false,
-      "sourceCubeSha256": "fc86af3c7ec4ef193775f981b61c9867e65254bd66d8c9400489b23e5ea4bd93"
+      "sourceCubeSha256": "96c410d357d3e1f4e2196dd48edbdf6ba4864762aefd6ae8717994ebecdd2b6f"
     },
     {
       "id": "builtin-golden-hour",
       "title": "Golden Hour",
       "asset": "golden-hour.utlut",
-      "bytes": 865738,
-      "fingerprint": 3552471255982193722,
-      "captureFloatSha256": "f0c691af98b1e0a0d533b1311ec7f38ed5a1663dd45f651bb5bac7b125e0aa1b",
-      "previewFloatSha256": "0d6abe4951599fc53e8db11ef4f2bc7908f4bc26c8acbadc3573edb92da11f39",
+      "bytes": 933965,
+      "fingerprint": -1414041410225776366,
+      "captureFloatSha256": "7b993e2f0c577a2416c6669dfd0124ecfc155fd5f27513c0d007ef86b513a8d6",
+      "previewFloatSha256": "6c7b4c07fb4ca239b78599956d6015ddad936d6715b9c986a81446879c53ee97",
       "adapted": false,
-      "sourceCubeSha256": "224a6670b076480c2a884749c1da0bbbf4dce57604a7ce898f9b395d9b1b925d"
+      "sourceCubeSha256": "7663e42c3e1cf1e09715531b92409da04b7a09faf06b07ce7babaeb35099579d"
     },
     {
       "id": "builtin-forest",
       "title": "Forest",
       "asset": "forest.utlut",
-      "bytes": 835996,
-      "fingerprint": -95964075917716903,
-      "captureFloatSha256": "85fc1f5e99fee1854bc7fddcaa3fe68c5cb292e4d1d9eae2619acd05a68d4919",
-      "previewFloatSha256": "90bbc5bd7e4571bb3f52edb0f95044bc922d50a5176187e9adfdca02aa3761de",
+      "bytes": 916653,
+      "fingerprint": 3055638994483218927,
+      "captureFloatSha256": "34b2c0afc9ddc249377263adc4167ee5d55f96508804c673782c554c7ba7536e",
+      "previewFloatSha256": "9a942c024f898a7ae0bf69e3a70ce0720d1e62bb1a5533658b4cdb1120e2da6f",
       "adapted": false,
-      "sourceCubeSha256": "5741b183f32899b33fd66c680c99bf4cc34643f08f2c07841546cd2ac38b1c34"
+      "sourceCubeSha256": "c9e4a86103ad17d60577c22af8442bd908d0dc4317e7985df921b12d9fea82af"
     },
     {
       "id": "builtin-coastal",
       "title": "Coastal",
       "asset": "coastal.utlut",
-      "bytes": 866621,
-      "fingerprint": -4567744023171609857,
-      "captureFloatSha256": "f7ea0c6144b2853d0932d3f3a5fc0f7135f9052e8426aad07625efafef8f0f0c",
-      "previewFloatSha256": "7cc6d096b71913bddabe4a0fef6cfc39f82829e311e1075421e8b387c380152b",
+      "bytes": 943024,
+      "fingerprint": 905502571293057369,
+      "captureFloatSha256": "bd42a8adbe42b561fed7c93c19f8310ea5fbc5d343f4d217da614a54d00d13b9",
+      "previewFloatSha256": "9c8f20c7cc7d13a7be1b44182e3240dd74388d5c85de9c2131722256d0258b14",
       "adapted": false,
-      "sourceCubeSha256": "dc034d4dd9265ce431780882afe89fa8302c679560d8f7afb78deb9689a69e11"
+      "sourceCubeSha256": "43ebfcdfeb01b14e7f6ff3dc04b0086e1de79482f6bff810b0e1cfaa7b4231fc"
     },
     {
       "id": "builtin-urban-fade",
       "title": "Urban Fade",
       "asset": "urban-fade.utlut",
-      "bytes": 818147,
-      "fingerprint": -129029395647973091,
-      "captureFloatSha256": "67b042f436d2383577136fbccec777361e34c5a5f962c428f208ecfefb2afba7",
-      "previewFloatSha256": "f9c05b2e0e45c1b2e085e1eb99283bd20ebb7af64738e34de85f9021fe42cf76",
+      "bytes": 831779,
+      "fingerprint": 1097980917128204763,
+      "captureFloatSha256": "c016d4c302dd2c935039a93ef7864d2a1374918da9b8022fac6452a0566f3cd4",
+      "previewFloatSha256": "fdbb4bf1d88be355aa0897e91cce649c5d11630e275b3ee3d8e101901e2dd05c",
       "adapted": false,
-      "sourceCubeSha256": "9181a7c54a5b75e3413a4edaf158730d44e9490a7c7615b8c19fda6862b2ea5d"
+      "sourceCubeSha256": "13f52762e2541f93d163921dd102bce2a865ff3be0271d6d046e1c70c50dc878"
     },
     {
       "id": "builtin-night-tungsten",
       "title": "Night Tungsten",
       "asset": "night-tungsten.utlut",
-      "bytes": 865091,
-      "fingerprint": 1385774671079445958,
-      "captureFloatSha256": "f5d6cd90d689b5a8d734efe9ea3229486829bb0a1cb1df548de544598bb434f0",
-      "previewFloatSha256": "47ed53b3a98c56da3cef49211d33b0b7d4608aa951d3abea76210ac7c5642e75",
+      "bytes": 969691,
+      "fingerprint": -2709297362060182332,
+      "captureFloatSha256": "b0d5c50bcbead9a96a670982ce08ac9d3a1d76027e3a6d1e5ff33fd7d4413a2f",
+      "previewFloatSha256": "7c0b0235ba8b5e6e0b2ed00cc7d9b21062be35d06ec0b2612f54dbb5385c73fd",
       "adapted": false,
-      "sourceCubeSha256": "3be30668e75736673ae9a3614106a465e5512366fcbd4d3c8d933e082df531bd"
+      "sourceCubeSha256": "ae47c9c8139d48b65a9f09184adebf6a4c2018c6dd825bedf5d130084cc345cf"
     },
     {
       "id": "builtin-silver-mono",
@@ -162,67 +162,67 @@
       "id": "builtin-bleach-silver",
       "title": "Bleach Silver",
       "asset": "bleach-silver.utlut",
-      "bytes": 803886,
-      "fingerprint": -680368141116029838,
-      "captureFloatSha256": "175dacdb1788cfed2dd311c9b0fc7af7a0d86b2f057f2cff213a0cb3d57a36a7",
-      "previewFloatSha256": "89e838d96eddad6b4198d0393be28c2f52bb02d78f1a8dcd67636559bce715fa",
+      "bytes": 813367,
+      "fingerprint": -978205739811627177,
+      "captureFloatSha256": "8caec3c276b0f91b9cafe9ad6e6897643cf61873da4c6d43a24f800f035cd93c",
+      "previewFloatSha256": "344d64d8212a924ed705d285add52afc8aac25312ffb7ae8defecfd7cab10eee",
       "adapted": false,
-      "sourceCubeSha256": "d581703c83ad1065c4288f498328ff5cf66e3821318c6b4ffc672274d8613dfb"
+      "sourceCubeSha256": "74538b330f1dd4c37946983cbf4acecba1e81501597232d788180f1a9aec7d55"
     },
     {
       "id": "builtin-amber-light-slay",
       "title": "Amber Light - slay",
       "asset": "amber-light-slay.utlut",
-      "bytes": 275349,
-      "fingerprint": -4390606518946560376,
-      "captureFloatSha256": "947c5f3ea39a72b386f48807ddca69083a942ab665f6612e65dbe03d1b74fa9b",
-      "previewFloatSha256": "abe8de04a0c5fa44375d3227ee8f8c16564263a4802450e2c421302eed4396a2",
+      "bytes": 45283,
+      "fingerprint": 1014735322823706306,
+      "captureFloatSha256": "c5dea8839245b711e7e4527770a01edbb373185d81537ced72799ad7f2d32872",
+      "previewFloatSha256": "6c7452517a7f8e2bf32f50f17eac1c3e23bb6a5ce6b5cc621a0073e44bf5cb2c",
       "adapted": true,
-      "sourceCubeSha256": "2a73c0cacc732f389a5e42351a32608a4356bc27b58f439d35789f81ef4a3353"
+      "sourceCubeSha256": "24ee952fdf04f7ceb8dd8d48c9757fffeb74103690fd330e957684c83f466670"
     },
     {
       "id": "builtin-matte-film-slay",
       "title": "Matte Film - slay",
       "asset": "matte-film-slay.utlut",
-      "bytes": 291772,
-      "fingerprint": -2958331227324827861,
-      "captureFloatSha256": "94aeb99e201e33e8084857b287031dfdfb9de4da6e4a24f73c22cb8c079fc105",
-      "previewFloatSha256": "48cb3fce7067b1fc8636920593e951869b8fa250b198ad8c41b87dfb70b99ff0",
+      "bytes": 45826,
+      "fingerprint": 593159645712326358,
+      "captureFloatSha256": "7196cb5532134867e4dd00467b5b7fc40a055804dc3b5b630cdc6d600e974b5d",
+      "previewFloatSha256": "f591f50b9cb41babb52bdf4efdccb6f63c2b8dba9a75f1c214f68ec415b7c603",
       "adapted": true,
-      "sourceCubeSha256": "bf8e3dc38c2fed91e18dc5d9205015e47402ebd1c85e22d21af018e4b245cd35"
+      "sourceCubeSha256": "4359420f35ccf5ab6641466ee7c466ae84c33720ecde634d5ea1ebf4cc7d1817"
     },
     {
       "id": "builtin-neon-city-slay",
       "title": "Neon City - slay",
       "asset": "neon-city-slay.utlut",
-      "bytes": 259991,
-      "fingerprint": 3412422864296213212,
-      "captureFloatSha256": "4f3a47bbc1d410f3ea1a3b02b0fa6e8b64be2e3c4c763ff0ffefdd111a676a67",
-      "previewFloatSha256": "337a1a25bc20d89992a9be69a43c3ee92155db8e92b23b364a140c39f48ef98a",
+      "bytes": 49456,
+      "fingerprint": -5082187130643776028,
+      "captureFloatSha256": "4233804e4dc62325ec22d9b573d1648b2cd93ba81650883272077ce18e6ae0dd",
+      "previewFloatSha256": "84d0661b134a0fc688f9f31430e6ac8f2770c15bdc73d72497a5a045e993bdb2",
       "adapted": true,
-      "sourceCubeSha256": "8cf1c5706eda2cda771f00f9b2c193370c7860050c0483201dc299a27d85fc35"
+      "sourceCubeSha256": "b00190a4feb1f3b3887025bd9e7b7994bc926acf510fe58c7d735957ddf90bd6"
     },
     {
       "id": "builtin-cinema-film-slay",
       "title": "Cinema Film - slay",
       "asset": "cinema-film-slay.utlut",
-      "bytes": 287097,
-      "fingerprint": 6843721142037582378,
-      "captureFloatSha256": "3353d1fca564664d3c72fb3ffc06b4a672494ad3b40d9c77fd262ec00546a576",
-      "previewFloatSha256": "9f6b18cd4e15ebcca60e600a71fb4a4585ca42df28ceaf3a30d530c748ffb04d",
+      "bytes": 46032,
+      "fingerprint": 156852848918599772,
+      "captureFloatSha256": "170ac57012751f8600a3608c4d1f61d08cfe9e6665e0e7050ca8ec7c655202e5",
+      "previewFloatSha256": "026ccb25806704dda4caf723d5e45afb5d07dbda09025ac1931dd220fd33b116",
       "adapted": true,
-      "sourceCubeSha256": "d86e99cb75cd0faedf8bfa83dccca5efc433543ec4c64ca37fcd91b80ad8ce90"
+      "sourceCubeSha256": "4e0fc3375181b46f222cb68c414938080e1828c81add4607ff21dee3fc81e3a5"
     },
     {
       "id": "builtin-gentle-portrait-slay",
       "title": "Gentle Portrait - slay",
       "asset": "gentle-portrait-slay.utlut",
-      "bytes": 295798,
-      "fingerprint": 6034247352767851821,
-      "captureFloatSha256": "bbc430370482fdf0e2796bf641cffb4d40b6bf03847b0ca691c429515a092560",
-      "previewFloatSha256": "789cde5e45b241b94ddc699ed353dcebe74c6b0ab1c2d44d82ea8f9901d9ff70",
+      "bytes": 46245,
+      "fingerprint": 8267659389504666774,
+      "captureFloatSha256": "197101259c575ad668d02bdfc89e6b3c28af4e21f4f7fe2549b6a282c00bf63d",
+      "previewFloatSha256": "402be0b1b0c63f1ad24b4f4b23964c80e76b36ed503e35fcbc85de7d038bff50",
       "adapted": true,
-      "sourceCubeSha256": "4bb6a2ead63a46b65213ac2462c7ee7b46d699a97af32583a8fe2143b2d99060"
+      "sourceCubeSha256": "701a2cf336b0803752a354faab5cb4fd2eb605484eb4695f95db6b2c8757bb43"
     }
   ]
 }

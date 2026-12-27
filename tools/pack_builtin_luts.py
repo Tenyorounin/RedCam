@@ -52,6 +52,7 @@ def main():
     rows=[]
     with zipfile.ZipFile(args.pack_zip) as z:
         manifest=json.loads(z.read("manifest.json")); report=json.loads(z.read("validation.json"))
+        version=manifest["version"]
         checks={r["id"]:r for r in report["checks"]}
         assert len(manifest["looks"])==20
         for i,look in enumerate(manifest["looks"]):
@@ -98,8 +99,9 @@ internal object BuiltInLutCatalog {
     fun find(id: String): Look? = byId[id]
 }
 '''
-    dest.write_text(text,encoding="utf-8")
-    (assets/"manifest.json").write_text(json.dumps({"format":"UTL1","size":N,"scale":SCALE,"source":"UltraTone 3D LUT pack v2","looks":rows},indent=2)+"\n",encoding="utf-8")
+    dest.write_text(text.replace("pack v2",f"pack v{version}"),encoding="utf-8")
+    (assets/"manifest.json").write_text(json.dumps({"format":"UTL1","size":N,"scale":SCALE,"source":f"UltraTone 3D LUT pack v{version}","looks":rows},indent=2)+"\n",encoding="utf-8")
     print("Total compressed assets:",sum(row["bytes"] for row in rows),"bytes")
 if __name__=="__main__":
     main()
+
