@@ -592,7 +592,7 @@ static void refineVisibleNarrowShape(Result& result,const std::function<void(con
     if(applied)report("REW: verified "+std::to_string(applied)+" final visible seam shape correction");
 }
 
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* panorama=nullptr){
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* originals=nullptr,bool horizontalCrop=false){
     int height=width/2;const int n=static_cast<int>(frames.size());Result result;
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
     report("OpenCV: matching brightness and colour across overlapping original photographs");
@@ -726,12 +726,14 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         return m.at<uchar>(y,x)!=0;
     };
     // Registration, colour matching and seam planning stay at their validated
-    // working resolution. Only the final panorama samples the original JPEG.
-    // Work out the usable horizontal rectangle before allocating a giant chart.
-    panorama_crop::Crop viewport{0,0,width,height};
+    // working resolution. Final output samples the original JPEGs directly.
+    // Landscape computes a crop and angular scale; a Photo Sphere keeps the
+    // requested complete 2:1 chart, including the existing pole corrections.
+    panorama_crop::Crop viewport{0,0,width,height},crop=viewport;
+    const int planWidth=width,planHeight=height;
     std::vector<std::shared_ptr<panorama_resolution::MappedMat>> original;
-    if(panorama){
-        const int planWidth=width,planHeight=height;
+    if(horizontalCrop){
+        if(!originals)throw std::runtime_error("Missing original panorama input");
         Rays planRays(planWidth,planHeight);
         Mat covered=Mat::zeros(planHeight,planWidth,CV_8U);
         report("OpenCV: measuring panorama crop at registration resolution");
@@ -747,25 +749,29 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
             }
         });
         std::vector<int> centers;
-        for(double longitude:panorama->longitude)centers.push_back(panorama_resolution::column(longitude,planWidth));
-        auto crop=panorama_crop::find(planWidth,planHeight,planHeight/2,centers,[&](int x,int y){return covered.ptr<uchar>(y)[x]!=0;});
+        for(double longitude:originals->longitude)centers.push_back(panorama_resolution::column(longitude,planWidth));
+        crop=panorama_crop::find(planWidth,planHeight,planHeight/2,centers,[&](int x,int y){return covered.ptr<uchar>(y)[x]!=0;});
         if(crop.height<std::max(1,planHeight/10)||crop.width<=crop.height)
             throw std::runtime_error("No fully covered horizontal panorama across every captured frame. Keep the phone level and recapture.");
-        std::vector<double> nativeFocal;
+    }
+    std::vector<double> nativeFocal;
+    if(originals){
         for(int i=0;i<n;++i){
             report("OpenCV: loading original JPEG "+std::to_string(i+1)+"/"+std::to_string(n));
-            Mat full=imread(panorama->jpegPaths.at(i),IMREAD_COLOR);
-            if(full.empty())throw std::runtime_error("Cannot decode original panorama frame "+std::to_string(i+1));
+            Mat full=imread(originals->jpegPaths.at(i),IMREAD_COLOR);
+            if(full.empty())throw std::runtime_error("Cannot decode original photograph "+std::to_string(i+1));
             const Mat& reduced=*frames[i].image;
             const double sx=double(full.cols)/reduced.cols,sy=double(full.rows)/reduced.rows;
             if(std::abs(sx/sy-1.)>.015)
-                throw std::runtime_error("Original panorama frame orientation differs from registration image");
-            nativeFocal.push_back(panorama->focal.at(i)*std::max(sx,sy));
+                throw std::runtime_error("Original photograph orientation differs from registration image");
+            nativeFocal.push_back(originals->focal.at(i)*std::max(sx,sy));
             result.nativeSourceSizes.push_back(full.size());
-            auto backing=std::make_shared<panorama_resolution::MappedMat>(panorama->scratchDir,full.rows,full.cols,CV_8UC3);
+            auto backing=std::make_shared<panorama_resolution::MappedMat>(originals->scratchDir,full.rows,full.cols,CV_8UC3);
             full.copyTo(backing->mat);full.release();backing->releasePages();
             original.push_back(std::move(backing));
         }
+    }
+    if(horizontalCrop){
         width=panorama_resolution::chartWidth(nativeFocal);height=width/2;
         const double scale=double(width)/planWidth;
         const int left=int(std::ceil(crop.x*scale));
@@ -777,12 +783,14 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
            viewport.width>65500||viewport.height>65500||viewport.area()>std::numeric_limits<int>::max())
             throw std::runtime_error("Full-resolution panorama exceeds the JPEG raster limits");
         report("OpenCV: rendering original-resolution panorama "+std::to_string(viewport.width)+" x "+std::to_string(viewport.height));
+    }else if(originals){
+        report("OpenCV: rendering Photo Sphere from original photographs "+std::to_string(width)+" x "+std::to_string(height));
     }
     result.chartWidth=width;result.chartHeight=height;result.viewport=viewport;
     const int outW=viewport.width,outH=viewport.height;
     auto raster=[&](int type)->Mat{
-        if(!panorama)return Mat::zeros(outH,outW,type);
-        auto backing=std::make_shared<panorama_resolution::MappedMat>(panorama->scratchDir,outH,outW,type);
+        if(!originals)return Mat::zeros(outH,outW,type);
+        auto backing=std::make_shared<panorama_resolution::MappedMat>(originals->scratchDir,outH,outW,type);
         Mat image=backing->mat;result.backing.push_back(std::move(backing));return image;
     };
     result.image=raster(CV_8UC3);result.mask=raster(CV_8U);result.ownership=raster(CV_16U);
@@ -790,7 +798,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     if(nadirIndex>=0&&!result.nadir.mask.empty())result.nadirRepair=raster(CV_8U);
     Rays rays(width,height);
     auto sourceColor=[&](const Sample& p){
-        if(!panorama)return color(frames[p.index],p);
+        if(!originals)return color(frames[p.index],p);
         Frame f;f.image=&original[p.index]->mat;
         Sample native=p;
         // The work-image projection uses pixel-centre coordinates.
@@ -950,7 +958,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         ",\"unprotectedGainWouldClip\":"+std::to_string(h.predictedClipped)+",\"newClipsBeforeJpeg\":"+std::to_string(h.newlyClipped)+
         ",\"shoulderProtectedPixels\":"+std::to_string(h.protectedPixels)+"}";};
     result.highlightDiagnostics="{\"method\":\"channel_ratio_preserving_shoulder\",\"knee\":220,\"upper\":"+json(top)+",\"lower\":"+json(bottom)+"}";
-    if(!panorama&&useRew&&!result.local.narrowWarps.empty())refineVisibleNarrowShape(result,report);
+    if(!horizontalCrop&&useRew&&!result.local.narrowWarps.empty())refineVisibleNarrowShape(result,report);
     return result;
 }
 } // namespace sphere_render

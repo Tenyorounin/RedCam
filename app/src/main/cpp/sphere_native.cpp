@@ -2050,8 +2050,15 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         Mat nadirDepth;
         for(size_t i=0;i<renderFrames.size();++i)if(renderFrames[i].target==0){nadirDepth=aiDepth[included[i]];break;}
         panorama_resolution::Input panorama;
-        if(horizontalPanorama){
-            panorama.scratchDir=diagnosticRoot;
+        // Keep the existing small developer preview. The standard sphere and
+        // Landscape both sample original JPEGs, but only Landscape crops and
+        // derives its final chart scale from camera focal length.
+        const bool useOriginals=horizontalPanorama||width>4096;
+        if(useOriginals){
+            const std::string outputName=str(env,output);
+            const auto slash=outputName.find_last_of('/');
+            panorama.scratchDir=horizontalPanorama?diagnosticRoot:
+                (slash==std::string::npos?diagnosticRoot:outputName.substr(0,slash));
             for(size_t i=0;i<cameras.size();++i){
                 panorama.jpegPaths.push_back(originalPaths.at(included[i]));
                 panorama.focal.push_back(cameras[i].focal);
@@ -2059,8 +2066,18 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 panorama.longitude.push_back(std::atan2(d[0],d[2]));
             }
         }
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,horizontalPanorama?&panorama:nullptr);
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama);
         if(horizontalPanorama)width=composed.chartWidth;
+        else {
+            std::ofstream resolution(diagnosticRoot+"/sphere-resolution.json");
+            resolution<<"{\"outputWidth\":"<<composed.image.cols<<",\"outputHeight\":"<<composed.image.rows
+                <<",\"originalJpegSampling\":"<<(useOriginals?"true":"false")<<",\"sourceDimensions\":[";
+            for(size_t i=0;i<composed.nativeSourceSizes.size();++i){
+                if(i)resolution<<",";
+                const auto size=composed.nativeSourceSizes[i];resolution<<"["<<size.width<<","<<size.height<<"]";
+            }
+            resolution<<"]}";
+        }
         const int nadirPixels=composed.nadirRepair.empty()?0:cv::countNonZero(composed.nadirRepair);
         const auto& nd=composed.nadir;
         std::ostringstream nadirReport;

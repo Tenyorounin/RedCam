@@ -8,6 +8,14 @@ import org.json.JSONObject
 import kotlin.math.*
 
 object SphereStitcher {
+    // Google Pixel Photo Sphere exports a complete 8704 x 4352 chart.
+    internal const val PHOTO_SPHERE_WIDTH=8704
+    internal const val PHOTO_SPHERE_HEIGHT=PHOTO_SPHERE_WIDTH/2
+    internal fun renderWidth(horizontalPanorama:Boolean,fastPreview:Boolean)=when{
+        fastPreview -> 2048
+        horizontalPanorama -> 4096 // registration crop only; native sets final angular scale
+        else -> PHOTO_SPHERE_WIDTH
+    }
     data class Options(val fastPreview:Boolean=false,val diagnostics:Boolean=true,
         val aiGapCleanup:Boolean=true,val boundedOpenCvSolve:Boolean=true,
         val groupedOpenCv:Boolean=true,val jointSurfaceOpenCv:Boolean=true,
@@ -19,8 +27,9 @@ object SphereStitcher {
         val files=dir.listFiles()?.filter{it.extension=="jpg"&&it.name.startsWith("frame-")}
             ?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
         require(files.isNotEmpty())
-        val width=if(options.fastPreview)2048 else 4096
-        stitchOpenCv(files,dir,out,width,width/2,options,context,isHorizontalDataset(dir),progress)
+        val horizontal=isHorizontalDataset(dir)
+        val width=renderWidth(horizontal,options.fastPreview)
+        stitchOpenCv(files,dir,out,width,width/2,options,context,horizontal,progress)
     }
     // Fixed adjacency for the 28 existing capture target IDs. Each bit is a
     // candidate overlapping target. Generated once from the known capture layout
@@ -258,7 +267,12 @@ object SphereStitcher {
                 BitmapFactory.decodeFile(out.absolutePath,bounds)
                 check(bounds.outHeight>0&&bounds.outWidth>bounds.outHeight){"Invalid panorama crop"}
                 report.put("outputWidth",bounds.outWidth).put("outputHeight",bounds.outHeight)
-            }else writeSphereMetadata(out,width,height,used.length())
+            }else {
+                val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
+                BitmapFactory.decodeFile(out.absolutePath,bounds)
+                check(bounds.outWidth==width&&bounds.outHeight==height){"Invalid Photo Sphere output dimensions"}
+                writeSphereMetadata(out,width,height,used.length())
+            }
             if(options.diagnostics)out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)
             report.put("status","success")
             progress("REW used ${used.length()}/${files.size} frames")
@@ -272,6 +286,8 @@ object SphereStitcher {
             if(native!=null)report.put("native",native)
             val projection=runCatching{JSONObject(File(diagnostics,"opencv-projection.json").readText())}.getOrNull()
             if(projection!=null)report.put("projection",projection)
+            val resolution=runCatching{JSONObject(File(diagnostics,"sphere-resolution.json").readText())}.getOrNull()
+            if(resolution!=null)report.put("resolution",resolution)
             val featureData=runCatching{JSONObject(featureReport.readText())}.getOrNull()
             if(featureData!=null)report.put("featureMatching",featureData)
             val frameFeatures=featureData?.optJSONArray("frames")

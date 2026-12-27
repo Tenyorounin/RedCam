@@ -271,13 +271,12 @@ internal class SphereCaptureSession(
         try {
             val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
             val stillBuilder=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF)
-            if(horizontal){
-                // Preserve native still-photo resolution, not preview/analysis resolution.
-                stillBuilder.setResolutionSelector(androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
-                    .setAspectRatioStrategy(androidx.camera.core.resolutionselector.AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                    .setResolutionStrategy(androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-                    .build())
-            }
+            // Both sweep modes retain original still-photo resolution.
+            // Preview and quality-analysis resolutions are independent.
+            stillBuilder.setResolutionSelector(androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                .setAspectRatioStrategy(androidx.camera.core.resolutionselector.AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                .build())
             val ic=stillBuilder.build()
             val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(320,240)).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(ContextCompat.getMainExecutor(host)){image->analyzeQuality(image)}

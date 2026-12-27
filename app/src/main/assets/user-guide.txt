@@ -42,7 +42,7 @@ Photo Sphere: create a full 360° photo. Select Photo Sphere on the mode dial; c
 
 In Landscape and Photo Sphere the zoom rail becomes Stop and Undo. Stop stitches the photographs already collected; an incomplete sphere can have gaps. Undo removes the most recent photograph; move away from its target and return to recapture it. Select another camera mode to leave (you can choose whether to discard an unfinished capture). Completing all targets starts stitching automatically in either mode. The center globe shows the current processing phase, and the camera returns to the previous mode after processing. Keep the app open until the save message. Alignment and local AI gap repair run on your phone; moving subjects, close objects and missing coverage can still cause artifacts.
 
-Photo Spheres are saved to Pictures/UltraTone when possible, with 360° viewer metadata. The source ZIP and diagnostic ZIP are retained in Download/UltraTone/PhotoSphere by default. More → DEV → Reprocess ZIP can stitch a previously exported source dataset again.
+Photo Spheres are saved as 8,704 × 4,352 (37.9 MP) JPEGs rendered directly from the original photographs, with 360° viewer metadata, in Pictures/UltraTone when possible. Alignment uses smaller working images; the higher-resolution final stitch requires more processing time and temporary storage. The source ZIP and diagnostic ZIP are retained in Download/UltraTone/PhotoSphere by default. More → DEV → Reprocess ZIP can stitch a previously exported source dataset again.
 
 MORE CONTROLS
 UltraTone Style: adjust the strength of the rendering. Reduce it for a gentler result; increase it when you want a stronger treatment. Some other controls have their own independent effect.

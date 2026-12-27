@@ -10,6 +10,7 @@ import ai.onnxruntime.OrtSession
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.BitSet
 import org.json.JSONObject
 import kotlin.math.*
 
@@ -25,6 +26,17 @@ internal object SphereInpainting {
     private const val RADIUS = 1.05
     private const val MAX_MISSING_FRACTION = 0.02
 
+    // A 37.9 MP ARGB IntArray would duplicate the 145 MiB bitmap.
+    // Keep one mutable image and read/write only the pixels the small
+    // inference charts need. Compact bitsets retain exact full-size masks.
+    private class PixelAccess(private val image:Bitmap) {
+        private val width=image.width
+        operator fun get(i:Int)=image.getPixel(i%width,i/width)
+        operator fun set(i:Int,value:Int){image.setPixel(i%width,i/width,value)}
+    }
+    private fun decodeMask(file:File)=BitmapFactory.decodeFile(file.absolutePath,
+        BitmapFactory.Options().apply{inPreferredConfig=Bitmap.Config.RGB_565})
+
     fun repair(context:Context,baseline:File,coverage:File,sceneRepair:File?,nadirRepair:File?,candidate:File,
                report:JSONObject,progress:(String)->Unit):Boolean {
         val started=android.os.SystemClock.elapsedRealtime()
@@ -32,9 +44,9 @@ internal object SphereInpainting {
             ?:error("Invalid lossless sphere input")
         try {
             val w=image.width;val h=image.height
-            check(w==2*h&&w in 2048..4096){"Unexpected sphere dimensions"}
-            val mask=BitmapFactory.decodeFile(coverage.absolutePath)?:error("Missing full-resolution coverage")
-            val holes=BooleanArray(w*h)
+            check(w==2*h&&w in 2048..SphereStitcher.PHOTO_SPHERE_WIDTH){"Unexpected sphere dimensions"}
+            val mask=decodeMask(coverage)?:error("Missing full-resolution coverage")
+            val holes=BitSet(w*h)
             var missing=0
             val poleCounts=intArrayOf(0,0)
             try {
@@ -52,13 +64,13 @@ internal object SphereInpainting {
                 .put("southMissingPixels",poleCounts[1]).put("chartSize",SIDE)
             // The source-specific photographer mask is distinct from true
             // missing rays. Admit only pixels in the nadir chart and cap size.
-            var nadir: BooleanArray?=null
+            var nadir: BitSet?=null
             var nadirCount=0
             if(nadirRepair?.isFile==true){
-                val nm=BitmapFactory.decodeFile(nadirRepair.absolutePath)
+                val nm=decodeMask(nadirRepair)
                 if(nm!=null)try{
                     check(nm.width==w&&nm.height==h){"Nadir mask dimensions differ"}
-                    val marks=BooleanArray(w*h)
+                    val marks=BitSet(w*h)
                     val row=IntArray(w)
                     for(y in 3*h/4 until h){
                         nm.getPixels(row,0,w,0,y,w,1)
@@ -73,10 +85,10 @@ internal object SphereInpainting {
                 (missing+nadirCount).toDouble()/(w*h)<=MAX_MISSING_FRACTION
             if(!nadirAllowed)nadir=null
             report.put("nadirRepairRequestedPixels",nadirCount).put("nadirRepairAllowed",nadirAllowed)
-            val scene=BooleanArray(w*h)
+            val scene=BitSet(w*h)
             var sceneCount=0
             if(sceneRepair?.isFile==true){
-                val sm=BitmapFactory.decodeFile(sceneRepair.absolutePath)
+                val sm=decodeMask(sceneRepair)
                 if(sm!=null)try{
                     check(sm.width==w&&sm.height==h){"Scene mask dimensions differ"}
                     val row=IntArray(w)
@@ -94,7 +106,7 @@ internal object SphereInpainting {
             val poleAllowed=missing>0&&missing.toDouble()/(w*h)<=MAX_MISSING_FRACTION
             report.put("sceneRepairRequestedPixels",sceneCount).put("sceneRepairAllowed",sceneAllowed)
             if((!poleAllowed||poleCounts.sum()==0)&&!nadirAllowed&&!sceneAllowed){report.put("status","no_safe_repair_mask");return false}
-            val pixels=IntArray(w*h);image.getPixels(pixels,0,w,0,0,w,h)
+            val pixels=PixelAccess(image)
             val environment=OrtEnvironment.getEnvironment()
             val model=context.assets.open(MODEL).use{it.readBytes()}
             var filled=0
@@ -131,7 +143,6 @@ internal object SphereInpainting {
             if(filled+sceneFilled+nadirFilled==0){report.put("status","no_safe_repair");return false}
             // Encode once. Outside the explicit repair masks, retain the
             // lossless native baseline exactly.
-            image.setPixels(pixels,0,w,0,0,w,h)
             candidate.outputStream().use{check(image.compress(Bitmap.CompressFormat.JPEG,95,it)){"AI JPEG encode failed"}}
             return candidate.length()>0
         }finally{image.recycle()}
@@ -141,12 +152,22 @@ internal object SphereInpainting {
     // (not at the poles). Keep native pixel resolution and a large context.
     // Group neighboring marked tiles, so each small person fragment
     // is generated coherently in one inference rather than tiled seams.
-    private fun repairScene(env:OrtEnvironment,session:OrtSession,pixels:IntArray,
-                            holes:BooleanArray,scene:BooleanArray,w:Int,h:Int,report:JSONObject):Int {
-        val tile=192
+    private fun repairScene(env:OrtEnvironment,session:OrtSession,pixels:PixelAccess,
+                            holes:BitSet,scene:BitSet,w:Int,h:Int,report:JSONObject):Int {
+        // Preserve the angular footprint of the established 4096-pixel
+        // scene charts at the larger output resolution. Only generated
+        // foreground pixels are resampled back into the original raster.
+        val scale=max(1.0,w/4096.0)
+        val tile=(192*scale).roundToInt()
+        val span=(SIDE*scale).roundToInt()
+        val maxComponent=((SIDE-128)*scale).roundToInt()
         val tw=(w+tile-1)/tile;val th=(h+tile-1)/tile
         val active=BooleanArray(tw*th)
-        for(i in scene.indices)if(scene[i])active[(i/w/tile)*tw+(i%w/tile)]=true
+        var marked=scene.nextSetBit(0)
+        while(marked>=0){
+            active[(marked/w/tile)*tw+(marked%w/tile)]=true
+            marked=scene.nextSetBit(marked+1)
+        }
         val seen=BooleanArray(active.size)
         val n=SIDE*SIDE
         var filled=0;var charts=0
@@ -167,16 +188,28 @@ internal object SphereInpainting {
             }
             if(charts>=12)break
             // Do not inpaint large portions of the scene.
-            if((maxX-minX+1)*tile>SIDE-128||(maxY-minY+1)*tile>SIDE-128)continue
-            val left=(minX*tile+min(w,(maxX+1)*tile))/2-SIDE/2
-            val top=((minY*tile+min(h,(maxY+1)*tile))/2-SIDE/2).coerceIn(0,h-SIDE)
+            if((maxX-minX+1)*tile>maxComponent||(maxY-minY+1)*tile>maxComponent)continue
+            val left=(minX*tile+min(w,(maxX+1)*tile))/2-span/2
+            val top=((minY*tile+min(h,(maxY+1)*tile))/2-span/2).coerceIn(0,h-span)
             val rgb=ByteBuffer.allocateDirect(3*n).order(ByteOrder.nativeOrder())
             val mask=ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder())
             var chartHoles=0
             for(y in 0 until SIDE)for(x in 0 until SIDE){
-                val sx=((left+x)%w+w)%w
-                val at=(top+y)*w+sx
-                val bad=scene[at]||holes[at]
+                val sx=((left+((x+.5)*span/SIDE).toInt())%w+w)%w
+                val sy=top+((y+.5)*span/SIDE).toInt()
+                val at=sy*w+sx
+                // A thin masked fragment must not disappear during chart
+                // sampling: a model cell is masked if any contributing
+                // original pixel is marked.
+                var bad=scene[at]||holes[at]
+                if(span>SIDE&&!bad){
+                    val x0=x*span/SIDE;val x1=((x+1)*span+SIDE-1)/SIDE
+                    val y0=y*span/SIDE;val y1=((y+1)*span+SIDE-1)/SIDE
+                    search@ for(yy in y0 until y1)for(xx in x0 until x1){
+                        val q=(top+yy)*w+((left+xx)%w+w)%w
+                        if(scene[q]||holes[q]){bad=true;break@search}
+                    }
+                }
                 val i=y*SIDE+x
                 if(bad)chartHoles++
                 mask.put(i,if(bad)0.toByte() else 255.toByte())
@@ -211,9 +244,13 @@ internal object SphereInpainting {
                 for(y in ty*tile until min(h,(ty+1)*tile))for(x in tx*tile until min(w,(tx+1)*tile)){
                     val i=y*w+x
                     if(!scene[i])continue
-                    val cx=((x-left)%w+w)%w;val cy=y-top
-                    if(cx !in 0 until SIDE||cy !in 0 until SIDE)continue
-                    val c=chart[cy*SIDE+cx]
+                    val sx=((x-left)%w+w)%w;val sy=y-top
+                    if(sx !in 0 until span||sy !in 0 until span)continue
+                    val cx=((sx+.5)*SIDE/span-.5).coerceIn(0.0,SIDE-1.0)
+                    val cy=((sy+.5)*SIDE/span-.5).coerceIn(0.0,SIDE-1.0)
+                    val a=floor(cx).toInt();val b=floor(cy).toInt()
+                    val a1=min(a+1,SIDE-1);val b1=min(b+1,SIDE-1)
+                    val c=interpolate(chart[b*SIDE+a],chart[b*SIDE+a1],chart[b1*SIDE+a],chart[b1*SIDE+a1],cx-a,cy-b)
                     if((c and 0xffffff)==0)continue
                     pixels[i]=c;filled++
                 }
@@ -225,7 +262,7 @@ internal object SphereInpainting {
 
     private data class PoleFill(val native:Int=0,val foreground:Int=0)
 
-    private fun repairPole(env:OrtEnvironment,session:OrtSession,pixels:IntArray,holes:BooleanArray,foreground:BooleanArray?,
+    private fun repairPole(env:OrtEnvironment,session:OrtSession,pixels:PixelAccess,holes:BitSet,foreground:BitSet?,
                            w:Int,h:Int,north:Boolean,report:JSONObject):PoleFill {
         fun bad(i:Int)=holes[i]||foreground?.get(i)==true
         val n=SIDE*SIDE
