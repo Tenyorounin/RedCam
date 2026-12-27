@@ -210,6 +210,7 @@ inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
 #include "sphere_local.hpp"
 #include "sphere_visible_shape.hpp"
 #include "sphere_subjects.hpp"
+#include "sphere_nadir_cleanup.hpp"
 #include "sphere_ceiling.hpp"
 #include "sphere_upper.hpp"
 #include "sphere_floor_recovery.hpp"
@@ -482,7 +483,7 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 }
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
-struct Result {Mat image,mask,ownership,sceneRepair;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+struct Result {Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 // Measure the actual selected pixels, after all geometry and subject
 // ownership decisions. The correction is only a tiny, common-coordinate
 // patch inside a previously accepted narrow-overlap ground repair.
@@ -531,6 +532,7 @@ static void refineVisibleNarrowShape(Result& result,const std::function<void(con
             std::vector<Edit> edits;bool safe=true;
             auto protectedPixel=[&](int x,int y){
                 if(!result.sceneRepair.empty()&&result.sceneRepair.at<uchar>(y,x))return true;
+                if(!result.nadirRepair.empty()&&result.nadirRepair.at<uchar>(y,x))return true;
                 const auto& m=result.subjects.labels;
                 if(!m.empty()&&m.at<short>(std::min(m.rows-1,y*m.rows/h),std::min(m.cols-1,x*m.cols/w))>=0)return true;
                 return false;
@@ -583,7 +585,7 @@ static void refineVisibleNarrowShape(Result& result,const std::function<void(con
     if(applied)report("REW: verified "+std::to_string(applied)+" final visible seam shape correction");
 }
 
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew=true){
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested){
     const int height=width/2,n=static_cast<int>(frames.size());Result result;
     result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
     result.ownership=Mat::zeros(height,width,CV_16U);
@@ -666,6 +668,21 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         else result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"joint_geometry_already_validated\"}";}
     catch(const std::exception&){result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
     if(result.subjects.sceneRepairCells>0)result.sceneRepair=Mat::zeros(height,width,CV_8U);
+    // Identify only compact foreground at the edge of the nadir source.
+    // Keep its projection, ownership and coverage intact; the later AI pass
+    // receives a separate mask of the actual selected foreground samples.
+    int nadirIndex=-1;
+    if(nadirRequested)for(int i=0;i<n;++i)if(frames[i].target==0){
+        nadirIndex=i;
+        try{result.nadir=nadir_cleanup::detect(frames[i],nadirDepth);}
+        catch(const std::exception&){result.nadir.status="detection_failed";}
+        if(!result.nadir.mask.empty()){
+            result.nadirRepair=Mat::zeros(height,width,CV_8U);
+            report("OpenCV: marked "+std::to_string(result.nadir.components)+" compact photographer-foot regions from the original ground image");
+        }
+        break;
+    }
+
     // A tiny low-pass copy per source (approximately 1/64 original storage).
     // Blend only the low-frequency illumination, keep the chosen source's
     // fine details. No full-size warped stacks or graph-cut allocations.
@@ -685,6 +702,10 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
             int x1=int(std::ceil((det.box.br().x+dx)*sx)),y1=int(std::ceil((det.box.br().y+dy)*sy));
             Rect r(x0,y0,std::max(0,x1-x0+1),std::max(0,y1-y0+1));r&=Rect(0,0,exclusion.cols,exclusion.rows);
             if(!r.empty())exclusion(r).setTo(255);
+        }
+        if(i==nadirIndex&&!result.nadir.mask.empty()){
+            Mat foot;resize(result.nadir.mask,foot,exclusion.size(),0,0,INTER_AREA);
+            cv::bitwise_or(exclusion,foot,exclusion);
         }
         if(countNonZero(exclusion)){
             // sigma=2 low-resolution pixels, truncate beyond 3.5 sigma
@@ -783,6 +804,9 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     if(peak(c)<peak(unprotected)-.05f)++h.protectedPixels;
                     ++selected[a.index];mask[x]=255;
                     result.ownership.ptr<ushort>(y)[x]=ushort(a.index+1);
+                    if(a.index==nadirIndex&&!result.nadirRepair.empty()&&y>=3*height/4&&
+                       nadir_cleanup::contains(result.nadir.mask,frames[a.index],a))
+                        result.nadirRepair.ptr<uchar>(y)[x]=255;
                     if(!result.sceneRepair.empty()){
                         const auto& m=result.subjects.sceneRepair;
                         int id=m.at<short>(std::min(m.rows-1,y*m.rows/height),std::min(m.cols-1,x*m.cols/width));

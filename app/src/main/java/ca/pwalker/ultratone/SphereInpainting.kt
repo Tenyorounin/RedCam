@@ -15,7 +15,8 @@ import kotlin.math.*
 
 /**
  * Offline MI-GAN visual repair. Native pole coverage holes use perspective
- * charts; explicitly segmented cropped foreground uses small local crops.
+ * charts; compact photographer-foot regions use the same ground chart.
+ * Explicitly segmented cropped foreground elsewhere uses small local crops.
  * Only the respective masks can receive generated pixels.
  */
 internal object SphereInpainting {
@@ -24,7 +25,7 @@ internal object SphereInpainting {
     private const val RADIUS = 1.05
     private const val MAX_MISSING_FRACTION = 0.02
 
-    fun repair(context:Context,baseline:File,coverage:File,sceneRepair:File?,candidate:File,
+    fun repair(context:Context,baseline:File,coverage:File,sceneRepair:File?,nadirRepair:File?,candidate:File,
                report:JSONObject,progress:(String)->Unit):Boolean {
         val started=android.os.SystemClock.elapsedRealtime()
         val image=BitmapFactory.decodeFile(baseline.absolutePath,BitmapFactory.Options().apply{inMutable=true})
@@ -49,6 +50,29 @@ internal object SphereInpainting {
             }finally{mask.recycle()}
             report.put("nativeMissingPixels",missing).put("northMissingPixels",poleCounts[0])
                 .put("southMissingPixels",poleCounts[1]).put("chartSize",SIDE)
+            // The source-specific photographer mask is distinct from true
+            // missing rays. Admit only pixels in the nadir chart and cap size.
+            var nadir: BooleanArray?=null
+            var nadirCount=0
+            if(nadirRepair?.isFile==true){
+                val nm=BitmapFactory.decodeFile(nadirRepair.absolutePath)
+                if(nm!=null)try{
+                    check(nm.width==w&&nm.height==h){"Nadir mask dimensions differ"}
+                    val marks=BooleanArray(w*h)
+                    val row=IntArray(w)
+                    for(y in 3*h/4 until h){
+                        nm.getPixels(row,0,w,0,y,w,1)
+                        for(x in 0 until w)if((row[x] and 255)>127&&!holes[y*w+x]){
+                            marks[y*w+x]=true;nadirCount++
+                        }
+                    }
+                    nadir=marks
+                }finally{nm.recycle()}
+            }
+            val nadirAllowed=nadirCount>0&&nadirCount.toDouble()/(w*h)<=.009&&
+                (missing+nadirCount).toDouble()/(w*h)<=MAX_MISSING_FRACTION
+            if(!nadirAllowed)nadir=null
+            report.put("nadirRepairRequestedPixels",nadirCount).put("nadirRepairAllowed",nadirAllowed)
             val scene=BooleanArray(w*h)
             var sceneCount=0
             if(sceneRepair?.isFile==true){
@@ -69,23 +93,26 @@ internal object SphereInpainting {
             val sceneAllowed=sceneCount>0&&sceneCount.toDouble()/(w*h)<=.007
             val poleAllowed=missing>0&&missing.toDouble()/(w*h)<=MAX_MISSING_FRACTION
             report.put("sceneRepairRequestedPixels",sceneCount).put("sceneRepairAllowed",sceneAllowed)
-            if((!poleAllowed||poleCounts.sum()==0)&&!sceneAllowed){report.put("status","no_safe_repair_mask");return false}
+            if((!poleAllowed||poleCounts.sum()==0)&&!nadirAllowed&&!sceneAllowed){report.put("status","no_safe_repair_mask");return false}
             val pixels=IntArray(w*h);image.getPixels(pixels,0,w,0,0,w,h)
             val environment=OrtEnvironment.getEnvironment()
             val model=context.assets.open(MODEL).use{it.readBytes()}
             var filled=0
             var sceneFilled=0
+            var nadirFilled=0
             val options=OrtSession.SessionOptions().apply{setIntraOpNumThreads(3)}
             try {
                 environment.createSession(model,options).use{session->
                     check(session.inputNames.containsAll(listOf("image","mask"))){"Unexpected MI-GAN inputs"}
                     for(pole in 0..1){
-                        if(!poleAllowed||poleCounts[pole]==0)continue
                         val north=pole==0
-                        progress(if(north)"Local AI: repairing upper pole gaps" else "Local AI: repairing ground pole gaps")
-                        val repaired=repairPole(environment,session,pixels,holes,w,h,north,report)
-                        report.put(if(north)"northSynthesized" else "southSynthesized",repaired)
-                        filled+=repaired
+                        val foreground=if(north)null else nadir
+                        if((!poleAllowed||poleCounts[pole]==0)&&foreground==null)continue
+                        progress(if(north)"Local AI: repairing upper pole gaps" else "Local AI: repairing ground pole")
+                        val repaired=repairPole(environment,session,pixels,holes,foreground,w,h,north,report)
+                        report.put(if(north)"northSynthesized" else "southSynthesized",repaired.native)
+                        filled+=repaired.native
+                        nadirFilled+=repaired.foreground
                     }
                     if(sceneAllowed){
                         progress("Local AI: repairing masked cropped foreground")
@@ -97,11 +124,12 @@ internal object SphereInpainting {
                     }
                 }
             }finally{options.close()}
-            report.put("synthesizedPixels",filled+sceneFilled).put("nativeSynthesizedPixels",filled)
-                .put("sceneSynthesizedPixels",sceneFilled).put("remainingNativeHoles",missing-filled)
+            report.put("synthesizedPixels",filled+sceneFilled+nadirFilled).put("nativeSynthesizedPixels",filled)
+                .put("sceneSynthesizedPixels",sceneFilled).put("nadirSynthesizedPixels",nadirFilled)
+                .put("remainingNativeHoles",missing-filled).put("remainingNadirForeground",nadirCount-nadirFilled)
                 .put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
-            if(filled+sceneFilled==0){report.put("status","no_safe_repair");return false}
-            // Encode once. Outside the two explicit masks, retain the
+            if(filled+sceneFilled+nadirFilled==0){report.put("status","no_safe_repair");return false}
+            // Encode once. Outside the explicit repair masks, retain the
             // lossless native baseline exactly.
             image.setPixels(pixels,0,w,0,0,w,h)
             candidate.outputStream().use{check(image.compress(Bitmap.CompressFormat.JPEG,95,it)){"AI JPEG encode failed"}}
@@ -195,8 +223,11 @@ internal object SphereInpainting {
         return filled
     }
 
-    private fun repairPole(env:OrtEnvironment,session:OrtSession,pixels:IntArray,holes:BooleanArray,
-                           w:Int,h:Int,north:Boolean,report:JSONObject):Int {
+    private data class PoleFill(val native:Int=0,val foreground:Int=0)
+
+    private fun repairPole(env:OrtEnvironment,session:OrtSession,pixels:IntArray,holes:BooleanArray,foreground:BooleanArray?,
+                           w:Int,h:Int,north:Boolean,report:JSONObject):PoleFill {
+        fun bad(i:Int)=holes[i]||foreground?.get(i)==true
         val n=SIDE*SIDE
         val rgb=ByteBuffer.allocateDirect(3*n).order(ByteOrder.nativeOrder())
         val mask=ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder())
@@ -215,10 +246,10 @@ internal object SphereInpainting {
             val y1=min(y0+1,h-1)
             // Mark all missing samples, including non-polar corner context;
             // only the allowed central polar region is copied back later.
-            val bad=holes[y0*w+x0]||holes[y0*w+x1]||holes[y1*w+x0]||holes[y1*w+x1]
+            val missing=bad(y0*w+x0)||bad(y0*w+x1)||bad(y1*w+x0)||bad(y1*w+x1)
             val i=y*SIDE+x
-            mask.put(i,if(bad)0.toByte() else 255.toByte())
-            val color=if(bad)0 else interpolate(pixels[y0*w+x0],pixels[y0*w+x1],
+            mask.put(i,if(missing)0.toByte() else 255.toByte())
+            val color=if(missing)0 else interpolate(pixels[y0*w+x0],pixels[y0*w+x1],
                 pixels[y1*w+x0],pixels[y1*w+x1],sx-floor(sx),sy-y0)
             rgb.put(i,(color shr 16).toByte())
             rgb.put(i+n,(color shr 8).toByte())
@@ -234,14 +265,14 @@ internal object SphereInpainting {
         for(y in begin until end){
             val theta=(y+0.5)*PI/h
             val r=tan(if(north)theta else PI-theta)
-            for(x in 0 until w)if(holes[y*w+x]){
+            for(x in 0 until w)if(bad(y*w+x)){
                 val u=((r*sinLon[x]/RADIUS+1)*0.5*(SIDE-1)).roundToInt()
                 val v=((r*cosLon[x]/RADIUS+1)*0.5*(SIDE-1)).roundToInt()
                 mask.put(v*SIDE+u,0.toByte())
             }
         }
         // Move MI-GAN's blending boundary into real context. Do not copy
-        // this margin back to the sphere. Only native holes are writable.
+        // this margin back to the sphere. Only holes and approved foreground are writable.
         val gap=BooleanArray(n){mask.get(it).toInt()==0}
         val pad=5
         val rows=BooleanArray(n)
@@ -254,7 +285,7 @@ internal object SphereInpainting {
             for(j in max(-pad,-y)..min(pad,SIDE-1-y))mask.put(i+j*SIDE,0.toByte())
         }
         val chartHoles=(0 until n).count{mask.get(it).toInt()==0}
-        if(chartHoles>n*0.15)return 0
+        if(chartHoles>n*0.15)return PoleFill()
         val chart=IntArray(n)
         OnnxTensor.createTensor(env,rgb,longArrayOf(1,3,SIDE.toLong(),SIDE.toLong()),OnnxJavaType.UINT8).use{input->
             OnnxTensor.createTensor(env,mask,longArrayOf(1,1,SIDE.toLong(),SIDE.toLong()),OnnxJavaType.UINT8).use{missing->
@@ -270,18 +301,19 @@ internal object SphereInpainting {
                         chart[i]=c
                         if(mask.get(i).toInt()==0&&(c and 0xffffff)==0)dark++
                     }
-                    if(dark>chartHoles/2)return 0
+                    if(dark>chartHoles/2)return PoleFill()
                 }
             }
         }
         if(!north)guideTexture(rgb,gap,chart,report)
-        var filled=0
+        var nativeFilled=0
+        var foregroundFilled=0
         for(y in begin until end){
             val theta=(y+0.5)*PI/h
             val r=tan(if(north)theta else PI-theta)
             for(x in 0 until w){
                 val i=y*w+x
-                if(!holes[i])continue
+                if(!bad(i))continue
                 val cx=((r*sinLon[x]/RADIUS+1)*0.5*(SIDE-1)).coerceIn(0.0,SIDE-1.0)
                 val cy=((r*cosLon[x]/RADIUS+1)*0.5*(SIDE-1)).coerceIn(0.0,SIDE-1.0)
                 val a=floor(cx).toInt();val b=floor(cy).toInt()
@@ -291,10 +323,11 @@ internal object SphereInpainting {
                    mask.get(b1*SIDE+a).toInt()!=0&&mask.get(b1*SIDE+a1).toInt()!=0)continue
                 val c=interpolate(chart[b*SIDE+a],chart[b*SIDE+a1],chart[b1*SIDE+a],chart[b1*SIDE+a1],cx-a,cy-b)
                 if((c and 0xffffff)==0)continue
-                pixels[i]=c;filled++
+                pixels[i]=c
+                if(holes[i])nativeFilled++ else foregroundFilled++
             }
         }
-        return filled
+        return PoleFill(nativeFilled,foregroundFilled)
     }
 
     // Some floors contain a repeated texture that a free-form fill can

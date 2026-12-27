@@ -1927,6 +1927,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
         sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}";long long upperRendered=0,lowerRendered=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
+        std::string nadirDiagnostics="{\"status\":\"not_requested\"}";
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
@@ -1940,6 +1941,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"floorFootprintAnchorPoints\":"<<floorExpansion.anchorPoints<<",\"floorFootprintAnchorMedianShift\":"<<floorExpansion.anchorMedianShift
              <<",\"floorFootprintRecoverableBefore\":"<<floorExpansion.missingBefore<<",\"floorFootprintRecovered\":"<<floorExpansion.recovered
              <<",\"floorRecovery\":"<<poleRecovery.diagnostics
+             <<",\"nadirCleanup\":"<<nadirDiagnostics
               <<",\"jointGroundCorrection\":"<<jointResult.diagnostics
              <<",\"primaryCoverageBeforeFloorExpansion\":"<<beforeFloorExpansionCoverage
              <<",\"rew\":{\"cornerTracks\":"<<localDiagnostics.rewCorners
@@ -2043,7 +2045,20 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             f<<"]}}";
         };
         saveProjection("oriented");
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true);
+        Mat nadirDepth;
+        for(size_t i=0;i<renderFrames.size();++i)if(renderFrames[i].target==0){nadirDepth=aiDepth[included[i]];break;}
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama);
+        const int nadirPixels=composed.nadirRepair.empty()?0:cv::countNonZero(composed.nadirRepair);
+        const auto& nd=composed.nadir;
+        std::ostringstream nadirReport;
+        nadirReport<<"{\"status\":\""<<nd.status<<"\",\"method\":\"source_edge_chroma_and_relative_depth\",\"components\":"<<nd.components
+                   <<",\"sourceMaskPixels\":"<<nd.sourcePixels<<",\"outputMaskPixels\":"<<nadirPixels
+                   <<",\"depthReliable\":"<<(nd.depthReliable?"true":"false")<<",\"depthError\":"<<nd.depthError
+                   <<",\"depthThreshold\":"<<nd.depthThreshold<<",\"geometryUntouched\":true}";
+        nadirDiagnostics=nadirReport.str();
+        if(!nd.mask.empty())cv::imwrite(diagnosticRoot+"/nadir-source-mask.png",nd.mask);
+        if(nadirPixels>0)cv::imwrite(diagnosticRoot+"/nadir-repair-mask.png",composed.nadirRepair);
+
         cv::imwrite(diagnosticRoot+"/actual-render-ownership.png",composed.ownership);
         if(!composed.sceneRepair.empty())cv::imwrite(diagnosticRoot+"/scene-repair-mask.png",composed.sceneRepair);
         composed.ownership.release();
@@ -2069,7 +2084,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         // Keep native coverage separate from explicitly identified
         // truncated foreground. The AI may write only the supplied masks.
         const bool sceneRepair=!composed.sceneRepair.empty()&&cv::countNonZero(composed.sceneRepair)>0;
-        if(!horizontalPanorama && aiCleanupRequested && (sceneRepair||cv::countNonZero(composed.mask)<composed.mask.total())){
+        if(!horizontalPanorama && aiCleanupRequested && (sceneRepair||nadirPixels>0||cv::countNonZero(composed.mask)<composed.mask.total())){
             try{
                 cv::imwrite(diagnosticRoot+"/ai-coverage-full.png",composed.mask);
                 if(sceneRepair)cv::imwrite(diagnosticRoot+"/ai-scene-repair-full.png",composed.sceneRepair);
