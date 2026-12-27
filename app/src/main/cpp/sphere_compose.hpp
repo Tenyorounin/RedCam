@@ -2,6 +2,7 @@
 // directly from calibrated original source pixels. No pairwise graph-cut
 // graphs, full-width warped frame stacks, or native-resolution pyramids.
 #pragma once
+#include "sphere_panorama_resolution.hpp"
 namespace sphere_render {
 using namespace cv;
 struct Frame {
@@ -483,7 +484,13 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 }
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
-struct Result {Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+struct Result {
+    // Keep mapped output storage alive until the native encoder finishes.
+    std::vector<std::shared_ptr<panorama_resolution::MappedMat>> backing;
+    int chartWidth=0,chartHeight=0;
+    panorama_crop::Crop viewport;
+    std::vector<cv::Size> nativeSourceSizes;
+    Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
 // Measure the actual selected pixels, after all geometry and subject
 // ownership decisions. The correction is only a tiny, common-coordinate
 // patch inside a previously accepted narrow-overlap ground repair.
@@ -585,12 +592,9 @@ static void refineVisibleNarrowShape(Result& result,const std::function<void(con
     if(applied)report("REW: verified "+std::to_string(applied)+" final visible seam shape correction");
 }
 
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested){
-    const int height=width/2,n=static_cast<int>(frames.size());Result result;
-    result.image=Mat::zeros(height,width,CV_8UC3);result.mask=Mat::zeros(height,width,CV_8U);
-    result.ownership=Mat::zeros(height,width,CV_16U);
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* panorama=nullptr){
+    int height=width/2;const int n=static_cast<int>(frames.size());Result result;
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
-    Rays rays(width,height);
     report("OpenCV: matching brightness and colour across overlapping original photographs");
     // Keep the validated Build 230 middle/ceiling registration and exposure.
     // New joint floor geometry must not seed a second independent floor warp.
@@ -667,7 +671,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     try{if(!joint)result.sharedLower=upper::validate(lowerProposal,frames,result.local,seams.labels,result.overhead,report,1);
         else result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"joint_geometry_already_validated\"}";}
     catch(const std::exception&){result.sharedLower.diagnostics="{\"applied\":false,\"reason\":\"validation_exception\"}";}
-    if(result.subjects.sceneRepairCells>0)result.sceneRepair=Mat::zeros(height,width,CV_8U);
+
     // Identify only compact foreground at the edge of the nadir source.
     // Keep its projection, ownership and coverage intact; the later AI pass
     // receives a separate mask of the actual selected foreground samples.
@@ -677,7 +681,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         try{result.nadir=nadir_cleanup::detect(frames[i],nadirDepth);}
         catch(const std::exception&){result.nadir.status="detection_failed";}
         if(!result.nadir.mask.empty()){
-            result.nadirRepair=Mat::zeros(height,width,CV_8U);
+
             report("OpenCV: marked "+std::to_string(result.nadir.components)+" compact photographer-foot regions from the original ground image");
         }
         break;
@@ -721,20 +725,95 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         int y=std::max(0,std::min(m.rows-1,cvRound(p.y*f.invH*(m.rows-1))));
         return m.at<uchar>(y,x)!=0;
     };
+    // Registration, colour matching and seam planning stay at their validated
+    // working resolution. Only the final panorama samples the original JPEG.
+    // Work out the usable horizontal rectangle before allocating a giant chart.
+    panorama_crop::Crop viewport{0,0,width,height};
+    std::vector<std::shared_ptr<panorama_resolution::MappedMat>> original;
+    if(panorama){
+        const int planWidth=width,planHeight=height;
+        Rays planRays(planWidth,planHeight);
+        Mat covered=Mat::zeros(planHeight,planWidth,CV_8U);
+        report("OpenCV: measuring panorama crop at registration resolution");
+        parallel_for_(Range(0,planHeight),[&](const Range& range){
+            for(int y=range.start;y<range.end;++y)for(int x=0;x<planWidth;++x){
+                const auto ray=planRays.ray(x,y);float sx,sy,score;
+                for(int i=0;i<n;++i){
+                    if(projectLocal(frames[i],i,result.local,ray,(x+.5f)*localW/planWidth-.5f,(y+.5f)*localH/planHeight-.5f,sx,sy,score)||
+                      (frames[i].ground&&frames[i].target!=0&&project(frames[i],ray,sx,sy,score,true))){
+                        covered.ptr<uchar>(y)[x]=255;break;
+                    }
+                }
+            }
+        });
+        std::vector<int> centers;
+        for(double longitude:panorama->longitude)centers.push_back(panorama_resolution::column(longitude,planWidth));
+        auto crop=panorama_crop::find(planWidth,planHeight,planHeight/2,centers,[&](int x,int y){return covered.ptr<uchar>(y)[x]!=0;});
+        if(crop.height<std::max(1,planHeight/10)||crop.width<=crop.height)
+            throw std::runtime_error("No fully covered horizontal panorama across every captured frame. Keep the phone level and recapture.");
+        std::vector<double> nativeFocal;
+        for(int i=0;i<n;++i){
+            report("OpenCV: loading original JPEG "+std::to_string(i+1)+"/"+std::to_string(n));
+            Mat full=imread(panorama->jpegPaths.at(i),IMREAD_COLOR);
+            if(full.empty())throw std::runtime_error("Cannot decode original panorama frame "+std::to_string(i+1));
+            const Mat& reduced=*frames[i].image;
+            const double sx=double(full.cols)/reduced.cols,sy=double(full.rows)/reduced.rows;
+            if(std::abs(sx/sy-1.)>.015)
+                throw std::runtime_error("Original panorama frame orientation differs from registration image");
+            nativeFocal.push_back(panorama->focal.at(i)*std::max(sx,sy));
+            result.nativeSourceSizes.push_back(full.size());
+            auto backing=std::make_shared<panorama_resolution::MappedMat>(panorama->scratchDir,full.rows,full.cols,CV_8UC3);
+            full.copyTo(backing->mat);full.release();backing->releasePages();
+            original.push_back(std::move(backing));
+        }
+        width=panorama_resolution::chartWidth(nativeFocal);height=width/2;
+        const double scale=double(width)/planWidth;
+        const int left=int(std::ceil(crop.x*scale));
+        const int right=int(std::floor((crop.x+crop.width)*scale));
+        const int top=int(std::ceil(crop.y*scale));
+        const int bottom=int(std::floor((crop.y+crop.height)*scale));
+        viewport={left%width,top,std::min(width,right-left),bottom-top};
+        if(viewport.width<=viewport.height||viewport.height<1||
+           viewport.width>65500||viewport.height>65500||viewport.area()>std::numeric_limits<int>::max())
+            throw std::runtime_error("Full-resolution panorama exceeds the JPEG raster limits");
+        report("OpenCV: rendering original-resolution panorama "+std::to_string(viewport.width)+" x "+std::to_string(viewport.height));
+    }
+    result.chartWidth=width;result.chartHeight=height;result.viewport=viewport;
+    const int outW=viewport.width,outH=viewport.height;
+    auto raster=[&](int type)->Mat{
+        if(!panorama)return Mat::zeros(outH,outW,type);
+        auto backing=std::make_shared<panorama_resolution::MappedMat>(panorama->scratchDir,outH,outW,type);
+        Mat image=backing->mat;result.backing.push_back(std::move(backing));return image;
+    };
+    result.image=raster(CV_8UC3);result.mask=raster(CV_8U);result.ownership=raster(CV_16U);
+    if(result.subjects.sceneRepairCells>0)result.sceneRepair=raster(CV_8U);
+    if(nadirIndex>=0&&!result.nadir.mask.empty())result.nadirRepair=raster(CV_8U);
+    Rays rays(width,height);
+    auto sourceColor=[&](const Sample& p){
+        if(!panorama)return color(frames[p.index],p);
+        Frame f;f.image=&original[p.index]->mat;
+        Sample native=p;
+        // The work-image projection uses pixel-centre coordinates.
+        native.x=(p.x+.5f)*f.image->cols/frames[p.index].image->cols-.5f;
+        native.y=(p.y+.5f)*f.image->rows/frames[p.index].image->rows-.5f;
+        return color(f,native);
+    };
     constexpr int strip=64;
-    std::vector<std::vector<int>> supportRows(height,std::vector<int>(n,0)),selectedRows(height,std::vector<int>(n,0)),fallbackRows(height,std::vector<int>(n,0));
-    std::vector<int> subjectFallbackRows(height,0),ceilingRows(height,0),ceilingFallbackRows(height,0);
-    std::vector<long long> excludedRows(height,0),upperRows(height,0),lowerRows(height,0);
-    std::vector<HighlightStats> highlightRows(height);
-    for(int start=0;start<height;start+=strip){
-        const int stop=std::min(height,start+strip);
-        report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(height));
+    std::vector<std::vector<int>> supportRows(outH,std::vector<int>(n,0)),selectedRows(outH,std::vector<int>(n,0)),fallbackRows(outH,std::vector<int>(n,0));
+    std::vector<int> subjectFallbackRows(outH,0),ceilingRows(outH,0),ceilingFallbackRows(outH,0);
+    std::vector<long long> excludedRows(outH,0),upperRows(outH,0),lowerRows(outH,0);
+    std::vector<HighlightStats> highlightRows(outH);
+    for(int start=0;start<outH;start+=strip){
+        const int stop=std::min(outH,start+strip);
+        report("OpenCV: composing sphere rows "+std::to_string(start+1)+"–"+std::to_string(stop)+" / "+std::to_string(outH));
         parallel_for_(Range(start,stop),[&](const Range& range){
             std::vector<Sample> candidates;candidates.reserve(n);
-            for(int y=range.start;y<range.end;++y){
-                auto* out=result.image.ptr<Vec3b>(y);auto* mask=result.mask.ptr<uchar>(y);
-                auto& supported=supportRows[y];auto& selected=selectedRows[y];
-                for(int x=0;x<width;++x){
+            for(int oy=range.start;oy<range.end;++oy){
+                const int y=oy+viewport.y;
+                auto* out=result.image.ptr<Vec3b>(oy);auto* mask=result.mask.ptr<uchar>(oy);
+                auto& supported=supportRows[oy];auto& selected=selectedRows[oy];
+                for(int ox=0;ox<outW;++ox){
+                    const int x=(ox+viewport.x)%width;
                     const Vec3f ray=rays.ray(x,y);Sample a,b;candidates.clear();
                     for(int i=0;i<n;++i){
                         float sx,sy,score;if(!projectLocal(frames[i],i,result.local,ray,(x+.5f)*localW/width-.5f,(y+.5f)*localH/height-.5f,sx,sy,score))continue;
@@ -762,7 +841,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                             if(score>a.score)a={i,sx,sy,score};
                         }
                         if(a.index<0)continue;
-                        ++supported[a.index];++fallbackRows[y][a.index];
+                        ++supported[a.index];++fallbackRows[oy][a.index];
                     }
                     bool subjectOwned=false;
                     if(!result.subjects.labels.empty()){
@@ -770,7 +849,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                             std::min(result.subjects.labels.cols-1,x*result.subjects.labels.cols/width));
                         if(chosen>=0){
                             for(const auto& p:candidates)if(p.index==chosen){a=p;subjectOwned=true;break;}
-                            if(!subjectOwned)++subjectFallbackRows[y];
+                            if(!subjectOwned)++subjectFallbackRows[oy];
                         }
                     }
                     // Refine only the selected source samples, on top of
@@ -778,45 +857,45 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // is replaced. Do not move protected detected subjects.
                     if(!subjectOwned&&!result.overhead.corrections.empty()){
                         float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
-                        if(ceiling::refine(result.overhead,frames,result.local,u,v,a))++ceilingRows[y];
+                        if(ceiling::refine(result.overhead,frames,result.local,u,v,a))++ceilingRows[oy];
                         if(b.index>=0)ceiling::refine(result.overhead,frames,result.local,u,v,b);
                         for(auto& p:candidates)ceiling::refine(result.overhead,frames,result.local,u,v,p);
                     }
                     if(!subjectOwned&&result.sharedUpper.accepted&&ray[1]<-.30f){
                         float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
-                        if(upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,a))++upperRows[y];
+                        if(upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,a))++upperRows[oy];
                         if(b.index>=0)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,b);
                         for(auto& p:candidates)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
                     }
                     if(!subjectOwned&&result.sharedLower.accepted&&ray[1]>.30f&& !candidates.empty()){
                         float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
-                        if(upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,a))++lowerRows[y];
+                        if(upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,a))++lowerRows[oy];
                         if(b.index>=0)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,b);
                         for(auto& p:candidates)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,p);
                     }
                     const Vec3f gain=result.gains[a.index];
-                    const Vec3f raw=color(frames[a.index],a),unprotected=raw.mul(gain);
+                    const Vec3f raw=sourceColor(a),unprotected=raw.mul(gain);
                     Vec3f c=protectHighlights(raw,unprotected);
-                    auto& h=highlightRows[y];
+                    auto& h=highlightRows[oy];
                     const bool sourceClipped=peak(raw)>=254.5f;
                     if(sourceClipped)++h.sourceClipped;
                     if(!sourceClipped&&peak(unprotected)>=254.5f)++h.predictedClipped;
                     if(peak(c)<peak(unprotected)-.05f)++h.protectedPixels;
-                    ++selected[a.index];mask[x]=255;
-                    result.ownership.ptr<ushort>(y)[x]=ushort(a.index+1);
+                    ++selected[a.index];mask[ox]=255;
+                    result.ownership.ptr<ushort>(oy)[ox]=ushort(a.index+1);
                     if(a.index==nadirIndex&&!result.nadirRepair.empty()&&y>=3*height/4&&
                        nadir_cleanup::contains(result.nadir.mask,frames[a.index],a))
-                        result.nadirRepair.ptr<uchar>(y)[x]=255;
+                        result.nadirRepair.ptr<uchar>(oy)[ox]=255;
                     if(!result.sceneRepair.empty()){
                         const auto& m=result.subjects.sceneRepair;
                         int id=m.at<short>(std::min(m.rows-1,y*m.rows/height),std::min(m.cols-1,x*m.cols/width));
-                        if(id==a.index)result.sceneRepair.at<uchar>(y,x)=255;
+                        if(id==a.index)result.sceneRepair.at<uchar>(oy,ox)=255;
                     }
                     const float band=ray[1]>.30f?.008f:.015f;
                     const bool blocked=contaminated(a);
-                    if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[y];
+                    if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[oy];
                     if(!subjectOwned&&!blocked&&b.index>=0&&!contaminated(b)&&std::abs(a.score-b.score)<band){
-                        Vec3f other=adjustColor(color(frames[b.index],b),result.gains[b.index]);
+                        Vec3f other=adjustColor(sourceColor(b),result.gains[b.index]);
                         const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
                         const float alpha=.5f*clamp01(1.f-std::abs(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
                         if(alpha>.01f){c=c*(1.f-alpha)+other*alpha;++selected[b.index];}
@@ -824,13 +903,13 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // Wider blending of low-frequency colour and light, with
                     // a guard against mixing sky with roof or different objects.
                     // Strong edges and paver detail remain on the chosen source.
-                    if(!subjectOwned&&blocked&&candidates.size()>1)++excludedRows[y];
+                    if(!subjectOwned&&blocked&&candidates.size()>1)++excludedRows[oy];
                     if(!subjectOwned&&!blocked&&candidates.size()>1){
                         Vec3f base=adjustColor(sampleLow(frames[a.index],low[a.index],a),gain);
                         Vec3f sum=base;float total=1.f;
                         for(const auto& p:candidates){
                             if(p.index==a.index)continue;
-                            if(contaminated(p)){++excludedRows[y];continue;}
+                            if(contaminated(p)){++excludedRows[oy];continue;}
                             float w=smooth(1.f-(a.score-p.score)/.19f);
                             if(w<.002f)continue;
                             Vec3f other=adjustColor(sampleLow(frames[p.index],low[p.index],p),result.gains[p.index]);
@@ -849,29 +928,29 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // unclipped primary; constrain the final pre-JPEG value too.
                     if(!sourceClipped&&peak(c)>254.49f)c*=254.49f/peak(c);
                     if(!sourceClipped&&peak(c)>=254.5f)++h.newlyClipped;
-                    out[x]=Vec3b(saturate_cast<uchar>(c[0]),saturate_cast<uchar>(c[1]),saturate_cast<uchar>(c[2]));
+                    out[ox]=Vec3b(saturate_cast<uchar>(c[0]),saturate_cast<uchar>(c[1]),saturate_cast<uchar>(c[2]));
                 }
             }
         });
     }
-    for(int y=0;y<height;++y)for(int i=0;i<n;++i){
-        result.supported[i]+=supportRows[y][i];result.selected[i]+=selectedRows[y][i];result.fallback[i]+=fallbackRows[y][i];
+    for(int oy=0;oy<outH;++oy)for(int i=0;i<n;++i){
+        result.supported[i]+=supportRows[oy][i];result.selected[i]+=selectedRows[oy][i];result.fallback[i]+=fallbackRows[oy][i];
     }
-    for(int y=0;y<height;++y){
-        result.subjects.fallback+=subjectFallbackRows[y];result.overhead.rendered+=ceilingRows[y];
-        result.overhead.fallback+=ceilingFallbackRows[y];result.subjectBlendExcluded+=excludedRows[y];
+    for(int oy=0;oy<outH;++oy){
+        result.subjects.fallback+=subjectFallbackRows[oy];result.overhead.rendered+=ceilingRows[oy];
+        result.overhead.fallback+=ceilingFallbackRows[oy];result.subjectBlendExcluded+=excludedRows[oy];
     }
     HighlightStats top,bottom;
-    for(int y=0;y<height;++y){
-        result.sharedUpper.rendered+=upperRows[y];result.sharedLower.rendered+=lowerRows[y];auto& h=y<height/2?top:bottom;
-        h.sourceClipped+=highlightRows[y].sourceClipped;h.predictedClipped+=highlightRows[y].predictedClipped;
-        h.newlyClipped+=highlightRows[y].newlyClipped;h.protectedPixels+=highlightRows[y].protectedPixels;
+    for(int oy=0;oy<outH;++oy){
+        result.sharedUpper.rendered+=upperRows[oy];result.sharedLower.rendered+=lowerRows[oy];auto& h=oy+viewport.y<height/2?top:bottom;
+        h.sourceClipped+=highlightRows[oy].sourceClipped;h.predictedClipped+=highlightRows[oy].predictedClipped;
+        h.newlyClipped+=highlightRows[oy].newlyClipped;h.protectedPixels+=highlightRows[oy].protectedPixels;
     }
     auto json=[](const HighlightStats& h){return "{\"sourceClippedPixels\":"+std::to_string(h.sourceClipped)+
         ",\"unprotectedGainWouldClip\":"+std::to_string(h.predictedClipped)+",\"newClipsBeforeJpeg\":"+std::to_string(h.newlyClipped)+
         ",\"shoulderProtectedPixels\":"+std::to_string(h.protectedPixels)+"}";};
     result.highlightDiagnostics="{\"method\":\"channel_ratio_preserving_shoulder\",\"knee\":220,\"upper\":"+json(top)+",\"lower\":"+json(bottom)+"}";
-    if(useRew&&!result.local.narrowWarps.empty())refineVisibleNarrowShape(result,report);
+    if(!panorama&&useRew&&!result.local.narrowWarps.empty())refineVisibleNarrowShape(result,report);
     return result;
 }
 } // namespace sphere_render

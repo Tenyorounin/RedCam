@@ -7,7 +7,7 @@ UltraTone applies its colour or black-and-white rendering to the live viewfinder
 The first launch offers an optional quick tutorial. Choose Yes to start or No to continue straight to the camera. Exit or Android Back leaves the tour at any step. More → Quick tutorial replays it. More → User guide opens this guide offline.
 
 MAIN CONTROLS
-Shutter: tap for a photo. In Long exp., press and hold to collect frames; release to finish and save. Landscape and Photo Sphere capture automatically instead.
+Shutter: tap for a photo. In Long exp., press and hold to collect frames; release to finish and save. In Landscape, press the shutter to start a panorama; subsequent frames are captured automatically. Photo Sphere starts automatically.
 
 Modes: tap a name or drag the yellow arrow along the ribbed strip. Each yellow tick is aligned with its mode. The strip moves as you drag; the mode changes when you release. Portrait scrolls horizontally; landscape scrolls vertically.
 
@@ -34,7 +34,7 @@ Sunset: try it for warm evening light, skies and silhouettes. Use EV to protect 
 
 Long exp.: for moving water, light trails and other accumulated-motion effects. Hold the shutter to collect multiple frames, then release to merge and save. The app shows elapsed time and stops at 30 seconds. This is a multi-frame effect; the hold duration is not one continuous sensor exposure. Stabilise the phone or use a tripod. Motion compensation helps align frames but cannot remove all movement artifacts. Live view is not a preview of the finished accumulated effect.
 
-Landscape: create a wide horizontal panorama. Select Landscape and face the horizon to begin automatically. Turn left or right toward the next target, keeping the phone level and near the same point. Stop after at least two photographs or continue through the 15 targets for a full horizontal sweep. The app uses the Photo Sphere stitching engine and crops the result to captured coverage without adding an artificial sky or floor. The result is a regular wide JPEG.
+Landscape: create a wide horizontal panorama. Select Landscape, point toward the starting view and press the shutter to capture the first photograph. Turn left or right toward the next target, keeping the phone level and near the same point. Stop after at least two photographs or continue through the 15 targets for a full horizontal sweep. The app uses the Photo Sphere stitching engine and crops the result to captured coverage without adding an artificial sky or floor. The result is a regular wide JPEG rendered from the original full-resolution captures at their native angular pixel density; its dimensions depend on the sweep and the covered crop.
 
 Photo Sphere: create a full 360° photo. Select Photo Sphere on the mode dial; capture starts automatically once the camera and orientation sensor are ready. Stand in one place with the phone near head height, face the horizon, then turn and tilt the phone toward the yellow targets. Hold steady when prompted. Keep the phone near the same point rather than walking or sweeping it around your body. The counter shows photographs collected (28 targets).
 

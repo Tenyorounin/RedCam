@@ -36,6 +36,9 @@ internal class SphereCaptureSession(
     private var undoTarget=-1
     private var horizontal=false
     private val captureName get()=if(horizontal) "Panorama" else "Photo Sphere"
+    val canStartPanorama get()=entered && horizontal && resumed && !inputPaused && !processing &&
+        !busy && !active && origin==null && capture!=null && timestamp!=0L &&
+        preview.previewStreamState.value==PreviewView.StreamState.STREAMING
     val canStop get()=entered && active && !busy && !processing && done.size >= (if(horizontal) 2 else 1)
     val canUndo get()=entered && active && !busy && !processing && done.isNotEmpty()
     val canLeave get()=entered && !busy && !processing
@@ -162,6 +165,7 @@ internal class SphereCaptureSession(
             implementationMode=PreviewView.ImplementationMode.COMPATIBLE
             contentDescription="Photo Sphere camera viewfinder"
         }
+        preview.previewStreamState.observe(host) { if(entered)controlsChanged() }
         container.addView(preview, FrameLayout.LayoutParams(-1,-1))
         guide = object : View(host) {
             private val paint = android.graphics.Paint(3)
@@ -254,7 +258,7 @@ internal class SphereCaptureSession(
         active=false;inputPaused=false;undoTarget=-1;timestamp=0L
         lastAnalysis=0L;analysisTime=0L;sharpness=0.0;angle=180.0
         container.visibility=View.VISIBLE;preview.visibility=View.VISIBLE;guide.visibility=View.VISIBLE
-        status.visibility=View.VISIBLE;status.text="Point toward the horizon"
+        status.visibility=View.VISIBLE;status.text=if(horizontal)"Press the shutter to start panorama" else "Point toward the horizon"
         animation.visibility=View.GONE
         if(resumed)registerSensors()
         cameraProvider?.let{bind(it)}
@@ -266,7 +270,15 @@ internal class SphereCaptureSession(
         provider=cameraProvider
         try {
             val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
-            val ic=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF).build()
+            val stillBuilder=ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setFlashMode(ImageCapture.FLASH_MODE_OFF)
+            if(horizontal){
+                // Preserve native still-photo resolution, not preview/analysis resolution.
+                stillBuilder.setResolutionSelector(androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(androidx.camera.core.resolutionselector.AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                    .build())
+            }
+            val ic=stillBuilder.build()
             val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(320,240)).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(ContextCompat.getMainExecutor(host)){image->analyzeQuality(image)}
             cameraProvider.unbindAll()
@@ -281,6 +293,15 @@ internal class SphereCaptureSession(
             capture=ic
         }catch(e:Exception){status.text="Camera unavailable"}
         finally{binding=false;controlsChanged()}
+    }
+    fun startPanorama(){
+        if(!canStartPanorama)return
+        // Anchor the sweep to the heading selected by the photographer.
+        startSession()
+        if(!active)return // tilted too far to establish a horizontal heading
+        status.text="Taking first photograph"
+        takeFrame(0)
+        controlsChanged()
     }
     fun stop(){
         if(!canStop)return
@@ -297,6 +318,7 @@ internal class SphereCaptureSession(
         inputPaused=open
         stableSince=0L;previous=null
         if(open)assist.visibility=View.GONE
+        // MainActivity refreshes controls after changing the menu.
     }
     fun requestLeave(onLeave:()->Unit){
         if(!canLeave)return
@@ -330,9 +352,12 @@ internal class SphereCaptureSession(
     fun resume(){
         resumed=true
         if(entered&&!processing)registerSensors()
+        controlsChanged()
     }
     fun pause(){
         resumed=false;unregisterSensors();stableSince=0L;previous=null
+        if(horizontal&&!active)timestamp=0L
+        controlsChanged()
     }
     fun destroy(){
         SphereProcessingJob.detach(jobObserver)
@@ -381,11 +406,13 @@ internal class SphereCaptureSession(
     }
     override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int) {}
     override fun onSensorChanged(event:SensorEvent) {
+        val firstOrientation=timestamp==0L
         SensorManager.getRotationMatrixFromVector(sensorRotation,event.values)
         timestamp=event.timestamp
+        if(firstOrientation && horizontal && entered)controlsChanged()
         if(!entered||!resumed||processing||inputPaused)return
         if(preview.previewStreamState.value!=PreviewView.StreamState.STREAMING){stableSince=0L;return}
-        if(origin==null&&capture!=null)startSession()
+        if(!horizontal&&origin==null&&capture!=null)startSession()
         val b=origin ?: return
         val world=floatArrayOf(-sensorRotation[2],-sensorRotation[5],-sensorRotation[8])
         current=FloatArray(3){ j -> b[j]*world[0]+b[3+j]*world[1]+b[6+j]*world[2] }
@@ -444,10 +471,24 @@ internal class SphereCaptureSession(
                     tileRotations[i]=captureRotation
                     done.add(i)
                 } catch(e:Exception) { file.delete(); status.text="Metadata save failed" }
+                if(horizontal && i==0 && done.isEmpty()){
+                    active=false;clearCapture()
+                    if(ownsDirectory)directory.deleteRecursively()
+                    ownsDirectory=false
+                    status.text="Press the shutter to retry panorama"
+                }
                 busy=false; guide.invalidate()
                 if(done.size==targets.size && active && entered && !host.isDestroyed && !host.isFinishing) { active=false; exportDataset() }
             }
-            override fun onError(exception:ImageCaptureException) { busy=false; status.text="Capture failed; try again" }
+            override fun onError(exception:ImageCaptureException) {
+                if(horizontal && i==0 && done.isEmpty()){
+                    active=false;clearCapture()
+                    if(ownsDirectory)directory.deleteRecursively()
+                    ownsDirectory=false
+                    status.text="Press the shutter to retry panorama"
+                }else status.text="Capture failed; try again"
+                busy=false
+            }
         })
     }
     private fun exportDataset() {

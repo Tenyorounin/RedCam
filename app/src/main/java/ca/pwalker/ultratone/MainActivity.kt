@@ -1585,7 +1585,8 @@ class MainActivity : ComponentActivity() {
         sphereControls.visibility=if(sphere)View.VISIBLE else View.GONE
         if(sphere){
             zoomRow.visibility=View.GONE
-            shutterButton.visibility=View.INVISIBLE
+            shutterButton.visibility=if(activeMode==ReferenceRenderer.Mode.LANDSCAPE && !sphereSession.isProcessing)View.VISIBLE else View.INVISIBLE
+            refreshShutterAvailability()
             // INVISIBLE keeps the row's measured space. GONE can change the
             // height of the whole bottom panel when selecting a sweep mode.
             finishRow.visibility=View.INVISIBLE
@@ -1934,7 +1935,7 @@ class MainActivity : ComponentActivity() {
         val menuWasOpen = moreMenuExpanded
         val steps = listOf(
             HelpTour.Step("Take a photo", "Tap the white shutter. The Polaroid border confirms capture; wait for the saved message. In Long exp., hold the shutter and release to finish. Try it for flowing water or light trails.") { shutterButton },
-            HelpTour.Step("Choose a mode", "Tap a name or drag the yellow arrow along the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for horizontal panoramas; Photo Sphere for a full 360° capture. Both start automatically. Modes change when you release the selector.") { modeSelector },
+            HelpTour.Step("Choose a mode", "Tap a name or drag the yellow arrow along the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for horizontal panoramas; Photo Sphere for a full 360° capture. Press the shutter to start a Landscape panorama; Photo Sphere starts automatically. Modes change when you release the selector.") { modeSelector },
             HelpTour.Step("Zoom and focus", "Drag this rail or pinch the image to zoom. Yellow marks show major positions. Tap your subject in the image to focus; black borders are not focus targets. Try a wider view for scenery and tighter framing for details.") { zoomRow },
             HelpTour.Step("AF, Infinity and Macro", "AF suits everyday photos. Infinity is for distant subjects and disables Bokeh blur. Macro requests a supported close-focusing camera with autofocus—try flowers or small objects. Availability depends on the phone.") { infinityFocusButton },
             HelpTour.Step("Flash and camera", "Flash can light nearby subjects but may reflect off glass. Use the camera-switch button for front or rear views; it moves beneath B&W in landscape.") { flashButton },
@@ -1972,7 +1973,7 @@ class MainActivity : ComponentActivity() {
             if(sphere)exposureRow.visibility=View.GONE
             else if(previewView.visibility==View.VISIBLE)updateExposureControl(show)
         }
-        if(sphere&&::sphereSession.isInitialized)sphereSession.setMenuOpen(show)
+        if(sphere&&::sphereSession.isInitialized){sphereSession.setMenuOpen(show);refreshShutterAvailability()}
     }
 
     private fun updateModeButtons() {
@@ -1981,7 +1982,9 @@ class MainActivity : ComponentActivity() {
         if(::modeSelector.isInitialized)modeSelector.setSelected(activeMode.ordinal)
         updateSphereControls()
         if (::shutterButton.isInitialized) {
-            shutterButton.contentDescription = if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) {
+            shutterButton.contentDescription = if(activeMode==ReferenceRenderer.Mode.LANDSCAPE) {
+                "Start panorama"
+            } else if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) {
                 "Hold shutter to capture a longer exposure; release to save"
             } else {
                 "Take photo with the selected ${if (activeFinish == ReferenceRenderer.Finish.COLOUR) "colour" else "black and white"} style"
@@ -2181,6 +2184,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun capture() {
+        if(activeMode==ReferenceRenderer.Mode.LANDSCAPE){sphereSession.startPanorama();return}
         if(isSweepMode())return
         if (isBusy) return
         if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) {
@@ -2812,7 +2816,14 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshShutterAvailability() {
         if (!::shutterButton.isInitialized) return
-        if(isSweepMode()){shutterButton.isEnabled=false;return}
+        if(isSweepMode()){
+            shutterButton.isEnabled=activeMode==ReferenceRenderer.Mode.LANDSCAPE && sphereSession.canStartPanorama
+            shutterButton.alpha=if(shutterButton.isEnabled)1f else .42f
+            shutterButton.contentDescription=if(activeMode==ReferenceRenderer.Mode.LANDSCAPE)"Start panorama" else "Automatic Photo Sphere capture"
+            return
+        }
+        shutterButton.alpha=1f
+        shutterButton.contentDescription="Take photo with the selected ${if(activeFinish==ReferenceRenderer.Finish.COLOUR) "colour" else "black and white"} style"
         shutterButton.isEnabled = longExposureHoldActive ||
             (imageCapture != null && !isBusy && PhotoProcessingService.pendingCount < maxPendingPhotos)
         updateLongExposureHint()

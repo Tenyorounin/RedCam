@@ -13,7 +13,7 @@ struct Crop {
 // center longitudes. The chart is periodic, so a sweep across +/-180 degrees
 // is one interval rather than two. O(width*height), O(width) extra memory.
 template<class Covered>
-Crop find(int width,int height,int horizon,const std::vector<int>& centers,Covered covered) {
+Crop find(int width,int height,int horizon,const std::vector<int>& centers,Covered covered,bool periodic=true) {
     Crop best;
     if(width<2||height<1||horizon<0||horizon>=height||centers.empty())return best;
     std::vector<int> required(width,0);
@@ -21,18 +21,19 @@ Crop find(int width,int height,int horizon,const std::vector<int>& centers,Cover
         if(x<0||x>=width)return best;
         ++required[x];
     }
-    std::vector<int> prefix(2*width+1,0),hist(2*width,0),stack;
-    stack.reserve(2*width);
-    for(int x=0;x<2*width;++x)prefix[x+1]=prefix[x]+required[x%width];
+    const int columns=periodic?2*width:width;
+    std::vector<int> prefix(columns+1,0),hist(columns,0),stack;
+    stack.reserve(columns);
+    for(int x=0;x<columns;++x)prefix[x+1]=prefix[x]+required[x%width];
     for(int y=0;y<height;++y) {
         for(int x=0;x<width;++x) {
             hist[x]=covered(x,y)?hist[x]+1:0;
-            hist[x+width]=hist[x];
+            if(periodic)hist[x+width]=hist[x];
         }
         if(y<horizon)continue;
         stack.clear();
-        for(int x=0;x<=2*width;++x) {
-            const int h=x<2*width?hist[x]:0;
+        for(int x=0;x<=columns;++x) {
+            const int h=x<columns?hist[x]:0;
             while(!stack.empty()&&hist[stack.back()]>h) {
                 const int H=hist[stack.back()];stack.pop_back();
                 const int left=stack.empty()?0:stack.back()+1;
@@ -47,7 +48,7 @@ Crop find(int width,int height,int horizon,const std::vector<int>& centers,Cover
                 Crop c{start,top,w,ch};
                 if(c.area()>best.area()||(c.area()==best.area()&&c.width>best.width))best=c;
             }
-            if(x<2*width)stack.push_back(x);
+            if(x<columns)stack.push_back(x);
         }
     }
     return best;

@@ -1611,11 +1611,13 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(env->ExceptionCheck())throw std::runtime_error("Progress callback failed");
         };
         std::vector<Mat> images;
+        std::vector<std::string> originalPaths;
         for(int i=0;i<n;++i) {
             reportStage("OpenCV: loading "+std::to_string(i+1)+"/"+std::to_string(n)+" frames");
             auto path=(jstring)env->GetObjectArrayElement(paths,i);
             auto name=str(env,path);
             env->DeleteLocalRef(path);
+            originalPaths.push_back(name);
             Mat image=imread(name,IMREAD_COLOR | IMREAD_REDUCED_COLOR_2);
             if(image.empty()) throw std::runtime_error("Cannot decode frame "+std::to_string(i));
             // Bound memory, without projecting, correcting or supplying capture pose.
@@ -2047,7 +2049,18 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         saveProjection("oriented");
         Mat nadirDepth;
         for(size_t i=0;i<renderFrames.size();++i)if(renderFrames[i].target==0){nadirDepth=aiDepth[included[i]];break;}
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama);
+        panorama_resolution::Input panorama;
+        if(horizontalPanorama){
+            panorama.scratchDir=diagnosticRoot;
+            for(size_t i=0;i<cameras.size();++i){
+                panorama.jpegPaths.push_back(originalPaths.at(included[i]));
+                panorama.focal.push_back(cameras[i].focal);
+                const auto d=cameraDirection(cameras[i]);
+                panorama.longitude.push_back(std::atan2(d[0],d[2]));
+            }
+        }
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,horizontalPanorama?&panorama:nullptr);
+        if(horizontalPanorama)width=composed.chartWidth;
         const int nadirPixels=composed.nadirRepair.empty()?0:cv::countNonZero(composed.nadirRepair);
         const auto& nd=composed.nadir;
         std::ostringstream nadirReport;
@@ -2059,8 +2072,16 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         if(!nd.mask.empty())cv::imwrite(diagnosticRoot+"/nadir-source-mask.png",nd.mask);
         if(nadirPixels>0)cv::imwrite(diagnosticRoot+"/nadir-repair-mask.png",composed.nadirRepair);
 
-        cv::imwrite(diagnosticRoot+"/actual-render-ownership.png",composed.ownership);
-        if(!composed.sceneRepair.empty())cv::imwrite(diagnosticRoot+"/scene-repair-mask.png",composed.sceneRepair);
+        if(horizontalPanorama){
+            // Keep diagnostic outputs bounded; the final JPEG is not resized.
+            Mat ownership;
+            cv::resize(composed.ownership,ownership,Size(std::min(4096,composed.ownership.cols),
+                std::max(1,int(double(std::min(4096,composed.ownership.cols))*composed.ownership.rows/composed.ownership.cols))),0,0,INTER_NEAREST);
+            cv::imwrite(diagnosticRoot+"/actual-render-ownership.png",ownership);
+        }else{
+            cv::imwrite(diagnosticRoot+"/actual-render-ownership.png",composed.ownership);
+            if(!composed.sceneRepair.empty())cv::imwrite(diagnosticRoot+"/scene-repair-mask.png",composed.sceneRepair);
+        }
         composed.ownership.release();
         upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
@@ -2069,7 +2090,22 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         if(!ceilingDiagnostics.region.empty()){cv::imwrite(diagnosticRoot+"/ceiling-plane-mask.png",ceilingDiagnostics.region);ceilingDiagnostics.region.release();}
         if(!subjectDiagnostics.baselineLabels.empty()){Mat ownership;subjectDiagnostics.baselineLabels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/baseline-ownership.png",ownership);subjectDiagnostics.baselineLabels.release();}
         seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
-        Mat finalMap;cv::resize(composed.mask,finalMap,Size(diagnosticWidth,diagnosticWidth/2),0,0,INTER_NEAREST);
+        Mat finalMap;
+        if(horizontalPanorama){
+            // Place the actual cropped coverage back on the diagnostic chart,
+            // including a sweep crossing the periodic longitude boundary.
+            const int w=composed.chartWidth,h=composed.chartHeight;
+            const auto& v=composed.viewport;
+            finalMap=Mat::zeros(diagnosticWidth/2,diagnosticWidth,CV_8U);
+            for(int y=0;y<finalMap.rows;++y){
+                const int sy=int((y+.5)*h/finalMap.rows)-v.y;
+                if(sy<0||sy>=v.height)continue;
+                for(int x=0;x<finalMap.cols;++x){
+                    const int sx=(int((x+.5)*w/finalMap.cols)-v.x+w)%w;
+                    if(sx<v.width)finalMap.ptr<uchar>(y)[x]=composed.mask.ptr<uchar>(sy)[sx];
+                }
+            }
+        }else cv::resize(composed.mask,finalMap,Size(diagnosticWidth,diagnosticWidth/2),0,0,INTER_NEAREST);
         prePixels=planeCoveragePixels;postPixels=finalPixels=cv::countNonZero(finalMap);
         cv::imwrite(diagnosticRoot+"/coverage-after-blend.png",finalMap);
         cv::imwrite(diagnosticRoot+"/coverage-final.png",finalMap);
@@ -2093,31 +2129,39 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         }
         Mat canvas=composed.image;
         if(horizontalPanorama){
-            reportStage("OpenCV: cropping horizontal panorama to captured coverage");
-            const int w=canvas.cols,h=canvas.rows;
-            std::vector<int> centers;
-            for(const auto& camera:cameras){
-                const auto d=cameraDirection(camera);
-                const double longitude=std::atan2(d[0],d[2]);
-                centers.push_back(std::clamp(static_cast<int>(std::floor((longitude+CV_PI)*w/(2*CV_PI))),0,w-1));
+            reportStage("OpenCV: checking original-resolution panorama coverage");
+            const auto& v=composed.viewport;
+            const int w=composed.chartWidth,h=composed.chartHeight;
+            panorama_crop::Crop crop{0,0,v.width,v.height};
+            if(cv::countNonZero(composed.mask)!=composed.mask.total()){
+                // The coarse crop was measured at registration scale. Trim
+                // any subpixel border gaps against the actual full-res mask.
+                std::vector<int> centers;
+                for(double longitude:panorama.longitude){
+                    const int x=(panorama_resolution::column(longitude,w)-v.x+w)%w;
+                    if(x>=v.width)throw std::runtime_error("Full-resolution panorama lost a captured centre");
+                    centers.push_back(x);
+                }
+                crop=panorama_crop::find(v.width,v.height,h/2-v.y,centers,
+                    [&](int x,int y){return composed.mask.ptr<uchar>(y)[x]!=0;},false);
             }
-            const auto crop=panorama_crop::find(w,h,h/2,centers,[&](int x,int y){return composed.mask.ptr<uchar>(y)[x]!=0;});
             if(crop.height<std::max(1,h/10)||crop.width<=crop.height)
-                throw std::runtime_error("No fully covered horizontal panorama across every captured frame. Keep the phone level and recapture.");
-            // Preserve exact pixels, including when the crop crosses the periodic cut.
-            const int first=std::min(crop.width,w-crop.x);
-            const Rect a(crop.x,crop.y,first,crop.height);
-            const Rect b(0,crop.y,crop.width-first,crop.height);
-            if(cv::countNonZero(composed.mask(a))!=a.area()||
-                (b.width>0&&cv::countNonZero(composed.mask(b))!=b.area()))
+                throw std::runtime_error("No fully covered original-resolution panorama across every captured frame. Keep the phone level and recapture.");
+            const Rect roi(crop.x,crop.y,crop.width,crop.height);
+            if(cv::countNonZero(composed.mask(roi))!=crop.area())
                 throw std::runtime_error("Panorama crop contains uncovered pixels");
-            if(b.width>0){Mat joined;cv::hconcat(composed.image(a),composed.image(b),joined);canvas=joined;}
-            else canvas=composed.image(a);
+            canvas=composed.image(roi);
             std::ofstream cropReport(diagnosticRoot+"/panorama-crop.json");
-            cropReport<<"{\"x\":"<<crop.x<<",\"y\":"<<crop.y<<",\"width\":"<<crop.width<<",\"height\":"<<crop.height
-                <<",\"chartWidth\":"<<w<<",\"chartHeight\":"<<h<<",\"coveredPixels\":"<<crop.area()<<"}";
+            cropReport<<"{\"x\":"<<(v.x+crop.x)%w<<",\"y\":"<<v.y+crop.y<<",\"width\":"<<crop.width<<",\"height\":"<<crop.height
+                <<",\"chartWidth\":"<<w<<",\"chartHeight\":"<<h<<",\"coveredPixels\":"<<crop.area()
+                <<",\"fullResolutionSourceSampling\":true,\"resampledFromPreview\":false,\"renderFocalPx\":"<<w/(2*CV_PI)<<",\"sourceDimensions\":[";
+            for(size_t i=0;i<composed.nativeSourceSizes.size();++i){
+                if(i)cropReport<<",";
+                const auto size=composed.nativeSourceSizes[i];cropReport<<"["<<size.width<<","<<size.height<<"]";
+            }
+            cropReport<<"]}";
             saveReport(2,static_cast<int>(Stitcher::OK),canvas.cols,canvas.rows);
-            reportStage("OpenCV: encoding landscape panorama");
+            reportStage("OpenCV: encoding original-resolution landscape panorama");
         }
         std::vector<uchar> bytes;
         if(!imencode(".jpg",canvas,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed");
