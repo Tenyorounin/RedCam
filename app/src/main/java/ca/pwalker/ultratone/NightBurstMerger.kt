@@ -12,7 +12,6 @@ import kotlin.math.max
  * close between frames, so moving details fall back to the first exposure.
  */
 internal object NightBurstMerger {
-    private const val MAX_DECODE_PIXELS = 16_000_000L
     private const val ALIGNMENT_SCALE = 16
     private const val DETAIL_ALIGNMENT_SCALE = 8
     private const val MAX_LUMA_DELTA = 24
@@ -155,10 +154,7 @@ internal object NightBurstMerger {
     private fun decodeUpright(frame: Frame, mutable: Boolean): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size, bounds)
-        var sample = 1
-        while (bounds.outWidth.toLong() / sample * (bounds.outHeight.toLong() / sample) > MAX_DECODE_PIXELS) {
-            sample *= 2
-        }
+        val sample = StillPhotoQuality.decodeSampleSize(bounds.outWidth, bounds.outHeight)
         val decoded = BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size, BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888

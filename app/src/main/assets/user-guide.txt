@@ -73,6 +73,8 @@ Edit opens an installed photo editor. The editor controls whether it modifies th
 The album reloads when you return from an editor, and after deleting or moving. Returning to the camera refreshes its thumbnail. If the album is empty, the generic album icon appears.
 
 CAPTURE AND QUALITY TIPS
+Normal Day and Bokeh photographs request the device's maximum-quality still capture rather than minimum capture latency. Macro, software Night bursts and Long Exposure retain their previous timing settings. Saved still photos and imported edits use high-quality JPEG (98), so files may be larger. Actual capture quality depends on the camera hardware; the colour engine and effects remain unchanged.
+
 Hold still through capture, particularly in Night and Photo Stack. Multiple photos can queue behind earlier work. A successful shutter animation is not the same as a completed gallery save.
 
 Bokeh preview and final photo are processed at different resolutions, so boundaries and highlights may differ. Review the saved photo when the effect matters.

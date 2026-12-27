@@ -15,8 +15,7 @@ internal object PhotoQueueBudget {
     @Synchronized fun observe(bytes: Int, width: Int, height: Int) {
         largestJpeg = maxOf(if (observedJpeg) largestJpeg else 2 * MIB, bytes.toLong())
         observedJpeg = true
-        var sample = 1L
-        while ((width / sample) * (height / sample) > 16_000_000L) sample *= 2
+        val sample = StillPhotoQuality.decodeSampleSize(width, height).toLong()
         largestPixels = maxOf(largestPixels, (width / sample) * (height / sample))
     }
 

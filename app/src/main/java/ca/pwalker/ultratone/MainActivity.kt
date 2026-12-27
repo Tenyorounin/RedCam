@@ -1160,7 +1160,7 @@ class MainActivity : ComponentActivity() {
                     .setCaptureMode(mode)
                     .setFlashMode(if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) ImageCapture.FLASH_MODE_OFF else flashMode)
                 macroId?.let { Camera2Interop.Extender(builder).setPhysicalCameraId(it) }
-                if (activeMode == ReferenceRenderer.Mode.DAY || activeMode == ReferenceRenderer.Mode.CLOSE_UP) builder.setJpegQuality(100)
+                StillPhotoQuality.sourceJpegQuality(activeMode)?.let { builder.setJpegQuality(it) }
                 return builder.build()
             }
             fun newAnalysis() = ImageAnalysis.Builder()
@@ -1194,15 +1194,11 @@ class MainActivity : ComponentActivity() {
 
             if (camera == null) {
                 val basePreview = newPreview()
-                // Prioritize response in Day and Bokeh modes. The software night burst
-                // uses ZSL when flash is off; CameraX falls back if unsupported.
-                val baseCaptureMode = when {
-                    macroId != null -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    activeMode == ReferenceRenderer.Mode.DAY || activeMode == ReferenceRenderer.Mode.CLOSE_UP || activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    activeMode != ReferenceRenderer.Mode.NIGHT -> ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-                    flashMode == ImageCapture.FLASH_MODE_OFF -> ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
-                    else -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                }
+                // Request the device's maximum-quality still pipeline for normal photos.
+                // Preserve the existing timing of Macro, Night bursts and Long Exposure.
+                val baseCaptureMode = StillPhotoQuality.captureMode(
+                    activeMode, macroId != null, flashMode == ImageCapture.FLASH_MODE_OFF)
+                android.util.Log.d("UltraToneQuality", "capture mode=$activeMode cameraXMode=$baseCaptureMode")
                 val baseCapture = newCapture(baseCaptureMode)
                 // The GPU shader already grades the live preview on Android 13+.
                 // Keep analysis only where it supplies the fallback look or depth map.
@@ -2676,8 +2672,12 @@ class MainActivity : ComponentActivity() {
                     try {
                         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+                        val options = decodeOptions(bounds.outWidth, bounds.outHeight)
                         val bitmap = timed("decode") { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size,
-                            decodeOptions(bounds.outWidth, bounds.outHeight)) ?: error("Could not decode captured image") }
+                            options) ?: error("Could not decode captured image") }
+                        android.util.Log.d("UltraToneQuality",
+                            "input mode=$modeAtCapture jpeg=${bounds.outWidth}x${bounds.outHeight} bytes=${jpeg.size} " +
+                                "sample=${options.inSampleSize} decoded=${bitmap.width}x${bitmap.height}")
                         processCapturedBitmap(rotate(bitmap, rotation), zoom, focusXAtCapture, focusYAtCapture,
                             facingAtCapture, modeAtCapture, strengthAtCapture, finishAtCapture, nightEnhanceAtCapture, infinityFocusAtCapture, effectsAtCapture, bokehLevelAtCapture, previewSize, captureExif(jpeg), sensorSample = depthSample)
                     } catch (e: Exception) {
@@ -2905,7 +2905,7 @@ class MainActivity : ComponentActivity() {
     private fun captureExif(source: ExifInterface): Map<String, String> = listOf(
         ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_DATETIME_ORIGINAL,
         ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_FOCAL_LENGTH,
-        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY
+        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY
     ).mapNotNull { tag -> source.getAttribute(tag)?.let { tag to it } }.toMap()
 
     private fun saveBitmap(bitmap: Bitmap, exif: Map<String, String>): Uri {
@@ -2922,7 +2922,10 @@ class MainActivity : ComponentActivity() {
         try {
             timed("JPEG encode and write") {
                 contentResolver.openOutputStream(uri).use { stream ->
-                    if (stream == null || !bitmap.compress(Bitmap.CompressFormat.JPEG, 93, stream)) error("Photo encoding failed")
+                    // One final encode, directly to MediaStore; no intermediate JPEG
+                    // or full-frame encoded byte array after the colour render.
+                    if (stream == null || !bitmap.compress(Bitmap.CompressFormat.JPEG,
+                            StillPhotoQuality.OUTPUT_JPEG_QUALITY, stream)) error("Photo encoding failed")
                 }
             }
             if (exif.isNotEmpty()) {
@@ -2941,6 +2944,8 @@ class MainActivity : ComponentActivity() {
             contentResolver.delete(uri, null, null)
             throw e
         }
+        android.util.Log.d("UltraToneQuality",
+            "saved=${bitmap.width}x${bitmap.height} jpegQuality=${StillPhotoQuality.OUTPUT_JPEG_QUALITY}")
         return uri
     }
 
@@ -3092,9 +3097,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun decodeOptions(width: Int, height: Int): BitmapFactory.Options {
-        var sample = 1
-        while (width / sample.toLong() * (height / sample.toLong()) > 16_000_000L) sample *= 2
-        return BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        return BitmapFactory.Options().apply {
+            inSampleSize = StillPhotoQuality.decodeSampleSize(width, height)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
     }
 
     /** Map a tap through PreviewView's FIT_CENTER letterboxing onto the full captured frame. */
@@ -3121,7 +3127,10 @@ class MainActivity : ComponentActivity() {
     private fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
         if (degrees == 0) return bitmap
         val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also { if (it !== bitmap) bitmap.recycle() }
+        // The sensor orientation is normally a right angle: copy pixels without
+        // interpolation. Keep filtering for any non-orthogonal rotation.
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix,
+            degrees % 90 != 0).also { if (it !== bitmap) bitmap.recycle() }
     }
 
     private fun setStatusMessage(text: String, hideAfterMs: Long? = null) {
