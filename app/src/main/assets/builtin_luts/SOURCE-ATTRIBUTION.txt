@@ -1,0 +1,33 @@
+LUTs adapted from slay (https://slaycamera.com), CC BY 4.0.
+License: https://creativecommons.org/licenses/by/4.0/
+Repository: https://github.com/slaycamera/luts
+For any bundled adaptations, retain attribution to slay and identify the modifications in the app credits (e.g. About or LUT picker). The source creator does not endorse UltraTone.
+
+Source files and verified Git blob IDs:
+Amber Light - slay
+Source: https://github.com/slaycamera/luts/blob/main/luts/slay-01-amber.cube
+Git blob: 3413ae50f42db8cd47db069aa074cc9c8f2a2ae0
+Adaptation: 70% source transform + 30% identity in display-encoded RGB, title changed, exported to 7 decimal places.
+
+Matte Film - slay
+Source: https://github.com/slaycamera/luts/blob/main/luts/slay-02-fade.cube
+Git blob: b5b22b8c70226ebfd06ad2b1d5af9a99786ed693
+Adaptation: 65% source transform + 35% identity in display-encoded RGB, title changed, exported to 7 decimal places.
+
+Neon City - slay
+Source: https://github.com/slaycamera/luts/blob/main/luts/slay-03-neon.cube
+Git blob: d4457d962ec8cf6d4f6fe3218f0ed0688fdc9daa
+Adaptation: 65% source transform + 35% identity in display-encoded RGB, title changed, exported to 7 decimal places.
+
+Cinema Film - slay
+Source: https://github.com/slaycamera/luts/blob/main/luts/slay-04-film.cube
+Git blob: 546e5b1f19bf2fbd85b0d782d4f46f3f1fc05008
+Adaptation: 67% source transform + 33% identity in display-encoded RGB, title changed, exported to 7 decimal places.
+
+Gentle Portrait - slay
+Source: https://github.com/slaycamera/luts/blob/main/luts/slay-05-portrait.cube
+Git blob: 930281ea509ead2d67a8a0ebce41bd0c0ab8194e
+Adaptation: 75% source transform + 25% identity in display-encoded RGB, title changed, exported to 7 decimal places.
+
+
+Version 2 changes: the preview LUTs preserve the existing 33-point adapted tables. Each capture LUT is a 65-point tetrahedral resampling of its corresponding 33-point adapted table. No new source data or additional creative colour changes were added.

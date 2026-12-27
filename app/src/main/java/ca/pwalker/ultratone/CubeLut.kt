@@ -3,9 +3,11 @@ package ca.pwalker.ultratone
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.InputStream
 import java.io.Reader
 import java.nio.ByteBuffer
 import java.util.zip.CRC32
+import java.util.zip.GZIPInputStream
 import kotlin.math.floor
 
 /** Immutable, display-referred RGB .cube table. Red is the fastest-changing index. */
@@ -67,15 +69,24 @@ class CubeLut private constructor(
      * survives app restarts; bad or missing cache data can always be regenerated.
      */
     internal fun prepareLivePreview(sourceFile: File, cacheFile: File) {
+        if (!sourceFile.isFile) {
+            previewForLive()
+            return
+        }
+        prepareLivePreview(cacheFile, sourceFile.length(), sourceFile.lastModified())
+    }
+
+    /** Built-ins use the packed asset size and content fingerprint instead of
+     * file metadata. A changed built-in invalidates its previous cached preview.
+     */
+    internal fun prepareLivePreview(cacheFile: File, sourceLength: Long, sourceModified: Long) {
         if (size <= LIVE_PREVIEW_SIZE || cachedLivePreview != null) return
         synchronized(this) {
             if (cachedLivePreview != null) return
-            val sourceLength = sourceFile.length()
-            val sourceModified = sourceFile.lastModified()
             val restored = readLivePreviewCache(cacheFile, sourceLength, sourceModified)
             val preview = restored ?: downsampleForPreview()
             cachedLivePreview = preview
-            if (restored == null && sourceFile.isFile) {
+            if (restored == null) {
                 writeLivePreviewCache(cacheFile, preview, sourceLength, sourceModified)
             }
         }
@@ -184,6 +195,49 @@ class CubeLut private constructor(
         private const val PREVIEW_CACHE_BYTES = LIVE_PREVIEW_SIZE * LIVE_PREVIEW_SIZE * LIVE_PREVIEW_SIZE * 3 * 4
         const val MAX_FILE_BYTES = 32 * 1024 * 1024
         private val whitespace = Regex("\\s+")
+
+        /** Decode the app's internal UTL1 format. This is a lossless packing of
+         * seven-decimal, normalized 65-point .cube values, not a new LUT grade.
+         * User-supplied files still use the standard .cube parser below.
+         */
+        internal fun readPackedBuiltIn(stream: InputStream, title: String): CubeLut {
+            return DataInputStream(GZIPInputStream(stream).buffered()).use { input ->
+                require(input.readInt() == 0x55544C31) { "Invalid built-in LUT format" } // UTL1
+                val n = input.readInt()
+                val scale = input.readInt()
+                require(n == MAX_SIZE && scale == 10_000_000) { "Invalid built-in LUT dimensions" }
+                val count = n * n * n * 3
+                val bytes = ByteArray(count * 4)
+                input.readFully(bytes)
+                require(input.read() == -1) { "Unexpected built-in LUT data" }
+                // Undo byte shuffling and signed zigzag encoding, then the
+                // reversible finite differences along red, green, and blue.
+                val decoded = IntArray(count)
+                for (i in 0 until count) {
+                    val u = (bytes[i].toInt() and 255) or
+                        ((bytes[i + count].toInt() and 255) shl 8) or
+                        ((bytes[i + 2 * count].toInt() and 255) shl 16) or
+                        ((bytes[i + 3 * count].toInt() and 255) shl 24)
+                    decoded[i] = (u ushr 1) xor -(u and 1)
+                }
+                val row = n * 3
+                val slice = n * row
+                for (start in 0 until count step row) {
+                    for (i in start + 3 until start + row) decoded[i] += decoded[i - 3]
+                }
+                for (start in 0 until count step slice) {
+                    for (i in start + row until start + slice) decoded[i] += decoded[i - row]
+                }
+                for (i in slice until count) decoded[i] += decoded[i - slice]
+                val table = FloatArray(count) { i ->
+                    require(decoded[i] in 0..scale) { "Invalid built-in LUT value" }
+                    // Double division then Float conversion matches the source
+                    // decimal .cube parser's Float32 values exactly.
+                    (decoded[i].toDouble() / scale.toDouble()).toFloat()
+                }
+                CubeLut(n, title, floatArrayOf(0f, 0f, 0f), floatArrayOf(1f, 1f, 1f), table)
+            }
+        }
 
         /** Only pure 3D RGB cubes are accepted; never silently ignore a 1D shaper. */
         fun parse(reader: Reader): CubeLut {

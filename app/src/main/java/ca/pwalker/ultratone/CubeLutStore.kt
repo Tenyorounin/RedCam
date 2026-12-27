@@ -6,20 +6,31 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.util.UUID
 
-/** Copies imported LUTs into private app storage; no external-storage permission is needed. */
+/** Bundled LUTs are read on demand; imported LUTs remain in private app storage. */
 internal class CubeLutStore(private val context: Context) {
-    data class Entry(val id: String, val name: String)
+    data class Entry(val id: String, val name: String, val builtIn: Boolean = false, val adaptedFromSlay: Boolean = false)
     private val directory = File(context.filesDir, "colour-luts").apply { mkdirs() }
 
-    fun entries(): List<Entry> = directory.listFiles().orEmpty()
-        .filter { it.isFile && it.extension == "cube" && validId(it.nameWithoutExtension) }
-        .map { file ->
-            Entry(file.nameWithoutExtension, nameFile(file.nameWithoutExtension).takeIf { it.isFile }
-                ?.let { runCatching { it.readText().trim().take(100) }.getOrNull() }
-                ?.ifBlank { "Imported LUT" } ?: "Imported LUT")
-        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { entry: Entry -> entry.name })
+    fun entries(): List<Entry> {
+        val builtIns = BuiltInLutCatalog.looks.map {
+            Entry(it.id, it.title, builtIn = true, adaptedFromSlay = it.adaptedFromSlay)
+        }
+        val imported = directory.listFiles().orEmpty()
+            .filter { it.isFile && it.extension == "cube" && validId(it.nameWithoutExtension) }
+            .map { file ->
+                Entry(file.nameWithoutExtension, nameFile(file.nameWithoutExtension).takeIf { it.isFile }
+                    ?.let { runCatching { it.readText().trim().take(100) }.getOrNull() }
+                    ?.ifBlank { "Imported LUT" } ?: "Imported LUT")
+            }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { entry: Entry -> entry.name })
+        return builtIns + imported
+    }
 
     fun load(id: String): CubeLut {
+        BuiltInLutCatalog.find(id)?.let { look ->
+            return context.assets.open(look.assetPath).use { CubeLut.readPackedBuiltIn(it, look.title) }.also {
+                it.prepareLivePreview(previewCacheFile(id), look.packedBytes, look.fingerprint)
+            }
+        }
         val file = cubeFile(id)
         return file.bufferedReader().use { CubeLut.parse(it) }.also {
             // load/import run on lutExecutor. Warm or restore the preview before
@@ -87,5 +98,8 @@ internal class CubeLutStore(private val context: Context) {
     private fun validId(id: String) = runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)
     private fun cubeFile(id: String): File { require(validId(id)); return File(directory, "$id.cube") }
     private fun nameFile(id: String): File { require(validId(id)); return File(directory, "$id.name") }
-    private fun previewCacheFile(id: String): File { require(validId(id)); return File(directory, "$id.preview33") }
+    private fun previewCacheFile(id: String): File {
+        require(validId(id) || BuiltInLutCatalog.find(id) != null)
+        return File(directory, "$id.preview33")
+    }
 }

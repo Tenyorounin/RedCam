@@ -2095,8 +2095,8 @@ class MainActivity : ComponentActivity() {
         val active = activeLut != null && lutIntensity > 0f
         lutButton.setTextColor(if (active) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
         lutButton.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-        lutButton.contentDescription = if (activeLutName == null) "External colour LUT, off" else
-            "External colour LUT, ${activeLutName}, ${(lutIntensity * 100f + 0.5f).toInt()} percent"
+        lutButton.contentDescription = if (activeLutName == null) "Colour LUT, off" else
+            "Colour LUT, ${activeLutName}, ${(lutIntensity * 100f + 0.5f).toInt()} percent"
     }
 
     private fun showLutPopup() {
@@ -2113,11 +2113,17 @@ class MainActivity : ComponentActivity() {
         panel.addView(scroll, LinearLayout.LayoutParams(-1, dp(76)))
         lutList = list
         lutScroll = scroll
-        panel.addView(pill("+ Import LUT") {
+        val lutActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        lutActions.addView(pill("+ Import LUT") {
             lutPopup?.dismiss()
             chooseLut.launch(arrayOf("*/*"))
         }.apply { contentDescription = "Import a display referred 3D cube LUT"; textSize = 13f },
-            LinearLayout.LayoutParams(-1, dp(38)).apply { topMargin = dp(5) })
+            LinearLayout.LayoutParams(0, dp(38), 1f))
+        lutActions.addView(pill("Credits") { showLutCredits() }.apply {
+            textSize = 12f
+            contentDescription = "Built-in LUT credits and licence"
+        }, LinearLayout.LayoutParams(dp(76), dp(38)).apply { leftMargin = dp(4) })
+        panel.addView(lutActions, LinearLayout.LayoutParams(-1, dp(38)).apply { topMargin = dp(5) })
         val label = TextView(this).apply {
             textSize = 12f
             setTextColor(0xffd4d4d8.toInt())
@@ -2128,7 +2134,7 @@ class MainActivity : ComponentActivity() {
         val bar = SeekBar(this).apply {
             max = 100
             progress = (lutIntensity * 100f + 0.5f).toInt()
-            contentDescription = "External LUT intensity"
+            contentDescription = "LUT intensity"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
@@ -2203,8 +2209,35 @@ class MainActivity : ComponentActivity() {
         lutPopup?.let { if (it.isShowing) it.update() }
     }
 
+    private fun showLutCredits() {
+        lutPopup?.dismiss()
+        val attribution = runCatching {
+            assets.open("builtin_luts/SOURCE-ATTRIBUTION.txt").bufferedReader().use { it.readText() }
+        }.getOrDefault("Five bundled LUTs adapted from slay (https://slaycamera.com), CC BY 4.0. " +
+            "https://github.com/slaycamera/luts — https://creativecommons.org/licenses/by/4.0/")
+        android.app.AlertDialog.Builder(this)
+            .setTitle("LUT credits")
+            .setMessage("15 original UltraTone looks.\n\n" + attribution)
+            .setNeutralButton("Licence") { _, _ ->
+                val license = runCatching {
+                    assets.open("builtin_luts/SLAY-LICENSE.txt").bufferedReader().use { it.readText() }
+                }.getOrDefault("Creative Commons Attribution 4.0 International — https://creativecommons.org/licenses/by/4.0/")
+                android.app.AlertDialog.Builder(this).setTitle("CC BY 4.0").setMessage(license).setPositiveButton("OK", null).show()
+            }
+            .setPositiveButton("OK", null).show()
+    }
+
     private fun showLutActions(entry: CubeLutStore.Entry) {
         lutPopup?.dismiss()
+        if (entry.builtIn) {
+            val info = if (entry.adaptedFromSlay) "\n\nAdapted from slay (slaycamera.com), CC BY 4.0."
+                else "\n\nOriginal UltraTone look."
+            android.app.AlertDialog.Builder(this).setTitle(entry.name)
+                .setMessage("Built-in LUT: 33³ live preview, 65³ final processing." + info)
+                .setNeutralButton("Credits") { _, _ -> showLutCredits() }
+                .setPositiveButton("OK", null).show()
+            return
+        }
         android.app.AlertDialog.Builder(this).setTitle(entry.name).setItems(arrayOf("Rename", "Remove")) { _, which ->
             if (which == 0) {
                 val input = EditText(this).apply { setText(entry.name); setSingleLine(true); selectAll() }
