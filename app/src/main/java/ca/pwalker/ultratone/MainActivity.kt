@@ -1985,7 +1985,7 @@ class MainActivity : ComponentActivity() {
         }
         val scroll = ScrollView(this).apply { isFillViewport = false; isVerticalScrollBarEnabled = true }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(list, ScrollView.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+        scroll.addView(list, FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
         panel.addView(scroll, LinearLayout.LayoutParams(-1, dp(76)))
         lutList = list
         lutScroll = scroll
