@@ -79,43 +79,80 @@ internal object HdrJpegMetadata {
         return Mpf(t,entries,count,order)
     }
 
-    /** The output is streamed, never another full-sized compressed byte array. */
-    fun copyWithExif(source: File, exif: ByteArray, output: OutputStream) {
+    // Source offsets are counted before inserting EXIF; the payload bytes themselves
+    // are never decoded, altered or held as a full JPEG in memory.
+    private data class Probe(val offset: Long, val value: Int)
+    private data class Rewrite(val bytes: ByteArray, val probes: List<Probe>, val minimumLength: Long)
+
+    private fun rewrite(old: Header, exif: ByteArray?, strict: Boolean): Rewrite {
+        val mpf=parseMpf(old)
+        val removed=if (exif==null) emptyList() else old.segments.filter {
+            it.marker==0xe1 && starts(old.bytes,it,exifTag)
+        }
+        val inserted=exif?.size ?: 0
+        val prefix=ByteArrayOutputStream(old.bytes.size+inserted)
+        prefix.write(old.bytes,0,2)
+        if (exif!=null) prefix.write(exif)
+        var cursor=2
+        for (s in removed) {
+            prefix.write(old.bytes,cursor,s.start-cursor); cursor=s.end
+        }
+        prefix.write(old.bytes,cursor,old.bytes.size-cursor)
+        val bytes=prefix.toByteArray()
+        val sizeDelta=bytes.size-old.bytes.size
+        val tiffDelta=inserted-removed.filter { it.end<=mpf.tiff }.sumOf { it.end-it.start }
+        val newTiff=mpf.tiff+tiffDelta
+        val newEntries=mpf.entries+tiffDelta
+        val orig=ByteBuffer.wrap(old.bytes).order(mpf.order)
+        val updated=ByteBuffer.wrap(bytes).order(mpf.order)
+        fun u32(p: Int)=orig.getInt(p).toLong() and 0xffffffffL
+        val primarySize=u32(mpf.entries+4)
+        require(primarySize>old.bytes.size)
+        val newSize=primarySize+sizeDelta
+        require(newSize in 1..0xffffffffL)
+        updated.putInt(newEntries+4,newSize.toInt())
+        val probes=mutableListOf<Probe>()
+        var minimum=primarySize
+        // MPF image sizes describe each complete JPEG. Validate the actual bytes
+        // as the native encoder writes them, including the auxiliary image end.
+        if (strict) {
+            probes+=Probe(primarySize-2,255)
+            probes+=Probe(primarySize-1,217)
+        }
+        for (i in 1 until mpf.count) {
+            val offset=u32(mpf.entries+i*16+8)
+            val oldAbsolute=mpf.tiff+offset
+            require(oldAbsolute>=primarySize)
+            probes+=Probe(oldAbsolute,255)
+            probes+=Probe(oldAbsolute+1,216)
+            minimum=maxOf(minimum,oldAbsolute+2)
+            if (strict) {
+                val size=u32(mpf.entries+i*16+4)
+                require(size>=4)
+                val end=oldAbsolute+size
+                probes+=Probe(end-2,255)
+                probes+=Probe(end-1,217)
+                minimum=maxOf(minimum,end)
+            }
+            val newOffset=oldAbsolute+sizeDelta-newTiff
+            require(newOffset in 1..0xffffffffL)
+            updated.putInt(newEntries+i*16+8,newOffset.toInt())
+        }
+        return Rewrite(bytes,probes.sortedBy { it.offset },minimum)
+    }
+
+    /** The established disk-based path remains available for unusual encoders.
+     * It never stores another full-size compressed array on the Java heap. */
+    fun copyWithExif(source: File, exif: ByteArray?, output: OutputStream) {
         RandomAccessFile(source,"r").use { file ->
-            val old=header(file); val mpf=parseMpf(old)
-            val removed=old.segments.filter { it.marker==0xe1 && starts(old.bytes,it,exifTag) }
-            val prefix=ByteArrayOutputStream(old.bytes.size+exif.size)
-            prefix.write(old.bytes,0,2); prefix.write(exif)
-            var cursor=2
-            for (s in removed) {
-                prefix.write(old.bytes,cursor,s.start-cursor); cursor=s.end
+            val old=header(file)
+            val plan=rewrite(old,exif,strict=false)
+            require(file.length()>=plan.minimumLength)
+            for (probe in plan.probes) {
+                file.seek(probe.offset)
+                require(file.readUnsignedByte()==probe.value) { "Invalid auxiliary JPEG offset" }
             }
-            prefix.write(old.bytes,cursor,old.bytes.size-cursor)
-            val bytes=prefix.toByteArray()
-            val sizeDelta=bytes.size-old.bytes.size
-            val tiffDelta=exif.size-removed.filter { it.end<=mpf.tiff }.sumOf { it.end-it.start }
-            val newTiff=mpf.tiff+tiffDelta
-            val newEntries=mpf.entries+tiffDelta
-            val orig=ByteBuffer.wrap(old.bytes).order(mpf.order)
-            val updated=ByteBuffer.wrap(bytes).order(mpf.order)
-            fun u32(p: Int)=orig.getInt(p).toLong() and 0xffffffffL
-            val primarySize=u32(mpf.entries+4)
-            require(primarySize>old.bytes.size && primarySize<=file.length())
-            val newSize=primarySize+sizeDelta
-            require(newSize in 1..0xffffffffL)
-            updated.putInt(newEntries+4,newSize.toInt())
-            for (i in 1 until mpf.count) {
-                val offset=u32(mpf.entries+i*16+8)
-                val oldAbsolute=mpf.tiff+offset
-                require(oldAbsolute>=primarySize && oldAbsolute+2<=file.length())
-                file.seek(oldAbsolute)
-                require(file.readUnsignedShort()==0xffd8) { "Invalid auxiliary JPEG offset" }
-                val newOffset=oldAbsolute+sizeDelta-newTiff
-                require(newOffset in 1..0xffffffffL)
-                updated.putInt(newEntries+i*16+8,newOffset.toInt())
-            }
-            output.write(bytes)
-            // The original primary scan and all following JPEGs are copied exactly.
+            output.write(plan.bytes)
             file.seek(old.bytes.size.toLong())
             val buffer=ByteArray(64*1024)
             while (true) {
@@ -124,5 +161,105 @@ internal object HdrJpegMetadata {
                 output.write(buffer,0,n)
             }
         }
+    }
+
+    /** Parse only the bounded header. Return null until the SOS marker arrives.
+     * The caller buffers small chunks, not the complete encoded image. */
+    private fun tryHeader(bytes: ByteArray): Header? {
+        if (bytes.size<2) return null
+        fun u(i: Int)=bytes[i].toInt() and 255
+        require(u(0)==255 && u(1)==216) { "Not a JPEG" }
+        val segments=mutableListOf<Segment>()
+        var p=2
+        while (p<bytes.size) {
+            val start=p
+            require(u(p++)==255) { "Invalid JPEG header" }
+            if (p>=bytes.size) return null
+            var marker=u(p++)
+            while(marker==255) {
+                if (p>=bytes.size) return null
+                marker=u(p++)
+            }
+            if (marker==0xda || marker==0xd9) return Header(bytes.copyOf(start),segments)
+            require(marker!=0 && marker!=0xd8 && marker !in 0xd0..0xd7) { "Unexpected JPEG marker" }
+            if (p+2>bytes.size) return null
+            val length=(u(p) shl 8) or u(p+1)
+            require(length>=2)
+            val payload=p+2
+            val end=p+length
+            if (end>bytes.size) return null
+            segments+=Segment(marker,start,end,payload)
+            p=end
+        }
+        return null
+    }
+
+    /** Single-pass native JPEG/R -> MediaStore stream. Buffer only the APP
+     * header, patch MPF, and validate both JPEG boundaries as they pass.
+     * finish() must succeed before publishing the pending MediaStore item.
+     * Neither finish nor flush closes the caller-owned stream. */
+    internal class DirectWriter(private val output: OutputStream, private val exif: ByteArray?) : OutputStream() {
+        private var pending: ByteArrayOutputStream?=ByteArrayOutputStream(8192)
+        private var plan: Rewrite?=null
+        private var sourceCount=0L
+        private var nextProbe=0
+        private var finished=false
+        private val single=ByteArray(1)
+
+        override fun write(b: Int) {
+            single[0]=b.toByte()
+            write(single,0,1)
+        }
+
+        override fun write(b: ByteArray,off: Int,len: Int) {
+            check(!finished) { "HDR stream already finished" }
+            require(off>=0 && len>=0 && off<=b.size-len)
+            var pos=off
+            val end=off+len
+            while (pos<end && plan==null) {
+                val headerBuffer=checkNotNull(pending)
+                val count=minOf(8192,end-pos,2_000_000-headerBuffer.size())
+                require(count>0) { "HDR JPEG header exceeds safety limit" }
+                headerBuffer.write(b,pos,count)
+                pos+=count
+                val raw=headerBuffer.toByteArray()
+                val header=tryHeader(raw) ?: continue
+                val built=rewrite(header,exif,strict=true)
+                plan=built
+                validate(raw,0,raw.size)
+                output.write(built.bytes)
+                output.write(raw,header.bytes.size,raw.size-header.bytes.size)
+                pending=null
+            }
+            if (pos<end) {
+                validate(b,pos,end-pos)
+                output.write(b,pos,end-pos)
+            }
+        }
+
+        private fun validate(bytes: ByteArray,off: Int,len: Int) {
+            val probes=checkNotNull(plan).probes
+            val end=sourceCount+len
+            while (nextProbe<probes.size && probes[nextProbe].offset<end) {
+                val probe=probes[nextProbe]
+                require(probe.offset>=sourceCount &&
+                    (bytes[off+(probe.offset-sourceCount).toInt()].toInt() and 255)==probe.value) {
+                    "Invalid JPEG/R image boundary"
+                }
+                nextProbe++
+            }
+            sourceCount=end
+        }
+
+        fun finish() {
+            if (finished) return
+            val built=checkNotNull(plan) { "Incomplete HDR JPEG header" }
+            check(sourceCount>=built.minimumLength && nextProbe==built.probes.size) { "Incomplete HDR JPEG payload" }
+            output.flush()
+            finished=true
+        }
+
+        override fun flush()=output.flush()
+        override fun close() { if (!finished) finish() }
     }
 }

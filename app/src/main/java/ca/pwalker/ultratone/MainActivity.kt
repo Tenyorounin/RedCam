@@ -104,6 +104,10 @@ class MainActivity : ComponentActivity() {
     private var ultraHdrAvailable = false
     private var ultraHdrBound = false
     private val rejectedUltraHdrCameras = mutableSetOf<String>()
+    // Validate each new encoder/output shape with a real decode. Repeated
+    // direct saves still validate every JPEG/R image boundary and its MPF index.
+    private val verifiedUltraHdrShapes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var directUltraHdrSupported = true
     @Volatile private var bokehLevel = 0
     @Volatile private var nightEnhancementEnabled = false
     @Volatile private var infinityFocusEnabled = false
@@ -3073,48 +3077,91 @@ class MainActivity : ComponentActivity() {
         return uri
     }
 
-    /** Encode once, insert EXIF without invalidating the auxiliary JPEG index,
-     * and validate the gainmap before publishing the gallery entry. */
-    private fun saveUltraHdr(bitmap: Bitmap, exif: Map<String,String>, uri: Uri) {
-        val encoded=java.io.File.createTempFile("ultratone-hdr-", ".jpg",cacheDir)
-        var exifCarrier: java.io.File?=null
+    /** Use a tiny EXIF carrier only. The full-resolution JPEG/R is never
+     * rewritten by ExifInterface, which can invalidate its MPF offsets. */
+    private fun hdrExifSegment(bitmap: Bitmap, exif: Map<String,String>): ByteArray? {
+        if (exif.isEmpty()) return null
+        val carrier=java.io.File.createTempFile("ultratone-exif-", ".jpg",cacheDir)
         try {
-            encoded.outputStream().buffered().use {
-                check(bitmap.compress(Bitmap.CompressFormat.JPEG,StillPhotoQuality.OUTPUT_JPEG_QUALITY,it))
+            val tiny=Bitmap.createBitmap(1,1,Bitmap.Config.ARGB_8888)
+            try { carrier.outputStream().use { check(tiny.compress(Bitmap.CompressFormat.JPEG,80,it)) } }
+            finally { tiny.recycle() }
+            val metadata=ExifInterface(carrier.absolutePath)
+            for ((tag,value) in exif) metadata.setAttribute(tag,value)
+            metadata.setAttribute(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL.toString())
+            metadata.setAttribute(ExifInterface.TAG_IMAGE_WIDTH,bitmap.width.toString())
+            metadata.setAttribute(ExifInterface.TAG_IMAGE_LENGTH,bitmap.height.toString())
+            metadata.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION,bitmap.width.toString())
+            metadata.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION,bitmap.height.toString())
+            metadata.saveAttributes()
+            return HdrJpegMetadata.exifSegment(carrier)
+        } finally { carrier.delete() }
+    }
+
+    private fun verifyUltraHdr(uri: Uri) {
+        fun verifyGainmap(sample: Int): Boolean {
+            val verify=contentResolver.openInputStream(uri).use {
+                BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply { inSampleSize=sample })
+            } ?: return false
+            return try { UltraHdrOutput.hasGainmap(verify) } finally { verify.recycle() }
+        }
+        // Some Android decoders omit auxiliary data on downsampled decode.
+        check(verifyGainmap(4) || verifyGainmap(1)) { "Saved JPEG has no readable HDR gainmap" }
+    }
+
+    /** Encode directly to the unpublished gallery item. Only the JPEG header
+     * is buffered; EXIF is inserted and MPF offsets fixed as the encoder writes.
+     * The primary JPEG and gain-map image are otherwise byte-for-byte unchanged. */
+    private fun saveUltraHdr(bitmap: Bitmap, exif: Map<String,String>, uri: Uri) {
+        val segment=timed("HDR EXIF") { hdrExifSegment(bitmap,exif) }
+        val shape=UltraHdrOutput.encodingShape(bitmap)
+        if (directUltraHdrSupported) {
+            try {
+                timed("HDR direct encode") {
+                    contentResolver.openOutputStream(uri,"wt").use { stream ->
+                        requireNotNull(stream)
+                        val output=stream.buffered(64*1024)
+                        val writer=HdrJpegMetadata.DirectWriter(output,segment)
+                        check(bitmap.compress(Bitmap.CompressFormat.JPEG,StillPhotoQuality.OUTPUT_JPEG_QUALITY,writer))
+                        writer.finish()
+                        output.flush()
+                    }
+                }
+                // The first file of each output geometry receives an actual
+                // Android decoder check; subsequent files already had their
+                // MPF index, declared lengths and SOI/EOI markers checked during
+                // the write. Do not decode the entire just-encoded image again.
+                if (shape !in verifiedUltraHdrShapes) {
+                    timed("HDR first-shape decode verification") { verifyUltraHdr(uri) }
+                    verifiedUltraHdrShapes.add(shape)
+                }
+                android.util.Log.d("UltraToneQuality","Verified HDR JPEG structure (direct)")
+                return
+            } catch (e: Exception) {
+                // Nonstandard encoder layouts still have the previous path.
+                // Do not repeatedly attempt a rejected fast path in this session.
+                directUltraHdrSupported=false
+                verifiedUltraHdrShapes.remove(shape)
+                android.util.Log.w("UltraToneQuality","HDR direct writer unavailable; retrying established writer",e)
             }
-            contentResolver.openOutputStream(uri,"wt").use { stream ->
-                requireNotNull(stream)
-                if (exif.isEmpty()) encoded.inputStream().use { it.copyTo(stream) }
-                else {
-                    // AndroidX ExifInterface rewrites JPEG APP segments and may
-                    // invalidate MPF offsets in JPEG/R. Generate only EXIF on a
-                    // tiny carrier, then insert it while updating the MPF index.
-                    val carrier=java.io.File.createTempFile("ultratone-exif-", ".jpg",cacheDir)
-                    exifCarrier=carrier
-                    val tiny=Bitmap.createBitmap(1,1,Bitmap.Config.ARGB_8888)
-                    try { carrier.outputStream().use { check(tiny.compress(Bitmap.CompressFormat.JPEG,80,it)) } }
-                    finally { tiny.recycle() }
-                    val metadata=ExifInterface(carrier.absolutePath)
-                    for ((tag,value) in exif) metadata.setAttribute(tag,value)
-                    metadata.setAttribute(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL.toString())
-                    metadata.setAttribute(ExifInterface.TAG_IMAGE_WIDTH,bitmap.width.toString())
-                    metadata.setAttribute(ExifInterface.TAG_IMAGE_LENGTH,bitmap.height.toString())
-                    metadata.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION,bitmap.width.toString())
-                    metadata.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION,bitmap.height.toString())
-                    metadata.saveAttributes()
-                    HdrJpegMetadata.copyWithExif(encoded,HdrJpegMetadata.exifSegment(carrier),stream)
+        }
+        val encoded=java.io.File.createTempFile("ultratone-hdr-", ".jpg",cacheDir)
+        try {
+            timed("HDR fallback encode") {
+                encoded.outputStream().buffered(64*1024).use {
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG,StillPhotoQuality.OUTPUT_JPEG_QUALITY,it))
                 }
             }
-            fun verifyGainmap(sample: Int): Boolean {
-                val verify=contentResolver.openInputStream(uri).use {
-                    BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply { inSampleSize=sample })
-                } ?: return false
-                return try { UltraHdrOutput.hasGainmap(verify) } finally { verify.recycle() }
+            timed("HDR fallback copy") {
+                contentResolver.openOutputStream(uri,"wt").use { stream ->
+                    requireNotNull(stream)
+                    if (segment==null) encoded.inputStream().use { it.copyTo(stream) }
+                    else HdrJpegMetadata.copyWithExif(encoded,segment,stream)
+                }
             }
-            // Some Android decoders omit auxiliary data on downsampled decode.
-            check(verifyGainmap(4) || verifyGainmap(1)) { "Saved JPEG has no readable HDR gainmap" }
-            android.util.Log.d("UltraToneQuality","Verified Ultra HDR JPEG")
-        } finally { encoded.delete(); exifCarrier?.delete() }
+            timed("HDR fallback decode verification") { verifyUltraHdr(uri) }
+            android.util.Log.d("UltraToneQuality","Verified Ultra HDR JPEG (compatibility writer)")
+        } finally { encoded.delete() }
     }
 
     private fun updateThumbnail(bitmap: Bitmap) {
