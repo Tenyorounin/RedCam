@@ -241,7 +241,38 @@ static bool renderedChart(const Frame& f,Point2d src,Point2d initial,Point2d& q)
         if(!finitePoint(step)||norm(step)>.65)return false;q+=step;
     }return false;
 }
-struct Metrics {int n=0,good=0,bad=0,patches=0,positive=0,conflictResolved=0;double before=0,after=0,photoBefore=0,photoAfter=0;bool valid=false;std::string edges="[]";};
+struct Metrics {
+    int n=0,good=0,bad=0,patches=0,positive=0,conflictResolved=0;
+    int poleScaleNeighbors=0,poleScaleGood=0,polePositionGood=0,polePositionBad=0;
+    double before=0,after=0,photoBefore=0,photoAfter=0,poleScaleBefore=-1,poleScaleAfter=-1;
+    bool valid=false;std::string edges="[]";
+};
+// Relative scale is measured from spacing between the SAME held-out original
+// features in overlapping views. Translation cannot improve this test.
+// Use the actual rendered chart, not the optimizer's untapered homography.
+struct ScaleSample {Point2d oldPole,oldRing,newPole,newRing;};
+struct ScaleCheck {int distances=0;double before=-1,after=-1,signedBefore=0,signedAfter=0;};
+static ScaleCheck measurePoleScale(const std::vector<ScaleSample>& samples){
+    ScaleCheck c;std::vector<double> old,newer,oldSigned,newSigned;
+    for(size_t i=0;i<samples.size();++i)for(size_t j=i+1;j<samples.size();++j){
+        const auto& a=samples[i];const auto& b=samples[j];
+        double op=norm(a.oldPole-b.oldPole),orr=norm(a.oldRing-b.oldRing),
+               np=norm(a.newPole-b.newPole),nr=norm(a.newRing-b.newRing);
+        // Exclude nearly coincident points and very long baselines that span
+        // different depths. Keep exactly the same distances in both tests.
+        if(std::min(op,orr)<.018||std::max(op,orr)>.80||std::min(np,nr)<.01)continue;
+        const double x=std::log(op/orr),y=std::log(np/nr);
+        if(!std::isfinite(x)||!std::isfinite(y))continue;
+        old.push_back(std::abs(x));newer.push_back(std::abs(y));
+        oldSigned.push_back(x);newSigned.push_back(y);
+    }
+    c.distances=int(old.size());
+    if(c.distances>=3){
+        c.before=ground::median(old);c.after=ground::median(newer);
+        c.signedBefore=ground::median(oldSigned);c.signedAfter=ground::median(newSigned);
+    }
+    return c;
+}
 static double patch(const Frame& a,const Frame& b,Point2d p,double scale){
     float A[7][7],B[7][7];
     // Check structural detail at two scales, rather than mistaking fine
@@ -256,16 +287,20 @@ static double patch(const Frame& a,const Frame& b,Point2d p,double scale){
 }
 static Metrics validate(const std::vector<Frame>& base,const std::vector<Frame>& candidate,const std::vector<Group>& groups,
                         const std::vector<Matx33d>& T){
-    Metrics m;std::vector<double> bet,aft,photoOld,photoNew;std::ostringstream log;log<<"[";bool comma=false;
+    Metrics m;std::vector<double> bet,aft,photoOld,photoNew,scaleOld,scaleNew;std::ostringstream log;log<<"[";bool comma=false;
     int unsafe=0;
     for(auto& g:groups){
         bool ring=base[g.a].target<=8&&base[g.b].target<=8;
+        const bool poleA=base[g.a].target==0,poleB=base[g.b].target==0;
+        const bool pole=ring&&(poleA||poleB);
+        std::vector<ScaleSample> scaleSamples;
         std::vector<double> before,after,pc,pb;int kk=0;std::set<std::pair<int,int>> checked;
         for(auto& q:g.points)if(q.hold){
             Point2d a,b;before.push_back(norm(q.a-q.b));
             if(!renderedChart(candidate[g.a],q.ua,map(T[g.a],q.a),a)||
                !renderedChart(candidate[g.b],q.ub,map(T[g.b],q.b),b)){after.push_back(.65);continue;}
             after.push_back(norm(a-b));
+            if(pole)scaleSamples.push_back(poleA?ScaleSample{q.a,q.b,a,b}:ScaleSample{q.b,q.a,b,a});
             Point2d center=(a+b)*.5;
             int x=int(std::floor(center.x/.042)),y=int(std::floor(center.y/.042));
             if(kk>=22||!checked.emplace(x,y).second)continue;++kk;
@@ -284,13 +319,30 @@ static Metrics validate(const std::vector<Frame>& base,const std::vector<Frame>&
         // correction is assessed as a soft check, not a demand to warp it.
         if(ring&&g.used&&af>std::max(.04,be+.023)&&af>be*1.3)++unsafe;
         if(!g.used&&ring&&be>.09&&af<be*.35&&pc.size()>=3&&pn>.38)++m.conflictResolved;
+        ScaleCheck scale;
+        if(pole){
+            m.polePositionGood+=af<be*.65&&be-af>.002;
+            m.polePositionBad+=af>be+.008&&af>be*1.25;
+            scale=measurePoleScale(scaleSamples);
+            // Do not reward a candidate that can only invert a subset of the
+            // held-out evidence. Each neighboring photograph has one vote.
+            if(scaleSamples.size()*4>=after.size()*3&&scale.distances>=3){
+                ++m.poleScaleNeighbors;scaleOld.push_back(scale.before);scaleNew.push_back(scale.after);
+                m.poleScaleGood+=scale.before>.025&&scale.after<scale.before*.80&&scale.before-scale.after>.012;
+            }
+        }
         if(comma)log<<",";comma=true;
         log<<"{\"a\":"<<base[g.a].target<<",\"b\":"<<base[g.b].target<<",\"usedByPrior\":"<<(g.used?"true":"false")
            <<",\"heldOut\":"<<after.size()<<",\"before\":"<<be<<",\"after\":"<<af
-           <<",\"photoPatches\":"<<pc.size()<<",\"photoBefore\":"<<po<<",\"photoAfter\":"<<pn<<"}";
+           <<",\"photoPatches\":"<<pc.size()<<",\"photoBefore\":"<<po<<",\"photoAfter\":"<<pn;
+        if(pole)log<<",\"poleScaleDistances\":"<<scale.distances<<",\"poleLogScaleErrorBefore\":"<<scale.before
+            <<",\"poleLogScaleErrorAfter\":"<<scale.after<<",\"poleSignedLogScaleBefore\":"<<scale.signedBefore
+            <<",\"poleSignedLogScaleAfter\":"<<scale.signedAfter;
+        log<<"}";
     }
     log<<"]";m.edges=log.str();m.before=ground::median(bet);m.after=ground::median(aft);
     m.photoBefore=ground::median(photoOld);m.photoAfter=ground::median(photoNew);
+    m.poleScaleBefore=ground::median(scaleOld);m.poleScaleAfter=ground::median(scaleNew);
     m.valid=m.n>=8&&m.good>=4&&m.after>=0&&m.after<m.before*.78&&m.before-m.after>.003&&
         m.bad<=std::max(2,m.n/5)&&unsafe==0&&m.patches>=20&&m.positive>=3&&photoOld.size()>=12&&
         m.photoAfter>.23&&m.photoAfter>m.photoBefore+.045;
@@ -344,7 +396,7 @@ static Mat realCoverage(const std::vector<Frame>& frames){
 }
 #include "sphere_pole_lines.hpp"
 static Result solve(std::vector<Frame>& frames,const ground::Model& model,const std::vector<int>& included,
-                    const std::vector<Mat>& depth,const std::function<void(const std::string&)>& report){
+                    const std::vector<Mat>& depth,bool polarRepairAvailable,const std::function<void(const std::string&)>& report){
     Result out;
     std::vector<int> vars(frames.size(),-1);int n=0;
     for(int i=0;i<int(frames.size());++i)if(frames[i].target>=0&&frames[i].target<=8&&frames[i].ground)vars[i]=n++;
@@ -376,7 +428,7 @@ static Result solve(std::vector<Frame>& frames,const ground::Model& model,const 
         q.weight=.65+.35*std::min(a,b);weighted+=q.weight<.95;
     }
     Mat old=realCoverage(frames);out.oldMissing=old.total()-countNonZero(old);
-    double best=-1e10;std::vector<Frame> chosen;Metrics selected;bool selectedAi=false;
+    double best=-1e10;std::vector<Frame> chosen;Metrics selected;bool selectedAi=false,selectedWithRepair=false;
     std::ostringstream trials;trials<<"[";bool comma=false;
     struct Configuration {int degrees;double anchor;bool ai;};
     std::vector<Configuration> configurations{{8,4.,true},{8,2.,true},{6,4.,true},{8,1.,true}};
@@ -400,25 +452,54 @@ static Result solve(std::vector<Frame>& frames,const ground::Model& model,const 
         Metrics m=validate(frames,temp,groups,T);
         trials<<",\"heldMedianBefore\":"<<m.before<<",\"heldMedianAfter\":"<<m.after<<",\"photoBefore\":"<<m.photoBefore
             <<",\"photoAfter\":"<<m.photoAfter<<",\"positivePhotoPairs\":"<<m.positive<<",\"photoPatches\":"<<m.patches
-            <<",\"resolvedPriorConflicts\":"<<m.conflictResolved<<",\"edges\":"<<m.edges;
+            <<",\"resolvedPriorConflicts\":"<<m.conflictResolved<<",\"poleScaleNeighbors\":"<<m.poleScaleNeighbors
+            <<",\"poleScaleImprovedNeighbors\":"<<m.poleScaleGood<<",\"poleLogScaleErrorBefore\":"<<m.poleScaleBefore
+            <<",\"poleLogScaleErrorAfter\":"<<m.poleScaleAfter<<",\"polePositionImprovedNeighbors\":"<<m.polePositionGood
+            <<",\"polePositionRegressedNeighbors\":"<<m.polePositionBad<<",\"edges\":"<<m.edges;
         if(!m.valid){trials<<",\"accepted\":false,\"reason\":\"independent_geometry_or_texture_check\"}";continue;}
         Mat next=realCoverage(temp),gain,loss;bitwise_and(next,~old,gain);bitwise_and(old,~next,loss);
         int g=countNonZero(gain),l=countNonZero(loss),missing=next.total()-countNonZero(next);
         int nonFloorLoss=countNonZero(loss(Rect(0,0,loss.cols,loss.rows*3/4)));
         bool covered=nonFloorLoss<=40&&l<=std::max(48,int(g*.32))&&
             (out.oldMissing>256?g-l>=std::max(32,int(out.oldMissing*.12)):missing<=out.oldMissing+24);
+        // The nadir is often shot closer to the floor than its neighbors.
+        // A physically correct smaller footprint may reveal missing rays.
+        // Allow that trade only when independent point spacing, position,
+        // and texture all corroborate it, with NO new non-polar holes.
+        // Reserve room in the 2% AI mask budget for foreground cleanup and
+        // differences between this coarse estimate and final source sampling.
+        const bool scaleVerified=m.poleScaleNeighbors>=2&&m.poleScaleGood>=2&&
+            m.poleScaleBefore>=.035&&m.poleScaleAfter>=0&&m.poleScaleAfter<m.poleScaleBefore*.80&&
+            m.polePositionGood>=2&&m.polePositionBad==0;
+        const bool repair= !covered&&polarRepairAvailable&&scaleVerified&&nonFloorLoss==0&&
+            missing<=int(old.total()*.008)&&missing-out.oldMissing<=int(old.total()*.002)&&
+            l<=int(old.total()*.003);
         trials<<",\"gain\":"<<g<<",\"lost\":"<<l<<",\"nonFloorLoss\":"<<nonFloorLoss<<",\"newMissing\":"<<missing
-             <<",\"accepted\":"<<(covered?"true":"false")<<",\"reason\":\""<<(covered?"validated":"coverage_regression")<<"\"}";
-        if(!covered)continue;
-        // Coverage vetoes regressions but confers no score for filling a gap.
+             <<",\"poleScaleVerified\":"<<(scaleVerified?"true":"false")
+             <<",\"polarRepairBudgetAccepted\":"<<(repair?"true":"false")
+             <<",\"accepted\":"<<((covered||repair)?"true":"false")<<",\"reason\":\""
+             <<(covered?"validated":repair?"validated_scale_with_polar_repair":"coverage_regression")<<"\"}";
+        if(!covered&&!repair)continue;
+        // Keep the original strict selection whenever it succeeds. Only
+        // compare geometry-first repair candidates if none passes that path.
         double score=(m.before-m.after)*8.+(m.photoAfter-m.photoBefore);
-        if(score>best){best=score;chosen=std::move(temp);selected=m;selectedAi=config.ai&&usable>0;out.gain=g;out.lost=l;out.newMissing=missing;}
+        if(repair)score+=m.poleScaleBefore-m.poleScaleAfter;
+        if(chosen.empty()||(selectedWithRepair&&!repair)||(selectedWithRepair==repair&&score>best)){
+            best=score;chosen=std::move(temp);selected=m;selectedAi=config.ai&&usable>0;selectedWithRepair=repair;
+            out.gain=g;out.lost=l;out.newMissing=missing;
+        }
     }
     trials<<"]";out.applied=!chosen.empty();
-    if(out.applied){frames=std::move(chosen);report("OpenCV: joint ground registration accepted after independent texture and coverage checks");}
+    if(out.applied){
+        frames=std::move(chosen);
+        report(selectedWithRepair?"OpenCV: floor scale verified; retaining correct geometry and masking missing polar rays"
+                                 :"OpenCV: joint ground registration accepted after independent texture and coverage checks");
+    }
     else {out.newMissing=out.oldMissing;report("OpenCV: joint ground hypotheses rejected; retaining Build 230 fallback");}
     std::string poleCheck=R"({"applied":false,"reason":"no_joint_plane"})";
-    if(out.applied){
+    // Do not refit the independently validated scale just to recover pixels.
+    if(out.applied&&selectedWithRepair)poleCheck=R"({"applied":false,"reason":"preserve_independently_verified_pole_scale"})";
+    else if(out.applied){
         report("OpenCV: checking floor pole against independent line continuations");
         try{
             auto candidate=frames;
@@ -430,7 +511,12 @@ static Result solve(std::vector<Frame>& frames,const ground::Model& model,const 
         }catch(const std::exception&){poleCheck=R"({"applied":false,"reason":"line_check_failed"})";}
     }
     std::ostringstream log;log<<"{\"poleLineCheck\":"<<poleCheck<<",\"applied\":"<<(out.applied?"true":"false")<<",\"method\":\"cycle_consistent_surface_projective_graph\","
-        <<"\"reason\":\""<<(out.applied?"validated":"no_safe_candidate")<<"\",\"groups\":"<<groups.size()
+        <<"\"reason\":\""<<(out.applied?(selectedWithRepair?"validated_scale_with_polar_repair":"validated"):"no_safe_candidate")<<"\",\"groups\":"<<groups.size()
+        <<",\"polarRepairAvailable\":"<<(polarRepairAvailable?"true":"false")
+        <<",\"geometryFirstPolarRepair\":"<<(selectedWithRepair?"true":"false")
+        <<",\"selectedPoleLogScaleErrorBefore\":"<<selected.poleScaleBefore
+        <<",\"selectedPoleLogScaleErrorAfter\":"<<selected.poleScaleAfter
+        <<",\"selectedPoleScaleImprovedNeighbors\":"<<selected.poleScaleGood
         <<",\"selectedAiGuidance\":"<<(selectedAi?"true":"false")<<",\"ringLinks\":8,\"poleNeighbors\":"<<poleNeighbors<<",\"middleAnchors\":"<<anchors.size()
         <<",\"validationPatchScales\":[0.018,0.024],\"oldMissing\":"<<out.oldMissing<<",\"newMissing\":"<<out.newMissing<<",\"gained\":"<<out.gain<<",\"lost\":"<<out.lost
         <<",\"aiRelativeDepth\":"<<(inferred?"true":"false")<<",\"depthInferred\":"<<inferred<<",\"depthReliablePlanes\":"<<usable

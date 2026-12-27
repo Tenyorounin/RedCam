@@ -1875,7 +1875,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         if(jointSurfaceRequested){
             try{
                 auto candidateFrames=renderFrames;
-                jointResult=sphere_render::joint_ground::solve(candidateFrames,groundModel,included,aiDepth,reportStage);
+                jointResult=sphere_render::joint_ground::solve(candidateFrames,groundModel,included,aiDepth,aiCleanupRequested&&!horizontalPanorama,reportStage);
                 if(jointResult.applied){
                     Mat candidateCoverage=sphere_render::coverage(candidateFrames,diagnosticWidth);
                     renderFrames=std::move(candidateFrames);after=std::move(candidateCoverage);
