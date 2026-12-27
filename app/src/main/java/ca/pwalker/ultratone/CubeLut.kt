@@ -1,6 +1,11 @@
 package ca.pwalker.ultratone
 
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
 import java.io.Reader
+import java.nio.ByteBuffer
+import java.util.zip.CRC32
 import kotlin.math.floor
 
 /** Immutable, display-referred RGB .cube table. Red is the fastest-changing index. */
@@ -20,6 +25,105 @@ class CubeLut private constructor(
     internal fun valueAt(r: Int, g: Int, b: Int, channel: Int) =
         values[((b * size + g) * size + r) * 3 + channel]
 
+    @Volatile private var cachedLivePreview: CubeLut? = null
+
+    /** Only the viewfinder uses this table. The imported cube stays immutable and
+     * is always used at its native resolution by the still-image renderer.
+     * Already-small LUTs are returned unchanged; no unnecessary upsampling.
+     */
+    internal fun previewForLive(): CubeLut {
+        if (size <= LIVE_PREVIEW_SIZE) return this
+        return cachedLivePreview ?: synchronized(this) {
+            cachedLivePreview ?: downsampleForPreview().also { cachedLivePreview = it }
+        }
+    }
+
+    private fun downsampleForPreview(): CubeLut {
+        val n = LIVE_PREVIEW_SIZE
+        val table = FloatArray(n * n * n * 3)
+        val exactStride = (size - 1) / (n - 1)
+        val aligned = (size - 1) % (n - 1) == 0
+        val sample = FloatArray(3)
+        var destination = 0
+        for (b in 0 until n) for (g in 0 until n) for (r in 0 until n) {
+            if (aligned) {
+                // 65 -> 33: every second source vertex is an exact common node.
+                val source = (((b * exactStride) * size + g * exactStride) * size + r * exactStride) * 3
+                values.copyInto(table, destination, source, source + 3)
+            } else {
+                // For other high-resolution sizes sample in lattice coordinates,
+                // independent of the input domain and without clamping RGB output.
+                val scale = (size - 1).toFloat() / (n - 1)
+                sampleGrid(r * scale, g * scale, b * scale, sample)
+                sample.copyInto(table, destination)
+            }
+            destination += 3
+        }
+        return CubeLut(n, title, domainMin.copyOf(), domainMax.copyOf(), table)
+    }
+
+    /** Called by the LUT worker during import/load, never by per-frame rendering.
+     * The source file is immutable in private storage. A compact, versioned cache
+     * survives app restarts; bad or missing cache data can always be regenerated.
+     */
+    internal fun prepareLivePreview(sourceFile: File, cacheFile: File) {
+        if (size <= LIVE_PREVIEW_SIZE || cachedLivePreview != null) return
+        synchronized(this) {
+            if (cachedLivePreview != null) return
+            val sourceLength = sourceFile.length()
+            val sourceModified = sourceFile.lastModified()
+            val restored = readLivePreviewCache(cacheFile, sourceLength, sourceModified)
+            val preview = restored ?: downsampleForPreview()
+            cachedLivePreview = preview
+            if (restored == null && sourceFile.isFile) {
+                writeLivePreviewCache(cacheFile, preview, sourceLength, sourceModified)
+            }
+        }
+    }
+
+    private fun readLivePreviewCache(cacheFile: File, sourceLength: Long, sourceModified: Long): CubeLut? {
+        try {
+            if (cacheFile.length() != PREVIEW_CACHE_BYTES + 32L) return null
+            return DataInputStream(cacheFile.inputStream().buffered()).use { input ->
+                if (input.readInt() != PREVIEW_CACHE_MAGIC || input.readInt() != size ||
+                    input.readLong() != sourceLength || input.readLong() != sourceModified) return null
+                val bytes = ByteArray(PREVIEW_CACHE_BYTES)
+                input.readFully(bytes)
+                val checksum = CRC32().apply { update(bytes) }.value
+                if (input.readLong() != checksum || input.read() != -1) return null
+                val table = FloatArray(PREVIEW_CACHE_BYTES / 4)
+                ByteBuffer.wrap(bytes).asFloatBuffer().get(table)
+                if (!table.all { it.isFinite() && kotlin.math.abs(it) <= 65504f }) return null
+                CubeLut(LIVE_PREVIEW_SIZE, title, domainMin.copyOf(), domainMax.copyOf(), table)
+            }
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    private fun writeLivePreviewCache(cacheFile: File, preview: CubeLut, sourceLength: Long, sourceModified: Long) {
+        val temporary = File(cacheFile.parentFile, cacheFile.name + ".tmp")
+        try {
+            val bytes = ByteBuffer.allocate(PREVIEW_CACHE_BYTES).apply {
+                asFloatBuffer().put(preview.values)
+            }.array()
+            DataOutputStream(temporary.outputStream().buffered()).use { output ->
+                output.writeInt(PREVIEW_CACHE_MAGIC)
+                output.writeInt(size)
+                output.writeLong(sourceLength)
+                output.writeLong(sourceModified)
+                output.write(bytes)
+                output.writeLong(CRC32().apply { update(bytes) }.value)
+            }
+            // Atomic rename keeps partially written caches out of the load path.
+            temporary.renameTo(cacheFile)
+        } catch (_: Exception) {
+            // Cache storage is optional. The in-memory preview is already ready.
+        } finally {
+            temporary.delete()
+        }
+    }
+
     /** Tetrahedral interpolation, with the same vertex ordering as the live AGSL shader.
      * Out-of-domain inputs are clamped; output values remain floating point until blending.
      */
@@ -27,6 +131,10 @@ class CubeLut private constructor(
         val x = ((r - domainMin[0]) / (domainMax[0] - domainMin[0])).coerceIn(0f, 1f) * (size - 1)
         val y = ((g - domainMin[1]) / (domainMax[1] - domainMin[1])).coerceIn(0f, 1f) * (size - 1)
         val z = ((b - domainMin[2]) / (domainMax[2] - domainMin[2])).coerceIn(0f, 1f) * (size - 1)
+        sampleGrid(x, y, z, output)
+    }
+
+    private fun sampleGrid(x: Float, y: Float, z: Float, output: FloatArray) {
         val ix = floor(x).toInt().coerceAtMost(size - 2)
         val iy = floor(y).toInt().coerceAtMost(size - 2)
         val iz = floor(z).toInt().coerceAtMost(size - 2)
@@ -71,6 +179,9 @@ class CubeLut private constructor(
 
     companion object {
         const val MAX_SIZE = 65
+        internal const val LIVE_PREVIEW_SIZE = 33
+        private const val PREVIEW_CACHE_MAGIC = 0x55545031 // UTP1
+        private const val PREVIEW_CACHE_BYTES = LIVE_PREVIEW_SIZE * LIVE_PREVIEW_SIZE * LIVE_PREVIEW_SIZE * 3 * 4
         const val MAX_FILE_BYTES = 32 * 1024 * 1024
         private val whitespace = Regex("\\s+")
 

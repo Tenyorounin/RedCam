@@ -1472,7 +1472,7 @@ class MainActivity : ComponentActivity() {
                 }
                 return
             }
-            val colorized = ReferenceRenderer.render(oriented, styleStrength, mode, currentZoomRatio, activeFinish, currentEffects())
+            val colorized = ReferenceRenderer.render(oriented, styleStrength, mode, currentZoomRatio, activeFinish, currentEffects(livePreview = true))
             styled = colorized
             oriented.recycle()
             var output: Bitmap = colorized
@@ -1761,8 +1761,8 @@ class MainActivity : ComponentActivity() {
         try {
             liveCameraEffect?.setLook(activeMode, activeFinish, styleStrength, currentZoomRatio, nightEnhancementEnabled, infinityFocusEnabled, currentEffects(), bokehLevel == PortraitBlur.RINGS)
         } catch (e: Exception) {
-            // A device that cannot bind the FP16 LUT atlas retains the exact CPU
-            // preview/capture path rather than silently displaying a different look.
+            // A device that cannot bind the FP16 atlas uses the same reduced LUT
+            // in the CPU viewfinder. Still captures retain the original cube.
             android.util.Log.w("UltraTone", "GPU preview unavailable; using CPU preview", e)
             liveCameraEffect?.close()
             liveCameraEffect = null
@@ -1993,9 +1993,9 @@ class MainActivity : ComponentActivity() {
         else -> "Vignette"
     }
 
-    private fun currentEffects() = ReferenceRenderer.Effects(
+    private fun currentEffects(livePreview: Boolean = false) = ReferenceRenderer.Effects(
         glow = glowEnabled, vignette = vignetteEnabled, sculpt = sculptEnabled,
-        lut = activeLut, lutStrength = lutIntensity,
+        lut = if (livePreview) activeLut?.previewForLive() else activeLut, lutStrength = lutIntensity,
         shadowRecovery = if (shadowRecoveryEnabled) shadowRecoveryStrength else 0f
     )
 

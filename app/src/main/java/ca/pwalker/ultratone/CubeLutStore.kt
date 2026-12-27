@@ -19,7 +19,14 @@ internal class CubeLutStore(private val context: Context) {
                 ?.ifBlank { "Imported LUT" } ?: "Imported LUT")
         }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { entry: Entry -> entry.name })
 
-    fun load(id: String): CubeLut = cubeFile(id).bufferedReader().use { CubeLut.parse(it) }
+    fun load(id: String): CubeLut {
+        val file = cubeFile(id)
+        return file.bufferedReader().use { CubeLut.parse(it) }.also {
+            // load/import run on lutExecutor. Warm or restore the preview before
+            // posting the original full-resolution cube to the UI.
+            it.prepareLivePreview(file, previewCacheFile(id))
+        }
+    }
 
     fun importLut(uri: Uri): Pair<Entry, CubeLut> {
         val id = UUID.randomUUID().toString()
@@ -48,7 +55,15 @@ internal class CubeLutStore(private val context: Context) {
             val name = (lut.title ?: displayName?.substringBeforeLast('.') ?: "Imported LUT").trim().take(100)
                 .ifBlank { "Imported LUT" }
             check(temporary.renameTo(final)) { "Could not save imported LUT" }
-            try { rename(id, name) } catch (e: Exception) { final.delete(); throw e }
+            try {
+                rename(id, name)
+                lut.prepareLivePreview(final, previewCacheFile(id))
+            } catch (e: Exception) {
+                final.delete()
+                nameFile(id).delete()
+                previewCacheFile(id).delete()
+                throw e
+            }
             return Entry(id, name) to lut
         } finally { temporary.delete() }
     }
@@ -64,9 +79,13 @@ internal class CubeLutStore(private val context: Context) {
         val file = cubeFile(id)
         check(!file.exists() || file.delete()) { "Could not remove LUT" }
         nameFile(id).delete()
+        val cache = previewCacheFile(id)
+        cache.delete()
+        File(cache.parentFile, cache.name + ".tmp").delete()
     }
 
     private fun validId(id: String) = runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)
     private fun cubeFile(id: String): File { require(validId(id)); return File(directory, "$id.cube") }
     private fun nameFile(id: String): File { require(validId(id)); return File(directory, "$id.name") }
+    private fun previewCacheFile(id: String): File { require(validId(id)); return File(directory, "$id.preview33") }
 }

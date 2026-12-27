@@ -79,9 +79,9 @@ internal class LiveCameraEffect private constructor(private val view: PreviewVie
         shader.setIntUniform("glowEnabled", if (effects.glow) 1 else 0)
         val nightRecovery = nightEnhancement && mode == ReferenceRenderer.Mode.NIGHT
         shader.setFloatUniform("shadowRecovery", effects.shadowRecovery.coerceIn(0f, 1f) * (if (nightRecovery) 0.65f else 1f))
-        val cube = effects.lut
-        val useLut = cube != null && effects.lutStrength > 0f
-        if (useLut && cube != null && cube !== boundLut) bindLut(cube)
+        val cube = effects.lut?.takeIf { effects.lutStrength > 0f }?.previewForLive()
+        val useLut = cube != null
+        if (cube != null && cube !== boundLut) bindLut(cube)
         shader.setIntUniform("lutEnabled", if (useLut) 1 else 0)
         shader.setFloatUniform("lutStrength", effects.lutStrength.coerceIn(0f, 1f))
         shader.setIntUniform("vignetteEnabled", if (effects.vignette) 1 else 0)
