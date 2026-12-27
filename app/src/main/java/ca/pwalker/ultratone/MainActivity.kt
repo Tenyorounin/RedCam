@@ -98,6 +98,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var focusIndicator: FocusReticleView
     private var exposureRange = 0..0
     @Volatile private var multiFrameDetailEnabled = false
+    @Volatile private var ultraHdrEnabled = true
+    private lateinit var ultraHdrButton: TextView
+    private lateinit var photoQualityRow: LinearLayout
+    private var ultraHdrAvailable = false
+    private var ultraHdrBound = false
+    private val rejectedUltraHdrCameras = mutableSetOf<String>()
     @Volatile private var bokehLevel = 0
     @Volatile private var nightEnhancementEnabled = false
     @Volatile private var infinityFocusEnabled = false
@@ -286,6 +292,7 @@ class MainActivity : ComponentActivity() {
         analysisExecutor = Executors.newSingleThreadExecutor()
         photoProcessingExecutor = PhotoProcessingService.executor
         multiFrameDetailEnabled = getPreferences(MODE_PRIVATE).getBoolean("multi_frame_detail_enabled", false)
+        ultraHdrEnabled = getPreferences(MODE_PRIVATE).getBoolean("ultra_hdr_enabled", true)
         bokehLevel = getPreferences(MODE_PRIVATE).getInt("bokeh_level", 0).coerceIn(0, 3)
         nightEnhancementEnabled = getPreferences(MODE_PRIVATE).getBoolean("night_enhancement_enabled", false)
         infinityFocusEnabled = getPreferences(MODE_PRIVATE).getBoolean("infinity_focus_enabled", false)
@@ -496,6 +503,13 @@ class MainActivity : ComponentActivity() {
         }
         updateDetailMergeButton()
 
+        ultraHdrButton = pill("Ultra HDR") { toggleUltraHdr() }.apply {
+            visibility = View.GONE
+            textSize = 11f
+            maxLines = 1
+        }
+        updateUltraHdrButton()
+
         bokehButton = pill("") { cycleBokeh() }.apply {
             textSize = 12f
             maxLines = 1
@@ -639,9 +653,14 @@ class MainActivity : ComponentActivity() {
         }
         moreMenuPanel.addView(strengthRow)
         moreMenuPanel.addView(exposureRow)
-        moreMenuPanel.addView(detailMergeButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(32)
-        ).apply { topMargin = dp(2); bottomMargin = dp(2) })
+        photoQualityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(detailMergeButton, LinearLayout.LayoutParams(0,dp(32),1f))
+            addView(ultraHdrButton, LinearLayout.LayoutParams(0,dp(32),1f).apply { marginStart=dp(4) })
+        }
+        moreMenuPanel.addView(photoQualityRow, LinearLayout.LayoutParams(-1,dp(32)).apply {
+            topMargin=dp(2); bottomMargin=dp(2)
+        })
         moreMenuPanel.addView(bokehButton, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(32)
         ).apply { topMargin = dp(2); bottomMargin = dp(2) })
@@ -1154,13 +1173,14 @@ class MainActivity : ComponentActivity() {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
             }
-            fun newCapture(mode: Int): ImageCapture {
+            fun newCapture(mode: Int, hdr: Boolean = false): ImageCapture {
                 val builder = ImageCapture.Builder()
                     .setTargetAspectRatio(AspectRatio.RATIO_4_3)
                     .setCaptureMode(mode)
                     .setFlashMode(if (activeMode == ReferenceRenderer.Mode.LONG_EXPOSURE) ImageCapture.FLASH_MODE_OFF else flashMode)
                 macroId?.let { Camera2Interop.Extender(builder).setPhysicalCameraId(it) }
                 StillPhotoQuality.sourceJpegQuality(activeMode)?.let { builder.setJpegQuality(it) }
+                if (hdr) builder.setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
                 return builder.build()
             }
             fun newAnalysis() = ImageAnalysis.Builder()
@@ -1179,6 +1199,8 @@ class MainActivity : ComponentActivity() {
             var analysis: ImageAnalysis? = null
             var live = false
             var extensionBound = false
+            ultraHdrAvailable = false
+            ultraHdrBound = false
 
             if (usingExtension) {
                 try {
@@ -1199,23 +1221,48 @@ class MainActivity : ComponentActivity() {
                 val baseCaptureMode = StillPhotoQuality.captureMode(
                     activeMode, macroId != null, flashMode == ImageCapture.FLASH_MODE_OFF)
                 android.util.Log.d("UltraToneQuality", "capture mode=$activeMode cameraXMode=$baseCaptureMode")
-                val baseCapture = newCapture(baseCaptureMode)
+                val hdrCameraId = if (android.os.Build.VERSION.SDK_INT >= 34 &&
+                    UltraHdrOutput.eligible(activeMode, macroId != null, stack = false)) {
+                    runCatching {
+                        val info=provider.getCameraInfo(baseSelector)
+                        val id=Camera2CameraInfo.from(info).cameraId
+                        if (id !in rejectedUltraHdrCameras &&
+                            ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR in
+                            ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats) id else null
+                    }.getOrNull()
+                } else null
+                ultraHdrAvailable = hdrCameraId != null
+                val wantsHdr = ultraHdrEnabled && ultraHdrAvailable && !multiFrameDetailEnabled
+                var baseCapture = newCapture(baseCaptureMode, wantsHdr)
                 // The GPU shader already grades the live preview on Android 13+.
                 // Keep analysis only where it supplies the fallback look or depth map.
                 val needsAnalysis = liveCameraEffect == null || (activeMode == ReferenceRenderer.Mode.CLOSE_UP && !infinityFocusEnabled)
                 val baseAnalysis = if (needsAnalysis) newAnalysis().also {
                     it.setAnalyzer(analysisExecutor) { proxy -> processPreviewFrame(proxy) }
                 } else null
+                fun bindBase(candidate: ImageCapture): Camera = if (baseAnalysis != null)
+                    provider.bindToLifecycle(this, baseSelector, basePreview, candidate, baseAnalysis)
+                else provider.bindToLifecycle(this, baseSelector, basePreview, candidate)
                 try {
-                    camera = if (baseAnalysis != null) {
-                        provider.bindToLifecycle(this, baseSelector, basePreview, baseCapture, baseAnalysis)
-                    } else {
-                        provider.bindToLifecycle(this, baseSelector, basePreview, baseCapture)
-                    }
+                    camera = if (wantsHdr) {
+                        try {
+                            bindBase(baseCapture).also { ultraHdrBound = true }
+                        } catch (e: Exception) {
+                            // Advertised format may fail with the selected stream combination.
+                            android.util.Log.w("UltraToneQuality","Ultra HDR binding failed; retrying standard JPEG",e)
+                            hdrCameraId?.let { rejectedUltraHdrCameras.add(it) }
+                            ultraHdrAvailable = false
+                            provider.unbindAll()
+                            baseCapture = newCapture(baseCaptureMode)
+                            bindBase(baseCapture)
+                        }
+                    } else bindBase(baseCapture)
                     capture = baseCapture
                     analysis = baseAnalysis
                     live = baseAnalysis != null
                 } catch (_: Exception) {
+                    ultraHdrBound = false
+                    baseCapture = newCapture(baseCaptureMode)
                     baseAnalysis?.clearAnalyzer()
                     provider.unbindAll()
                     val fallbackPreview = if (sensorDepth != null) {
@@ -1241,6 +1288,8 @@ class MainActivity : ComponentActivity() {
                 camera?.cameraControl?.setZoomRatio(requestedZoomRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio))
             }
             nightExtensionActive = activeMode == ReferenceRenderer.Mode.NIGHT && extensionBound
+            updateUltraHdrButton()
+            android.util.Log.d("UltraToneQuality", "Ultra HDR active=$ultraHdrBound supported=$ultraHdrAvailable")
             livePreviewAvailable = live
             val rearCameraHasFlash = try { provider.getCameraInfo(baseSelector).hasFlashUnit() } catch (_: Exception) { false }
             flashButton.visibility = if (lensFacing == CameraSelector.LENS_FACING_BACK && rearCameraHasFlash) View.VISIBLE else View.INVISIBLE
@@ -1839,6 +1888,37 @@ class MainActivity : ComponentActivity() {
             .putBoolean("multi_frame_detail_enabled", multiFrameDetailEnabled)
             .apply()
         updateDetailMergeButton()
+        updateUltraHdrButton()
+        // The two source frames must stay ordinary SDR JPEGs. Rebind only when
+        // changing stack would switch the negotiated HDR capture format.
+        if (ultraHdrEnabled && ultraHdrAvailable && previewView.visibility == View.VISIBLE && cameraProvider != null)
+            requestCameraRebind()
+    }
+
+    private fun toggleUltraHdr() {
+        ultraHdrEnabled = !ultraHdrEnabled
+        getPreferences(MODE_PRIVATE).edit().putBoolean("ultra_hdr_enabled",ultraHdrEnabled).apply()
+        updateUltraHdrButton()
+        if (ultraHdrAvailable && !multiFrameDetailEnabled && previewView.visibility == View.VISIBLE && cameraProvider != null)
+            requestCameraRebind()
+    }
+
+    private fun updateUltraHdrButton() {
+        if (!::ultraHdrButton.isInitialized) return
+        val label=when {
+            !ultraHdrEnabled -> "Off"
+            !ultraHdrAvailable -> "Unavailable"
+            multiFrameDetailEnabled -> "Stack paused"
+            ultraHdrBound -> "On"
+            else -> "Auto"
+        }
+        ultraHdrButton.text=when (label) {
+            "Stack paused" -> "Ultra HDR: Stack"
+            "Unavailable" -> "HDR unavailable"
+            else -> "Ultra HDR: $label"
+        }
+        ultraHdrButton.contentDescription="Ultra HDR, $label"
+        ultraHdrButton.setTextColor(if (ultraHdrEnabled && ultraHdrBound) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
     }
 
     private fun updateDetailMergeButton() {
@@ -2282,6 +2362,12 @@ class MainActivity : ComponentActivity() {
         val photoSettings=show&&!sphere
         strengthRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
         detailMergeButton.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        if (::photoQualityRow.isInitialized) photoQualityRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        if (::ultraHdrButton.isInitialized) {
+            ultraHdrButton.visibility = if (photoSettings && android.os.Build.VERSION.SDK_INT >= 34 &&
+                UltraHdrOutput.eligible(activeMode, macroFocusEnabled, stack = false)) View.VISIBLE else View.GONE
+            updateUltraHdrButton()
+        }
         bokehButton.visibility = if (photoSettings) View.VISIBLE else View.GONE
         nightEnhancementButton.visibility = if (photoSettings && activeMode == ReferenceRenderer.Mode.NIGHT) View.VISIBLE else View.GONE
         creativeEffectsRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
@@ -2529,6 +2615,7 @@ class MainActivity : ComponentActivity() {
         val focusYAtCapture = focusY
         val facingAtCapture = lensFacing
         val modeAtCapture = activeMode
+        val hdrAtCapture = ultraHdrBound
         val detailMergeAtCapture = multiFrameDetailEnabled
         val strengthAtCapture = styleStrength
         val finishAtCapture = activeFinish
@@ -2639,7 +2726,10 @@ class MainActivity : ComponentActivity() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 android.util.Log.d("UltraToneTiming", "capture delivery ${SystemClock.elapsedRealtime() - captureRequestedAt} ms")
                 val jpeg = try {
-                    check(image.format == android.graphics.ImageFormat.JPEG) { "Camera returned an unsupported image format" }
+                    check(image.format == android.graphics.ImageFormat.JPEG ||
+                        (android.os.Build.VERSION.SDK_INT >= 34 && image.format == android.graphics.ImageFormat.JPEG_R)) {
+                        "Camera returned an unsupported image format"
+                    }
                     val buffer = image.planes.firstOrNull()?.buffer?.duplicate() ?: error("Camera returned no image data")
                     PhotoQueueBudget.observe(buffer.remaining(), image.width, image.height)
                     ByteArray(buffer.remaining()).also { buffer.get(it) }
@@ -2693,11 +2783,21 @@ class MainActivity : ComponentActivity() {
 
             override fun onError(error: ImageCaptureException) {
                 runOnUiThread {
+                    if (hdrAtCapture) {
+                        // A device may advertise Ultra HDR yet fail to deliver a
+                        // frame. Restore standard capture for the current session.
+                        boundCamera?.cameraInfo?.let { info ->
+                            runCatching { Camera2CameraInfo.from(info).cameraId }.getOrNull()
+                                ?.let { rejectedUltraHdrCameras.add(it) }
+                        }
+                        cameraRebindPending = true
+                    }
                     releaseCaptureAndApplyPendingRebind()
                     setNightCaptureActive(false)
                     pendingPhotoCount = (pendingPhotoCount - 1).coerceAtLeast(0)
                     refreshShutterAvailability()
-                    message("Capture failed: ${error.message ?: "camera error"}")
+                    message(if (hdrAtCapture) "Ultra HDR capture failed; switched to standard JPEG. Try again."
+                        else "Capture failed: ${error.message ?: "camera error"}")
                     updateStatus()
                 }
             }
@@ -2779,7 +2879,12 @@ class MainActivity : ComponentActivity() {
                     android.util.Log.d("UltraToneTiming", "capture delivery ${SystemClock.elapsedRealtime() - captureRequestedAt} ms")
                     var nextFrame: NightBurstMerger.Frame? = null
                     try {
-                        check(image.format == android.graphics.ImageFormat.JPEG) { "Night capture returned an unsupported image format" }
+                        // Defensive against a format change requested while a shutter
+                        // callback is in flight; stack always uses the SDR base.
+                        check(image.format == android.graphics.ImageFormat.JPEG ||
+                            (android.os.Build.VERSION.SDK_INT >= 34 && image.format == android.graphics.ImageFormat.JPEG_R)) {
+                            "Night capture returned an unsupported image format"
+                        }
                         val buffer = image.planes.firstOrNull()?.buffer?.duplicate()
                             ?: error("Night capture returned no image data")
                         PhotoQueueBudget.observe(buffer.remaining(), image.width, image.height)
@@ -2861,6 +2966,14 @@ class MainActivity : ComponentActivity() {
             } else effectsAtCapture
             val styled = timed("grade") { ReferenceRenderer.render(imageForStyle, strengthAtCapture, modeAtCapture, zoom, finishAtCapture, renderEffects) }
             style = styled
+            // Retain genuine camera luminance headroom only for a single ordinary
+            // capture with matching geometry. Never attach a stale map after stacking,
+            // long exposure or synthetic Bokeh. The grade itself remains unchanged.
+            if (UltraHdrOutput.eligible(modeAtCapture, macro = false, stack = false) &&
+                stackGuide == null && imageForStyle === upright &&
+                UltraHdrOutput.hasGainmap(upright)) {
+                timed("HDR gain map") { UltraHdrOutput.retainCameraHeadroom(upright,styled) }
+            }
             // Neither Bokeh nor JPEG saving needs the original or enhanced bitmap now.
             enhanced?.takeIf { !it.isRecycled }?.recycle()
             upright.recycle()
@@ -2920,20 +3033,31 @@ class MainActivity : ComponentActivity() {
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: error("Could not create photo in gallery")
         try {
-            timed("JPEG encode and write") {
-                contentResolver.openOutputStream(uri).use { stream ->
-                    // One final encode, directly to MediaStore; no intermediate JPEG
-                    // or full-frame encoded byte array after the colour render.
-                    if (stream == null || !bitmap.compress(Bitmap.CompressFormat.JPEG,
-                            StillPhotoQuality.OUTPUT_JPEG_QUALITY, stream)) error("Photo encoding failed")
+            val hdrSaved=if (UltraHdrOutput.hasGainmap(bitmap)) {
+                try {
+                    timed("Ultra HDR encode and write") { saveUltraHdr(bitmap,exif,uri) }
+                    true
+                } catch (e: Exception) {
+                    // If encoding/metadata/validation fails, retain a valid photo.
+                    android.util.Log.w("UltraToneQuality","HDR save failed; writing SDR instead",e)
+                    UltraHdrOutput.removeGainmap(bitmap)
+                    false
                 }
-            }
-            if (exif.isNotEmpty()) {
-                contentResolver.openFileDescriptor(uri, "rw").use { descriptor ->
-                    val output = ExifInterface(requireNotNull(descriptor).fileDescriptor)
-                    for ((tag, value) in exif) output.setAttribute(tag, value)
-                    output.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-                    output.saveAttributes()
+            } else false
+            if (!hdrSaved) {
+                timed("JPEG encode and write") {
+                    contentResolver.openOutputStream(uri,"wt").use { stream ->
+                        if (stream == null || !bitmap.compress(Bitmap.CompressFormat.JPEG,
+                                StillPhotoQuality.OUTPUT_JPEG_QUALITY, stream)) error("Photo encoding failed")
+                    }
+                }
+                if (exif.isNotEmpty()) {
+                    contentResolver.openFileDescriptor(uri, "rw").use { descriptor ->
+                        val output = ExifInterface(requireNotNull(descriptor).fileDescriptor)
+                        for ((tag, value) in exif) output.setAttribute(tag, value)
+                        output.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                        output.saveAttributes()
+                    }
                 }
             }
             if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -2947,6 +3071,50 @@ class MainActivity : ComponentActivity() {
         android.util.Log.d("UltraToneQuality",
             "saved=${bitmap.width}x${bitmap.height} jpegQuality=${StillPhotoQuality.OUTPUT_JPEG_QUALITY}")
         return uri
+    }
+
+    /** Encode once, insert EXIF without invalidating the auxiliary JPEG index,
+     * and validate the gainmap before publishing the gallery entry. */
+    private fun saveUltraHdr(bitmap: Bitmap, exif: Map<String,String>, uri: Uri) {
+        val encoded=java.io.File.createTempFile("ultratone-hdr-", ".jpg",cacheDir)
+        var exifCarrier: java.io.File?=null
+        try {
+            encoded.outputStream().buffered().use {
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG,StillPhotoQuality.OUTPUT_JPEG_QUALITY,it))
+            }
+            contentResolver.openOutputStream(uri,"wt").use { stream ->
+                requireNotNull(stream)
+                if (exif.isEmpty()) encoded.inputStream().use { it.copyTo(stream) }
+                else {
+                    // AndroidX ExifInterface rewrites JPEG APP segments and may
+                    // invalidate MPF offsets in JPEG/R. Generate only EXIF on a
+                    // tiny carrier, then insert it while updating the MPF index.
+                    val carrier=java.io.File.createTempFile("ultratone-exif-", ".jpg",cacheDir)
+                    exifCarrier=carrier
+                    val tiny=Bitmap.createBitmap(1,1,Bitmap.Config.ARGB_8888)
+                    try { carrier.outputStream().use { check(tiny.compress(Bitmap.CompressFormat.JPEG,80,it)) } }
+                    finally { tiny.recycle() }
+                    val metadata=ExifInterface(carrier.absolutePath)
+                    for ((tag,value) in exif) metadata.setAttribute(tag,value)
+                    metadata.setAttribute(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL.toString())
+                    metadata.setAttribute(ExifInterface.TAG_IMAGE_WIDTH,bitmap.width.toString())
+                    metadata.setAttribute(ExifInterface.TAG_IMAGE_LENGTH,bitmap.height.toString())
+                    metadata.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION,bitmap.width.toString())
+                    metadata.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION,bitmap.height.toString())
+                    metadata.saveAttributes()
+                    HdrJpegMetadata.copyWithExif(encoded,HdrJpegMetadata.exifSegment(carrier),stream)
+                }
+            }
+            fun verifyGainmap(sample: Int): Boolean {
+                val verify=contentResolver.openInputStream(uri).use {
+                    BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply { inSampleSize=sample })
+                } ?: return false
+                return try { UltraHdrOutput.hasGainmap(verify) } finally { verify.recycle() }
+            }
+            // Some Android decoders omit auxiliary data on downsampled decode.
+            check(verifyGainmap(4) || verifyGainmap(1)) { "Saved JPEG has no readable HDR gainmap" }
+            android.util.Log.d("UltraToneQuality","Verified Ultra HDR JPEG")
+        } finally { encoded.delete(); exifCarrier?.delete() }
     }
 
     private fun updateThumbnail(bitmap: Bitmap) {
@@ -3019,6 +3187,7 @@ class MainActivity : ComponentActivity() {
                     strengthRow.visibility = View.VISIBLE
                     exposureRow.visibility = View.GONE
                     detailMergeButton.visibility = View.GONE
+                    if (::photoQualityRow.isInitialized) photoQualityRow.visibility = View.GONE
                     nightEnhancementButton.visibility = View.GONE
                     creativeEffectsRow.visibility = View.GONE
                     infinityFocusButton.visibility = View.GONE

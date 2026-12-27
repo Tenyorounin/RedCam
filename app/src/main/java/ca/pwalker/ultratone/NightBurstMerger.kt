@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
  * A conservative, two-frame fallback for phones without a CameraX Night extension.
@@ -13,7 +15,6 @@ import kotlin.math.max
  */
 internal object NightBurstMerger {
     private const val ALIGNMENT_SCALE = 16
-    private const val DETAIL_ALIGNMENT_SCALE = 8
     private const val MAX_LUMA_DELTA = 24
     private const val MAX_RGB_DELTA = 72
 
@@ -58,6 +59,10 @@ internal object NightBurstMerger {
             base.getPixels(reference, 0, width, 0, 0, width, height)
 
             val second = decodeUpright(frames[1], mutable = false)
+            if (detailAlignment && (second.width!=width || second.height!=height)) {
+                second.recycle()
+                return base
+            }
             val alignedFrame = if (second.width != width || second.height != height) {
                 Bitmap.createScaledBitmap(second, width, height, true).also {
                     if (it !== second) second.recycle()
@@ -65,8 +70,14 @@ internal object NightBurstMerger {
             } else second
             aligned = alignedFrame
 
-            val (dx, dy) = estimateShift(reference, alignedFrame, width, height,
-                if (detailAlignment) DETAIL_ALIGNMENT_SCALE else ALIGNMENT_SCALE)
+            if (detailAlignment) {
+                val shift = estimateDetailShift(base, alignedFrame) ?: return base
+                android.util.Log.d("UltraToneQuality", "stack subpixel shift=${shift.x},${shift.y} cost=${shift.cost}")
+                fuseDetail(reference, alignedFrame, width, height, shift, guide, columns)
+                base.setPixels(reference, 0, width, 0, 0, width, height)
+                return base
+            }
+            val (dx, dy) = estimateShift(reference, alignedFrame, width, height, ALIGNMENT_SCALE)
             val secondRow = IntArray(width)
             for (y in 0 until height) {
                 val sourceY = y + dy
@@ -108,7 +119,7 @@ internal object NightBurstMerger {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size, bounds)
         var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / sample > 256) sample *= 2
+        while (max(bounds.outWidth, bounds.outHeight) / sample > 768) sample *= 2
         val decoded = BitmapFactory.decodeByteArray(
             frame.jpegBytes, 0, frame.jpegBytes.size,
             BitmapFactory.Options().apply {
@@ -160,12 +171,82 @@ internal object NightBurstMerger {
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inMutable = mutable
         }) ?: error("Could not decode night capture")
+        // The reference is about to be merged with another exposure; its original
+        // HDR gainmap would no longer correspond to the fused pixels.
+        UltraHdrOutput.removeGainmap(decoded)
         val rotation = ((frame.rotationDegrees % 360) + 360) % 360
         if (rotation == 0) return decoded
         return Bitmap.createBitmap(
             decoded, 0, 0, decoded.width, decoded.height,
             android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }, true
         ).also { if (it !== decoded) decoded.recycle() }
+    }
+
+    private fun grayRegion(b: Bitmap, x: Int, y: Int, w: Int, h: Int): DetailStackFusion.Gray {
+        val pixels=IntArray(w*h)
+        b.getPixels(pixels,0,w,x,y,w,h)
+        for (i in pixels.indices) pixels[i]=DetailStackFusion.luma(pixels[i])
+        return DetailStackFusion.Gray(w,h,pixels)
+    }
+
+    private fun estimateDetailShift(a: Bitmap,b: Bitmap): DetailStackFusion.Shift? {
+        val w=a.width; val h=a.height
+        val sw=(w/8).coerceAtLeast(1); val sh=(h/8).coerceAtLeast(1)
+        val sa=Bitmap.createScaledBitmap(a,sw,sh,true)
+        val sb=Bitmap.createScaledBitmap(b,sw,sh,true)
+        val coarse=try {
+            DetailStackFusion.match(grayRegion(sa,0,0,sw,sh),grayRegion(sb,0,0,sw,sh),6,2,false)
+        } finally {
+            if (sa!==a) sa.recycle()
+            if (sb!==b) sb.recycle()
+        } ?: return null
+        val dx=(coarse.x*w/sw).roundToInt()
+        val dy=(coarse.y*h/sh).roundToInt()
+        val patch=64
+        val corrections=mutableListOf<DetailStackFusion.Shift>()
+        for (gy in 1..4) for (gx in 1..5) {
+            val x=gx*w/6-patch/2
+            val y=gy*h/5-patch/2
+            if (x<0 || y<0 || x+patch>w || y+patch>h ||
+                x+dx<0 || y+dy<0 || x+dx+patch>w || y+dy+patch>h) continue
+            val match=DetailStackFusion.match(grayRegion(a,x,y,patch,patch),
+                grayRegion(b,x+dx,y+dy,patch,patch),6,2,true)
+            if (match!=null) corrections.add(match)
+        }
+        val agreed=DetailStackFusion.consensus(corrections) ?: return null
+        return DetailStackFusion.Shift(dx+agreed.x,dy+agreed.y,agreed.cost)
+    }
+
+    private fun fuseDetail(reference: IntArray, second: Bitmap, width: Int, height: Int,
+                           shift: DetailStackFusion.Shift, guide: PortraitBlur.StackGuide?,
+                           columns: IntArray?) {
+        val map=guide?.depth
+        val dy=floor(shift.y).toInt()
+        val fracY=shift.y-dy
+        val rawTop=IntArray(width); val rawBottom=IntArray(width)
+        var row=IntArray(width); var next=IntArray(width)
+        fun sample(y: Int, output: IntArray) {
+            val sy=y+dy
+            if (sy<0 || sy+1>=height) { output.fill(0); return }
+            second.getPixels(rawTop,0,width,0,sy,width,1)
+            second.getPixels(rawBottom,0,width,0,sy+1,width,1)
+            DetailStackFusion.alignedRow(rawTop,rawBottom,output,shift.x,fracY)
+        }
+        sample(0,row)
+        for (y in 0 until height-1) {
+            sample(y+1,next)
+            val offset=y*width
+            val maskRow=if (map==null) 0 else y*map.height/height
+            for (x in 0 until width-1) {
+                if (row[x]==0 || row[x+1]==0 || next[x]==0) continue
+                val weight=if (guide!=null && columns!=null) guide.weights[maskRow*map!!.width+columns[x]].toInt() and 255 else 255
+                if (weight==0) continue
+                val index=offset+x
+                reference[index]=DetailStackFusion.fuse(reference[index],reference[index+1],
+                    reference[index+width],row[x],row[x+1],next[x],weight)
+            }
+            val previous=row; row=next; next=previous
+        }
     }
 
     private fun estimateShift(reference: IntArray, frame: Bitmap, width: Int, height: Int, scale: Int): Pair<Int, Int> {
@@ -184,7 +265,7 @@ internal object NightBurstMerger {
         val top = smallHeight / 8
         val bottom = smallHeight * 7 / 8
         val stride = 4
-        val searchRadius = if (scale == DETAIL_ALIGNMENT_SCALE) 4 else 3
+        val searchRadius = 3
         for (dy in -searchRadius..searchRadius) for (dx in -searchRadius..searchRadius) {
             var cost = 0.0
             var count = 0
