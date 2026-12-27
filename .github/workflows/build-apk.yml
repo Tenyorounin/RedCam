@@ -38,8 +38,11 @@ jobs:
           gradle-version: '8.9'
           cache-provider: basic
 
-      - name: Build UltraTone release APK
-        run: gradle --no-daemon :app:assembleRelease
+      - name: Test panorama crop
+        run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/panorama_crop_test.cpp -o /tmp/panorama-crop-test && /tmp/panorama-crop-test
+
+      - name: Verify colour rendering and build UltraTone release APK
+        run: gradle --no-daemon :app:testReleaseUnitTest :app:assembleRelease
 
       - name: Name UltraTone V1 release APK
         run: cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "app/build/outputs/apk/release/UltraTone-V1.1.0-build-${GITHUB_RUN_NUMBER}-arm64-v8a.apk"

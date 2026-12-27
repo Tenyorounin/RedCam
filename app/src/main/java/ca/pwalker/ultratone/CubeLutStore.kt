@@ -1,0 +1,72 @@
+package ca.pwalker.ultratone
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import java.util.UUID
+
+/** Copies imported LUTs into private app storage; no external-storage permission is needed. */
+internal class CubeLutStore(private val context: Context) {
+    data class Entry(val id: String, val name: String)
+    private val directory = File(context.filesDir, "colour-luts").apply { mkdirs() }
+
+    fun entries(): List<Entry> = directory.listFiles().orEmpty()
+        .filter { it.isFile && it.extension == "cube" && validId(it.nameWithoutExtension) }
+        .map { file ->
+            Entry(file.nameWithoutExtension, nameFile(file.nameWithoutExtension).takeIf { it.isFile }
+                ?.let { runCatching { it.readText().trim().take(100) }.getOrNull() }
+                ?.ifBlank { "Imported LUT" } ?: "Imported LUT")
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { entry: Entry -> entry.name })
+
+    fun load(id: String): CubeLut = cubeFile(id).bufferedReader().use { CubeLut.parse(it) }
+
+    fun importLut(uri: Uri): Pair<Entry, CubeLut> {
+        val id = UUID.randomUUID().toString()
+        val temporary = File(directory, "$id.tmp")
+        val final = cubeFile(id)
+        try {
+            val displayName = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null }
+            }.getOrNull()
+            val stream = context.contentResolver.openInputStream(uri) ?: error("Could not open LUT")
+            stream.use { input ->
+                temporary.outputStream().buffered().use { out ->
+                    val buffer = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        require(total <= CubeLut.MAX_FILE_BYTES) { "LUT file is larger than 32 MiB" }
+                        out.write(buffer, 0, count)
+                    }
+                }
+            }
+            val lut = temporary.bufferedReader().use { CubeLut.parse(it) }
+            val name = (lut.title ?: displayName?.substringBeforeLast('.') ?: "Imported LUT").trim().take(100)
+                .ifBlank { "Imported LUT" }
+            check(temporary.renameTo(final)) { "Could not save imported LUT" }
+            try { rename(id, name) } catch (e: Exception) { final.delete(); throw e }
+            return Entry(id, name) to lut
+        } finally { temporary.delete() }
+    }
+
+    fun rename(id: String, name: String) {
+        require(cubeFile(id).isFile) { "LUT no longer exists" }
+        val clean = name.trim().replace(Regex("[\\r\\n\\t]"), " ").take(100)
+        require(clean.isNotBlank()) { "Enter a LUT name" }
+        nameFile(id).writeText(clean)
+    }
+
+    fun remove(id: String) {
+        val file = cubeFile(id)
+        check(!file.exists() || file.delete()) { "Could not remove LUT" }
+        nameFile(id).delete()
+    }
+
+    private fun validId(id: String) = runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)
+    private fun cubeFile(id: String): File { require(validId(id)); return File(directory, "$id.cube") }
+    private fun nameFile(id: String): File { require(validId(id)); return File(directory, "$id.name") }
+}

@@ -33,6 +33,9 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.PopupWindow
+import android.widget.ScrollView
+import android.widget.EditText
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -182,6 +185,25 @@ class MainActivity : ComponentActivity() {
     private val thumbnailExecutor = Executors.newSingleThreadExecutor()
     private var thumbnailGeneration = 0
     private lateinit var infinityFocusButton: TextView
+    private lateinit var lutButton: TextView
+    private var lutPopup: PopupWindow? = null
+    private var lutList: LinearLayout? = null
+    private var lutScroll: ScrollView? = null
+    private var lutIntensityLabel: TextView? = null
+    private var lutIntensityBar: SeekBar? = null
+    private val lutStore by lazy { CubeLutStore(applicationContext) }
+    private val lutExecutor = Executors.newSingleThreadExecutor()
+    private var lutEntries: List<CubeLutStore.Entry> = emptyList()
+    private var lutRequestGeneration = 0
+    private var activeLutId: String? = null
+    private var activeLutName: String? = null
+    @Volatile private var activeLut: CubeLut? = null
+    @Volatile private var lutIntensity = 1f
+    private lateinit var shadowRecoveryRow: LinearLayout
+    private lateinit var shadowRecoveryButton: TextView
+    private lateinit var shadowRecoveryBar: SeekBar
+    @Volatile private var shadowRecoveryEnabled = false
+    @Volatile private var shadowRecoveryStrength = 0.5f
     private lateinit var shutterButton: ImageButton
     private lateinit var thumbnailButton: ImageButton
     private lateinit var zoomRow: LensZoomControl
@@ -253,6 +275,10 @@ class MainActivity : ComponentActivity() {
         if (uri != null) loadUri(uri)
     }
 
+    private val chooseLut = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importLut(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(android.R.style.Theme_Material_NoActionBar)
         super.onCreate(savedInstanceState)
@@ -266,7 +292,11 @@ class MainActivity : ComponentActivity() {
         sculptEnabled = getPreferences(MODE_PRIVATE).getBoolean("effect_sculpt", false)
         glowEnabled = getPreferences(MODE_PRIVATE).getBoolean("effect_glow", false)
         vignetteEnabled = getPreferences(MODE_PRIVATE).getBoolean("effect_vignette", false)
+        shadowRecoveryEnabled = getPreferences(MODE_PRIVATE).getBoolean("shadow_recovery_enabled", false)
+        shadowRecoveryStrength = getPreferences(MODE_PRIVATE).getInt("shadow_recovery_strength", 50).coerceIn(0, 100) / 100f
+        lutIntensity = getPreferences(MODE_PRIVATE).getInt("lut_intensity", 100).coerceIn(0, 100) / 100f
         buildScreen()
+        restoreLutLibrary()
         onBackPressedDispatcher.addCallback(this,sphereBackCallback)
         val stitch=SphereProcessingJob.current
         if(stitch!=null){
@@ -283,6 +313,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        lutPopup?.dismiss()
         if (::controlOverlay.isInitialized) {
             clearFocusIndicator()
             applyCameraControlLayout(newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
@@ -345,6 +376,9 @@ class MainActivity : ComponentActivity() {
             alpha = 0.5f
         }
         topBar.addView(infinityFocusButton, LinearLayout.LayoutParams(dp(44), dp(36)).apply { marginStart = dp(6) })
+        lutButton = pill("LUT") { if (lutPopup?.isShowing == true) lutPopup?.dismiss() else showLutPopup() }
+        topBar.addView(lutButton, LinearLayout.LayoutParams(dp(50), dp(36)).apply { marginStart = dp(6) })
+        updateLutButton()
         status = TextView(this).apply {
             textSize = 14f
             gravity = Gravity.CENTER
@@ -495,6 +529,37 @@ class MainActivity : ComponentActivity() {
         }
         updateCreativeEffectButtons()
 
+        shadowRecoveryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        shadowRecoveryButton = pill("Shadow recovery") { toggleShadowRecovery() }.apply {
+            textSize = 11f
+            maxLines = 2
+        }
+        shadowRecoveryRow.addView(shadowRecoveryButton, LinearLayout.LayoutParams(dp(116), dp(32)))
+        shadowRecoveryBar = SeekBar(this).apply {
+            max = 100
+            progress = (shadowRecoveryStrength * 100f).toInt()
+            contentDescription = "Shadow recovery strength"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    shadowRecoveryStrength = progress / 100f
+                    updateShadowRecoveryControls()
+                    updateLiveLook()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    getPreferences(MODE_PRIVATE).edit().putInt("shadow_recovery_strength", (shadowRecoveryStrength * 100f + 0.5f).toInt()).apply()
+                    sourceBitmap?.let { renderImported(it) }
+                }
+            })
+        }
+        shadowRecoveryRow.addView(shadowRecoveryBar, LinearLayout.LayoutParams(0, dp(32), 1f))
+        updateShadowRecoveryControls()
+
         captureControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -586,6 +651,9 @@ class MainActivity : ComponentActivity() {
         moreMenuPanel.addView(creativeEffectsRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(32)
         ).apply { topMargin = dp(2); bottomMargin = dp(2) })
+        moreMenuPanel.addView(shadowRecoveryRow, LinearLayout.LayoutParams(-1, dp(36)).apply {
+            topMargin = dp(2); bottomMargin = dp(2)
+        })
         helpButtons = LinearLayout(this).apply {
             addView(pill("User guide") { showUserGuide() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f).apply { marginEnd = dp(6) })
             addView(pill("Quick tutorial") { startTutorial() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f))
@@ -1482,6 +1550,7 @@ class MainActivity : ComponentActivity() {
         if(restore!=null)previousSphereMode=restore.returnMode
         else if(!isSweepMode())previousSphereMode=activeMode
         activeMode=mode
+        lutPopup?.dismiss()
         moreMenuExpanded=false
         sphereBackCallback.isEnabled=true
         clearFocusIndicator()
@@ -1583,6 +1652,7 @@ class MainActivity : ComponentActivity() {
         if(!::sphereSession.isInitialized||!::sphereControls.isInitialized||!::shutterButton.isInitialized)return
         val sphere=isSweepMode()
         sphereControls.visibility=if(sphere)View.VISIBLE else View.GONE
+        if(::lutButton.isInitialized)lutButton.visibility=if(sphere)View.INVISIBLE else View.VISIBLE
         if(sphere){
             zoomRow.visibility=View.GONE
             shutterButton.visibility=if(activeMode==ReferenceRenderer.Mode.LANDSCAPE && !sphereSession.isProcessing)View.VISIBLE else View.INVISIBLE
@@ -1639,7 +1709,19 @@ class MainActivity : ComponentActivity() {
 
     private fun updateLiveLook() {
         if(isSweepMode())return
-        liveCameraEffect?.setLook(activeMode, activeFinish, styleStrength, currentZoomRatio, nightEnhancementEnabled, infinityFocusEnabled, currentEffects(), bokehLevel == PortraitBlur.RINGS)
+        try {
+            liveCameraEffect?.setLook(activeMode, activeFinish, styleStrength, currentZoomRatio, nightEnhancementEnabled, infinityFocusEnabled, currentEffects(), bokehLevel == PortraitBlur.RINGS)
+        } catch (e: Exception) {
+            // A device that cannot bind the FP16 LUT atlas retains the exact CPU
+            // preview/capture path rather than silently displaying a different look.
+            android.util.Log.w("UltraTone", "GPU preview unavailable; using CPU preview", e)
+            liveCameraEffect?.close()
+            liveCameraEffect = null
+            if (::status.isInitialized) message("GPU preview unavailable; using CPU preview")
+            if (cameraProvider != null) previewView.post {
+                if (!isDestroyed && previewView.visibility == View.VISIBLE) requestCameraRebind()
+            }
+        }
     }
 
     private fun updateFinishButtons() {
@@ -1831,7 +1913,245 @@ class MainActivity : ComponentActivity() {
         else -> "Vignette"
     }
 
-    private fun currentEffects() = ReferenceRenderer.Effects(glowEnabled, vignetteEnabled, sculptEnabled)
+    private fun currentEffects() = ReferenceRenderer.Effects(
+        glow = glowEnabled, vignette = vignetteEnabled, sculpt = sculptEnabled,
+        lut = activeLut, lutStrength = lutIntensity,
+        shadowRecovery = if (shadowRecoveryEnabled) shadowRecoveryStrength else 0f
+    )
+
+    private fun toggleShadowRecovery() {
+        shadowRecoveryEnabled = !shadowRecoveryEnabled
+        getPreferences(MODE_PRIVATE).edit().putBoolean("shadow_recovery_enabled", shadowRecoveryEnabled).apply()
+        updateShadowRecoveryControls()
+        updateLiveLook()
+        sourceBitmap?.let { renderImported(it) }
+    }
+
+    private fun updateShadowRecoveryControls() {
+        if (!::shadowRecoveryButton.isInitialized || !::shadowRecoveryBar.isInitialized) return
+        val percent = (shadowRecoveryStrength * 100f + 0.5f).toInt()
+        shadowRecoveryButton.text = if (shadowRecoveryEnabled) "Shadow recovery\n$percent%" else "Shadow recovery\nOff"
+        shadowRecoveryButton.setTextColor(if (shadowRecoveryEnabled) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
+        shadowRecoveryButton.setTypeface(null, if (shadowRecoveryEnabled) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        shadowRecoveryButton.contentDescription = "Shadow recovery " + (if (shadowRecoveryEnabled) "$percent percent" else "off")
+        shadowRecoveryBar.isEnabled = shadowRecoveryEnabled
+        shadowRecoveryBar.alpha = if (shadowRecoveryEnabled) 1f else 0.45f
+    }
+
+    private fun restoreLutLibrary() {
+        val savedId = getPreferences(MODE_PRIVATE).getString("active_lut", null)
+        val generation = ++lutRequestGeneration
+        lutExecutor.execute {
+            val entries = runCatching { lutStore.entries() }.getOrDefault(emptyList())
+            val selected = entries.firstOrNull { it.id == savedId }
+            val lut = selected?.let { runCatching { lutStore.load(it.id) }.getOrNull() }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                lutEntries = entries
+                if (generation == lutRequestGeneration) {
+                    if (selected != null && lut != null) setLutSelection(selected, lut)
+                    else if (savedId != null) setLutSelection(null, null)
+                }
+                refreshLutPopup()
+            }
+        }
+    }
+
+    private fun setLutSelection(entry: CubeLutStore.Entry?, lut: CubeLut?) {
+        activeLutId = entry?.id
+        activeLutName = entry?.name
+        activeLut = lut
+        getPreferences(MODE_PRIVATE).edit().putString("active_lut", activeLutId).apply()
+        updateLutButton()
+        refreshLutPopup()
+        updateLiveLook()
+        sourceBitmap?.let { renderImported(it) }
+    }
+
+    private fun selectLut(entry: CubeLutStore.Entry?) {
+        val generation = ++lutRequestGeneration
+        if (entry == null) {
+            setLutSelection(null, null)
+            return
+        }
+        if (entry.id == activeLutId && activeLut != null) return
+        lutExecutor.execute {
+            val result = runCatching { lutStore.load(entry.id) }
+            runOnUiThread {
+                if (isDestroyed || generation != lutRequestGeneration) return@runOnUiThread
+                result.onSuccess { lut ->
+                    val currentEntry = lutEntries.firstOrNull { it.id == entry.id }
+                    if (currentEntry != null) setLutSelection(currentEntry, lut)
+                }.onFailure {
+                    message("Could not load LUT: ${it.localizedMessage ?: "invalid file"}")
+                }
+            }
+        }
+    }
+
+    private fun importLut(uri: Uri) {
+        val generation = ++lutRequestGeneration
+        message("Importing LUT…")
+        lutExecutor.execute {
+            val result = runCatching { lutStore.importLut(uri) }
+            val entries = runCatching { lutStore.entries() }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                lutEntries = entries
+                if (generation == lutRequestGeneration) {
+                    result.onSuccess { (entry, lut) ->
+                        setLutSelection(entry, lut)
+                        message("LUT imported")
+                        if (!isFinishing && !isSweepMode() && lutButton.windowToken != null) showLutPopup()
+                    }.onFailure { message("Could not import LUT: ${it.localizedMessage ?: "invalid cube"}") }
+                }
+                refreshLutPopup()
+            }
+        }
+    }
+
+    private fun updateLutButton() {
+        if (!::lutButton.isInitialized) return
+        val active = activeLut != null && lutIntensity > 0f
+        lutButton.setTextColor(if (active) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
+        lutButton.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        lutButton.contentDescription = if (activeLutName == null) "External colour LUT, off" else
+            "External colour LUT, ${activeLutName}, ${(lutIntensity * 100f + 0.5f).toInt()} percent"
+    }
+
+    private fun showLutPopup() {
+        lutPopup?.dismiss()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = rounded(0xf2111216.toInt(), 18)
+            isClickable = true
+        }
+        val scroll = ScrollView(this).apply { isFillViewport = false; isVerticalScrollBarEnabled = true }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list, FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, dp(76)))
+        lutList = list
+        lutScroll = scroll
+        panel.addView(pill("+ Import LUT") {
+            lutPopup?.dismiss()
+            chooseLut.launch(arrayOf("*/*"))
+        }.apply { contentDescription = "Import a display referred 3D cube LUT"; textSize = 13f },
+            LinearLayout.LayoutParams(-1, dp(38)).apply { topMargin = dp(5) })
+        val label = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xffd4d4d8.toInt())
+            setPadding(dp(5), dp(5), dp(5), 0)
+        }
+        panel.addView(label, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+        lutIntensityLabel = label
+        val bar = SeekBar(this).apply {
+            max = 100
+            progress = (lutIntensity * 100f + 0.5f).toInt()
+            contentDescription = "External LUT intensity"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    lutIntensity = progress / 100f
+                    updateLutButton()
+                    updateLutIntensityControls()
+                    updateLiveLook()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    getPreferences(MODE_PRIVATE).edit().putInt("lut_intensity", (lutIntensity * 100f + 0.5f).toInt()).apply()
+                    sourceBitmap?.let { renderImported(it) }
+                }
+            })
+        }
+        lutIntensityBar = bar
+        panel.addView(bar, LinearLayout.LayoutParams(-1, dp(32)))
+        val popup = PopupWindow(panel, minOf(dp(266), resources.displayMetrics.widthPixels - dp(24)), ViewGroup.LayoutParams.WRAP_CONTENT, true).apply {
+            isOutsideTouchable = true
+            elevation = dp(8).toFloat()
+            setBackgroundDrawable(rounded(0xf2111216.toInt(), 18))
+            inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+        }
+        lutPopup = popup
+        popup.setOnDismissListener {
+            if (lutPopup === popup) {
+                lutPopup = null
+                lutList = null; lutScroll = null; lutIntensityLabel = null; lutIntensityBar = null
+            }
+        }
+        refreshLutPopup()
+        popup.showAsDropDown(lutButton, -dp(60), dp(5), Gravity.START)
+    }
+
+    private fun updateLutIntensityControls() {
+        lutIntensityLabel?.text = "LUT intensity  ${(lutIntensity * 100f + 0.5f).toInt()}%"
+        lutIntensityBar?.isEnabled = activeLut != null
+        lutIntensityBar?.alpha = if (activeLut != null) 1f else 0.45f
+    }
+
+    private fun refreshLutPopup() {
+        val list = lutList ?: return
+        list.removeAllViews()
+        fun addRow(label: String, selected: Boolean, action: () -> Unit, longAction: (() -> Unit)? = null) {
+            val item = pill(label, action).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(12), 0, dp(8), 0)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                textSize = 13f
+                setTextColor(if (selected) 0xffffd28c.toInt() else Color.WHITE)
+                setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                contentDescription = label + (if (selected) ", selected" else "")
+                if (longAction != null) setOnLongClickListener { longAction(); true }
+            }
+            list.addView(item, LinearLayout.LayoutParams(-1, dp(36)).apply { bottomMargin = dp(2) })
+        }
+        addRow("Off", activeLut == null, { selectLut(null) })
+        lutEntries.forEach { entry ->
+            addRow(entry.name, activeLutId == entry.id, { selectLut(entry) }, { showLutActions(entry) })
+        }
+        if (lutEntries.isEmpty()) list.addView(TextView(this).apply {
+            text = "No LUTs imported"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(0xffb1b3b8.toInt())
+        }, LinearLayout.LayoutParams(-1, dp(34)))
+        lutScroll?.let {
+            it.layoutParams = LinearLayout.LayoutParams(-1, minOf(dp(190), dp(38) * (1 + lutEntries.size) + if (lutEntries.isEmpty()) dp(34) else 0))
+        }
+        updateLutIntensityControls()
+        lutPopup?.let { if (it.isShowing) it.update() }
+    }
+
+    private fun showLutActions(entry: CubeLutStore.Entry) {
+        lutPopup?.dismiss()
+        android.app.AlertDialog.Builder(this).setTitle(entry.name).setItems(arrayOf("Rename", "Remove")) { _, which ->
+            if (which == 0) {
+                val input = EditText(this).apply { setText(entry.name); setSingleLine(true); selectAll() }
+                android.app.AlertDialog.Builder(this).setTitle("Rename LUT").setView(input)
+                    .setNegativeButton("Cancel", null).setPositiveButton("Save") { _, _ ->
+                        val name = input.text.toString().trim().take(100)
+                        if (name.isBlank()) { message("Enter a LUT name"); return@setPositiveButton }
+                        try {
+                            lutStore.rename(entry.id, name)
+                            lutEntries = lutStore.entries()
+                            if (activeLutId == entry.id) { activeLutName = name; updateLutButton() }
+                        } catch (e: Exception) { message("Could not rename LUT") }
+                    }.show()
+            } else {
+                android.app.AlertDialog.Builder(this).setTitle("Remove ${entry.name}?")
+                    .setMessage("This removes the imported copy only. Your original file is unchanged.")
+                    .setNegativeButton("Cancel", null).setPositiveButton("Remove") { _, _ ->
+                        try {
+                            ++lutRequestGeneration
+                            lutStore.remove(entry.id)
+                            lutEntries = lutStore.entries()
+                            if (activeLutId == entry.id) selectLut(null)
+                        } catch (e: Exception) { message("Could not remove LUT") }
+                    }.show()
+            }
+        }.show()
+    }
 
     private fun toggleCreativeEffect(effect: String) {
         when (effect) {
@@ -1969,6 +2289,7 @@ class MainActivity : ComponentActivity() {
         bokehButton.visibility = if (photoSettings) View.VISIBLE else View.GONE
         nightEnhancementButton.visibility = if (photoSettings && activeMode == ReferenceRenderer.Mode.NIGHT) View.VISIBLE else View.GONE
         creativeEffectsRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        if (::shadowRecoveryRow.isInitialized) shadowRecoveryRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
         if (::exposureRow.isInitialized){
             if(sphere)exposureRow.visibility=View.GONE
             else if(previewView.visibility==View.VISIBLE)updateExposureControl(show)
@@ -2534,7 +2855,11 @@ class MainActivity : ComponentActivity() {
                 NightEnhancement.apply(upright).also { enhanced = it }
             } else upright
             // Colour/B&W, Sculpt, Glow and Vignette share this single pixel pass.
-            val styled = timed("grade") { ReferenceRenderer.render(imageForStyle, strengthAtCapture, modeAtCapture, zoom, finishAtCapture, effectsAtCapture) }
+            val renderEffects = if (nightEnhanceAtCapture && modeAtCapture == ReferenceRenderer.Mode.NIGHT &&
+                effectsAtCapture.shadowRecovery > 0f) {
+                effectsAtCapture.copy(shadowRecovery = effectsAtCapture.shadowRecovery * 0.65f)
+            } else effectsAtCapture
+            val styled = timed("grade") { ReferenceRenderer.render(imageForStyle, strengthAtCapture, modeAtCapture, zoom, finishAtCapture, renderEffects) }
             style = styled
             // Neither Bokeh nor JPEG saving needs the original or enhanced bitmap now.
             enhanced?.takeIf { !it.isRecycled }?.recycle()
@@ -2701,9 +3026,12 @@ class MainActivity : ComponentActivity() {
     private fun renderImported(source: Bitmap) {
         val mode = activeMode
         val bokehLevelForRender = bokehLevel
+        val effects = currentEffects()
+        val renderStrength = styleStrength
+        val finish = activeFinish
         cameraExecutor.execute {
             try {
-                val styled = ReferenceRenderer.render(source, styleStrength, mode, finish = activeFinish, effects = currentEffects())
+                val styled = ReferenceRenderer.render(source, renderStrength, mode, finish = finish, effects = effects)
                 val focus = mapFocusToFrame(
                     focusX, focusY, processedPreviewView.width, processedPreviewView.height,
                     source.width, source.height, false
@@ -2863,6 +3191,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         if (longExposureHoldActive) finishLongExposureHold()
         if(::sphereSession.isInitialized)sphereSession.pause()
+        lutPopup?.dismiss()
         focusIndicatorHandler.removeCallbacks(queueRefresh)
         super.onPause()
     }
@@ -2875,6 +3204,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if(::sphereSession.isInitialized)sphereSession.destroy()
         focusIndicatorHandler.removeCallbacks(queueRefresh)
+        lutPopup?.dismiss()
+        lutExecutor.shutdownNow()
         helpTour?.dismiss()
         helpPrompt?.dismiss()
         guideDialog?.dismiss()

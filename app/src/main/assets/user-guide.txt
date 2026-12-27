@@ -17,6 +17,8 @@ Focus: tap the actual image, not its black borders, to focus on a subject. The f
 
 AF / ∞ / Macro: this button cycles through autofocus, infinity focus and Macro on supported rear cameras. AF suits everyday scenes. Infinity locks distant focus where supported and disables software Bokeh blur; try it for distant scenery. Macro requests an exposed physical camera with a reported close-focus capability and retains autofocus: useful for flowers, small objects and textures. Availability depends on the phone. If no suitable camera is exposed or binding fails, the app returns to AF with a message. Moving closer than the camera's minimum focus distance still causes blur. Macro is separate from Bokeh.
 
+LUT: tap the button immediately to the right of AF to open the scrollable colour LUT list. Choose Off to bypass external grading completely. Use + Import LUT to select a display-referred RGB .cube file (3D only, size 2 through 65); mathematically generated UltraTone style remains in use. LUT intensity is independent of UltraTone Style. Selecting a LUT does not rebind the camera or reset zoom or focus. Long-press an imported LUT to rename or remove the private copy. Imported LUTs are stored offline. LOG camera LUTs and combined 1D/3D shapers are not supported. In B&W, LUT changes affect tone but do not tint the image.
+
 Flash: cycle the available flash settings. Flash can help a nearby subject in darkness, but may reflect strongly from glass or shiny surfaces. Long Exposure keeps flash off. Availability varies with the selected camera and mode.
 
 Colour / B&W: choose the colour rendering or black-and-white finish for preview and saved photos. B&W can suit architecture, strong shadows and scenes where shape matters more than colour.
@@ -53,6 +55,8 @@ Bokeh strength: cycles Normal → Extra → Max → Rings. Normal gives a gentle
 
 Night enhance: an additional low-light processing option, shown in More while Night is selected. Try it in very dim scenes where visibility matters more than a restrained result. It may change fine texture and take longer to process. Compare it on and off for your scene.
 
+Shadow recovery: available in More, off by default. Enable it and adjust the slider to reveal existing dark detail while retaining natural blacks, highlight protection and texture. It applies a limited local illumination gain, not blur or sharpening, and reduces its strength when Night enhance is active. It cannot reconstruct clipped black pixels and some shadow noise may become more visible. Use a moderate setting for natural results.
+
 Glow: softens and spreads existing bright areas. Try backlit foliage, lamps or luminous evening scenes. Strong highlights can become hazier; it does not create a real light source.
 
 Vignette: darkens the outer image to draw attention inward. Useful for a central subject or a more concentrated composition; switch it off when edge detail matters.
@@ -82,7 +86,7 @@ Once the camera has delivered a photo, queued processing and saving continue whe
 
 The photo buffer adjusts to available system memory, the app's memory limit, photo resolution and estimated compressed-frame size. Photo Stack and software Night bursts need space for two frames. Day uses a smaller working-memory reserve than Bokeh, Photo Stack or Long Exposure. Buffer estimates use observed JPEG sizes, with separate allowances for Java arrays and native bitmaps. Space is reserved for processing, camera buffers and depth analysis. The buffer may hold more or fewer than five photos; additional captures temporarily become unavailable when the queue needs to drain. When no photos remain queued, the camera allows one photo even if the conservative buffer estimate finds no extra capacity. More queued photos do not make processing faster. Photos are processed one at a time to limit peak memory use.
 
-Processing order: merge captured frames and apply Night enhancement when selected, then Colour/B&W, Sculpt, Glow and Vignette in a shared rendering pass, and finally Bokeh/Rings. Bokeh depth analysis uses the original image or the stack's original depth guide, before creative effects can alter its lighting cues. B&W Glow remains neutral.
+Processing order: merge captured frames and apply Night enhancement when selected, then optional Shadow recovery, Colour/B&W, optional external LUT, Sculpt, Glow and Vignette in a shared rendering pass, and finally Bokeh/Rings. Bokeh depth analysis uses the original image or the stack's original depth guide, before creative effects can alter its lighting cues. B&W Glow remains neutral.
 
 SUPPORT ULTRATONE
 More → Support UltraTone opens an optional donation message. Select Open PayPal to choose your own amount through paypal.me/JenPidgeon. Payment takes place on PayPal, outside UltraTone. Donations are optional and do not unlock or restrict any camera features. Close the message or return from PayPal whenever you wish.

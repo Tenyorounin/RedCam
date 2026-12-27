@@ -31,3 +31,10 @@ Model attribution is listed in [MODEL_NOTICES.md](MODEL_NOTICES.md).
 - After Build 234, joint correction limits localized bending on vertical structures and checks beam alignment directly against both roof views. Turning off joint correction keeps the earlier stitching path.
 - Local AI pole-gap fill defaults on with joint correction. The native coverage mask limits generated pixels. Where a repeat passes independent checks, nearby texture guides the ground fill. The completion message reports the fill outcome. Diagnostics include both JPEGs when repair succeeds.
 - After Build 235, joint ground registration checks pole scale and alignment against lines continuing across the lower ring. It holds out whole lines, rejects excessive coverage loss and balances pole midtones on separate overlap samples. Coverage no longer adds a bonus to the geometry score. See `jointGroundCorrection.poleLineCheck` in `opencv-projection.json` for the fit, validation errors and coverage changes.
+
+
+## Colour engine updates
+
+- The original colour, B&W, Sculpt, Glow and Vignette equations are retained. Exact precomputed RGB normalization/luminance values, cached neighbour luminance and vignette coordinates, and two bounded row workers for large photographs reduce repeat work without extra full-image buffers. The frozen original renderer is checked against the updated kernel in JVM regression tests.
+- The LUT button beside AF imports local display-referred, 3D-only .cube tables (size 2–65, explicit domains supported). The external layer is off by default and has independent intensity. CPU uses floating-point tetrahedral interpolation; AGSL preview uses a raw FP16 slice atlas and the same tetrahedral interpolation. B&W remains neutral. Photo Sphere's independent stitcher is unchanged.
+- More → Shadow recovery is an optional fixed user-strength, locally range-weighted illumination lift that retains texture and protects true blacks/highlights. It does not denoise or recreate clipped data. Off leaves the original render unchanged.
