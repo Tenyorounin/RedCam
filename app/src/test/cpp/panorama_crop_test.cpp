@@ -81,4 +81,60 @@ int main(){
     assert(distant.support==2&&panorama_level::dot(distant.gravity,tilted)>.99999);
     assert(horizonLines({{tilted,0,.45},{tilted,0,.40}},{0,1,0}).support==0);
 
+    // Imported photos pitched up by 27 degrees, even though the camera
+    // moves sideways. The optical centres form a small circle. Its plane
+    // is NOT a safe horizon reference, especially for a short sweep.
+    auto pAxes=[](double yaw,double pitch,double roll){
+        using namespace panorama_level;
+        const Vec right{std::cos(yaw),0,-std::sin(yaw)};
+        const Vec forward{std::sin(yaw)*std::cos(pitch),-std::sin(pitch),std::cos(yaw)*std::cos(pitch)};
+        const auto down=cross(forward,right);
+        return PoseAxes{add(scale(right,std::cos(roll)),scale(down,std::sin(roll))),
+                        add(scale(down,std::cos(roll)),scale(right,-std::sin(roll))),forward};
+    };
+    auto rough=[](const std::vector<PoseAxes>& poses){
+        Vec d{0,0,0};for(auto p:poses)d=add(d,p.down);return unit(d);
+    };
+    for(int count:{2,3,5}){
+        std::vector<PoseAxes> views;
+        for(int i=0;i<count;++i)views.push_back(pAxes(-.6+1.2*i/(count-1),.47,0));
+        const auto approx=rough(views);
+        assert(panorama_level::dot(approx,{0,1,0})<.96);
+        const auto solved=sweepGravity(views,approx);
+        assert(solved.support>=2&&panorama_level::dot(solved.gravity,{0,1,0})>.99999);
+        std::reverse(views.begin(),views.end());
+        assert(panorama_level::dot(sweepGravity(views,rough(views)).gravity,{0,1,0})>.99999);
+    }
+    // The image-right planes still recover vertical when pitch changes,
+    // and the yaw-rotation axes recover it with constant nonzero roll.
+    std::vector<PoseAxes> changing,rolled;
+    for(int i=0;i<5;++i){
+        changing.push_back(pAxes(-.7+.35*i,.20+.12*i,0));
+        rolled.push_back(pAxes(-.7+.35*i,.44,.13));
+    }
+    assert(panorama_level::dot(sweepGravity(changing,rough(changing)).gravity,{0,1,0})>.99999);
+    assert(panorama_level::dot(sweepGravity(rolled,rough(rolled)).gravity,{0,1,0})>.99999);
+    // Near-identical views cannot determine a motion axis.
+    assert(sweepGravity({pAxes(0,.4,0),pAxes(.01,.4,0)},{0,1,0}).support==0);
+
+    // Multiple small skyline edges at separated headings reveal gravity
+    // despite a badly pitched nominal camera-up direction. Add long
+    // misleading diagonals from ONE frame and short noisy observations.
+    const Vec trueDown=unit({.12,.87,-.48});
+    Vec roughDown={0,1,0};
+    std::vector<Line> skyline;
+    for(int f=0;f<3;++f)for(int k=0;k<5;++k){
+        double heading=-1.05+f*.95+k*.035;
+        Vec ray{std::sin(heading),.15+.02*k,std::cos(heading)};
+        skyline.push_back({unit(cross(ray,trueDown)),f,.04+.007*k});
+    }
+    for(int k=0;k<14;++k)skyline.push_back({unit({1.,.23+.02*k,.35+.01*k}),0,.14});
+    const auto strong=sceneVerticals(skyline,roughDown);
+    assert(strong.level.support>=10&&strong.frames>=2);
+    assert(panorama_level::dot(strong.level.gravity,trueDown)>.9999);
+    std::reverse(skyline.begin(),skyline.end());
+    assert(panorama_level::dot(sceneVerticals(skyline,roughDown).level.gravity,trueDown)>.9999);
+    assert(sceneVerticals({{normal({1,0,0}),0,.3},{normal({1,0,0}),0,.3},
+        {normal({1,0,0}),1,.3},{normal({1,0,0}),1,.3}},roughDown).level.support==0);
+
 }

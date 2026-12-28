@@ -1003,38 +1003,62 @@ static panorama_level::Vec levelVec(const Vec3d& v){return {v[0],v[1],v[2]};}
 static Vec3d cvVec(const panorama_level::Vec& v){return Vec3d(v[0],v[1],v[2]);}
 
 static panorama_level::Estimate visualPanoramaGravity(const std::vector<CameraParams>& cameras,
-        const std::vector<Mat>& images,const std::vector<int>& included,bool& horizonEvidence){
+        const std::vector<Mat>& images,const std::vector<int>& included,
+        bool imported,bool verticalSweep,std::string& method,const StageReporter& report){
     using namespace panorama_level;
     panorama_level::Vec prior{0,0,0};
+    std::vector<PoseAxes> poses;
     for(const auto& c:cameras){
         Mat R;c.R.convertTo(R,CV_64F);
-        prior=add(prior,{R.at<double>(0,1),R.at<double>(1,1),R.at<double>(2,1)});
+        PoseAxes axes;
+        for(int j=0;j<3;++j){axes.right[j]=R.at<double>(j,0);axes.down[j]=R.at<double>(j,1);axes.forward[j]=R.at<double>(j,2);}
+        prior=add(prior,axes.down);poses.push_back(axes);
     }
     prior=unit(prior);if(!valid(prior))return {};
+    // A constant-pitch panorama is NOT a level great-circle sweep. Infer
+    // the axis of rotation from the camera attitudes, rather than the
+    // plane through their optical centres. Useful even over featureless water.
+    const auto motion=imported&&!verticalSweep?sweepGravity(poses,prior):panorama_level::Estimate{};
+    if(motion.support)prior=motion.gravity;
     std::vector<panorama_level::Line> vertical,horizontal;
     auto detector=cv::createLineSegmentDetector(cv::LSD_REFINE_STD);
     for(size_t i=0;i<cameras.size();++i){
         const Mat& image=images[included[i]];
         Mat gray;cvtColor(image,gray,COLOR_BGR2GRAY);
         std::vector<Vec4f> lines;detector->detect(gray,lines);
+        const double size=std::max(image.rows,image.cols);
+        if(imported){
+            // Small distant skyline edges can be broken into fragments.
+            // A bounded Hough pass connects coherent vertical building edges
+            // rather than discarding them on a 10%-of-image length cutoff.
+            Mat edges;cv::Canny(gray,edges,45,135);
+            std::vector<Vec4i> joined;
+            cv::HoughLinesP(edges,joined,1,CV_PI/180,25,std::max(18.,size*.025),std::max(5.,size*.012));
+            for(const auto& l:joined)lines.emplace_back(float(l[0]),float(l[1]),float(l[2]),float(l[3]));
+        }
         auto length=[](const Vec4f& l){return std::hypot(l[2]-l[0],l[3]-l[1]);};
         std::sort(lines.begin(),lines.end(),[&](const Vec4f& a,const Vec4f& b){return length(a)>length(b);});
         Mat R,K;cameras[i].R.convertTo(R,CV_64F);cameras[i].K().convertTo(K,CV_64F);
         Matx33d projection;Mat P=R*K.inv();
         for(int y=0;y<3;++y)for(int x=0;x<3;++x)projection(y,x)=P.at<double>(y,x);
-        const double size=std::max(image.rows,image.cols);
+        const int limit=imported?32:16;
         int nv=0,nh=0;
+        std::vector<panorama_level::Vec> acceptedNormals;
         for(const auto& l:lines){
-            const double len=length(l);if(len<size*.10||(nv>=16&&nh>=8))break;
+            const double len=length(l);
+            if(len<std::max(imported?18.:0.,size*(imported?.022:.10))||(nv>=limit&&nh>=8))break;
             const Vec3d a=projection*Vec3d(l[0],l[1],1),b=projection*Vec3d(l[2],l[3],1);
             auto normal=unit(levelVec(a.cross(b)));
             if(!valid(normal))continue;
             const double alignment=dot(normal,prior);
-            if(std::abs(alignment)<.258819045&&nv<16){
-                // Near-vertical image lines; line plane must contain gravity.
-                // Filter by actual direction as well, to exclude short oblique edges.
+            if(std::abs(alignment)<(imported?.819152044:.258819045)&&nv<limit){
                 const double dx=l[2]-l[0],dy=l[3]-l[1];
-                if(std::abs(dy)<.75*std::abs(dx))continue;
+                if(std::abs(dy)<(imported?.90:.75)*std::abs(dx))continue;
+                // Many repeated window edges in one photo should not outvote
+                // independent evidence elsewhere in the panorama.
+                if(imported&&std::any_of(acceptedNormals.begin(),acceptedNormals.end(),
+                    [&](const panorama_level::Vec& v){return std::abs(dot(normal,v))>.999902524;}))continue;
+                acceptedNormals.push_back(normal);
                 vertical.push_back({normal,int(i),len/size});++nv;
             }else if(std::abs(alignment)>.990268069&&len>size*.24&&nh<8){
                 if(alignment<0)normal=scale(normal,-1);
@@ -1042,19 +1066,39 @@ static panorama_level::Estimate visualPanoramaGravity(const std::vector<CameraPa
             }
         }
     }
-    horizonEvidence=false;
-    auto v=verticalLines(vertical,prior);
-    if(v.support)return v;
-    // Accept recurring distant horizon evidence only in the absence of
-    // sufficient architectural vertical evidence. Never infer it from a single line.
+    if(imported){
+        const auto v=sceneVerticals(vertical,prior);
+        report("OpenCV: imported panorama verticals="+std::to_string(vertical.size())+
+               " motionSupports="+std::to_string(motion.support)+
+               " sceneSupports="+std::to_string(v.level.support)+
+               " sceneViews="+std::to_string(v.frames)+
+               " sceneCoverage="+std::to_string(v.coverage)+
+               " sceneScore="+std::to_string(v.score)+
+               " priorScore="+std::to_string(v.priorScore));
+        // Scene structure is direct evidence of level. If it contradicts an
+        // exceptionally consistent motion axis, insist on stronger evidence
+        // before accepting a large change (e.g. diagonal bridge trusses).
+        if(v.level.support&&(!motion.support||dot(v.level.gravity,motion.gravity)>.99756405||
+             (v.coverage>=.34&&v.spread>=.08&&v.score>1.30*v.priorScore))){
+            method="robust multi-view vertical vanishing direction";
+            return v.level;
+        }
+        if(motion.support){method="corroborated camera rotation and right-axis leveling";return motion;}
+    }else{
+        auto v=verticalLines(vertical,prior);
+        if(v.support){method="corroborated scene verticals";return v;}
+    }
+    // A shore or roof is not necessarily the true horizon. Use only
+    // conservative recurring distant-line evidence where verticals and
+    // independently solved camera attitudes did not establish level.
     if(vertical.size()>=4)return {};
     auto h=horizonLines(horizontal,prior);
-    horizonEvidence=h.support>0;
+    if(h.support)method="corroborated distant horizon";
     return h;
 }
 
 static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3d& down,bool& applied,bool vertical,
-        const panorama_level::Estimate& gravity,Vec3d& chartGravity){
+        const panorama_level::Estimate& gravity,Vec3d& chartGravity,bool imported){
     // For a vertical sweep use camera-right as chart-down. The same
     // original-resolution chart renderer then sweeps horizontally in working
     // coordinates. A single counterclockwise raster rotation restores upright.
@@ -1070,7 +1114,9 @@ static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3
     const double n=cv::norm(down);
     if(!std::isfinite(n)||n<1e-6)return;
     down/=n;
-    if(cameras.size()>=3){
+    // Do not flatten a pitched imported horizontal camera-centre sweep;
+    // that is the source of curved horizons and leaning buildings.
+    if(cameras.size()>=3&&(!imported||vertical)){ 
         Mat values,vectors;
         if(cv::eigen(covariance,values,vectors)){
             cv::Vec3d normal(vectors.at<double>(2,0),vectors.at<double>(2,1),vectors.at<double>(2,2));
@@ -1906,13 +1952,12 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }
             if(level.support>0)orientationMethod="gravity-aligned camera world";
             else{
-                bool distantHorizon=false;
-                try{level=visualPanoramaGravity(cameras,images,included,distantHorizon);}
+                try{level=visualPanoramaGravity(cameras,images,included,importedPanorama,verticalPanorama,orientationMethod,reportStage);}
                 catch(const cv::Exception&){level={};}
-                if(level.support>0)orientationMethod=distantHorizon?"corroborated distant horizon":"corroborated scene verticals";
-                else orientationMethod=verticalPanorama?"vertical camera sweep and camera right axes":"horizontal camera sweep and camera down axes";
+                if(!level.support)orientationMethod=verticalPanorama?"vertical camera sweep and camera right axes":
+                    importedPanorama?"unconstrained average image upright (no reliable level evidence)":"horizontal camera sweep and camera down axes";
             }
-            orientHorizontalPanorama(cameras,down,oriented,verticalPanorama,level,chartGravity);
+            orientHorizontalPanorama(cameras,down,oriented,verticalPanorama,level,chartGravity,importedPanorama);
             if(!oriented)throw std::runtime_error("Could not establish panorama orientation");
             reportStage("OpenCV: panorama leveling: "+orientationMethod+" ("+std::to_string(level.support)+" supports)");
         }else orientSphere(cameras,included,targetIds,down,oriented);
