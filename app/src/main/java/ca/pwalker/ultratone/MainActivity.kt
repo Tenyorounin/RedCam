@@ -255,6 +255,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var landscapeActions: LinearLayout
     private lateinit var moreButton: TextView
     private var landscapeControlsActive: Boolean? = null
+    private val stitchLayoutGate=StitchLayoutGate()
     private data class LongExposureCaptureContext(
         val zoom: Float,
         val focusX: Float,
@@ -337,6 +338,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        restorePendingStitchIfNeeded()
+        val stitching=::sphereSession.isInitialized&&sphereSession.isProcessing
+        if(!stitchLayoutGate.onConfigurationChanged(stitching)){
+            // Only the lightweight processing view needs to resize. Never
+            // reparent the camera controls or disturb hidden camera surfaces
+            // while native stitching is using the full-resolution buffers.
+            android.util.Log.i("UltraToneSphere","Display rotated during stitch ${SphereProcessingJob.current?.id}; deferring camera layout")
+            sphereSession.refreshProcessingPresentation()
+            return
+        }
         lutPopup?.dismiss()
         if (::controlOverlay.isInitialized) {
             clearFocusIndicator()
@@ -1130,6 +1141,7 @@ class MainActivity : ComponentActivity() {
 
     @OptIn(ExperimentalZeroShutterLag::class, ExperimentalCamera2Interop::class)
     private fun bindCamera() {
+        if(::sphereSession.isInitialized&&sphereSession.isProcessing)return
         clearFocusIndicator()
         val provider = cameraProvider ?: return
         if(isSweepMode()){
@@ -1667,6 +1679,11 @@ class MainActivity : ComponentActivity() {
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         moreMenuExpanded=false
         activeMode=mode
+        val landscape=resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        if(stitchLayoutGate.needsLayoutAfterStitch(landscape,landscapeControlsActive)){
+            applyCameraControlLayout(landscape)
+            controlOverlay.requestLayout()
+        }
         previewView.visibility=View.VISIBLE
         zoomRow.visibility=View.VISIBLE
         infinityFocusButton.visibility=View.VISIBLE
@@ -1684,6 +1701,8 @@ class MainActivity : ComponentActivity() {
         // A recreated activity intentionally did not initialize CameraX
         // during the stitch. Open it only once processing has completed.
         if(cameraProvider==null)openOrdinaryCamera()
+        focusIndicatorHandler.removeCallbacks(queueRefresh)
+        focusIndicatorHandler.post(queueRefresh)
         if(uri!=null)refreshLatestThumbnail()
         setStatusMessage(message,5_000L)
         // The verified private recovery copy remains viewable if Android
@@ -1720,6 +1739,22 @@ class MainActivity : ComponentActivity() {
     private fun updateSphereControls(){
         if(!::sphereSession.isInitialized||!::sphereControls.isInitialized||!::shutterButton.isInitialized)return
         val sphere=isSweepMode()
+        if(sphereSession.isProcessing){
+            // Do not measure/rebuild a hidden camera screen or keep a preview
+            // surface alive during the memory-intensive offline stitch.
+            controlOverlay.visibility=View.GONE
+            previewView.visibility=View.GONE
+            sphereControls.visibility=View.GONE
+            moreMenuExpanded=false
+            if(::moreMenuPanel.isInitialized)moreMenuPanel.visibility=View.GONE
+            modeSelector.isEnabled=false
+            thumbnailButton.isEnabled=false
+            moreButton.isEnabled=false
+            shutterButton.isEnabled=false
+            focusIndicatorHandler.removeCallbacks(queueRefresh)
+            return
+        }
+        controlOverlay.visibility=View.VISIBLE
         sphereControls.visibility=if(sphere)View.VISIBLE else View.GONE
         if(::lutButton.isInitialized)lutButton.visibility=if(sphere)View.INVISIBLE else View.VISIBLE
         if(sphere){
@@ -3229,12 +3264,25 @@ class MainActivity : ComponentActivity() {
         thumbnailButton.setImageBitmap(thumb)
     }
 
+    private fun restorePendingStitchIfNeeded(){
+        if(!::sphereSession.isInitialized)return
+        val stitch=SphereProcessingJob.current?:return
+        if(!sphereSession.isProcessing&&!sphereSession.entered&&!isBusy&&!longExposureHoldActive)
+            enterSphereMode(stitch.mode,restore=stitch)
+    }
+
     override fun onResume() {
         super.onResume()
         focusIndicatorHandler.removeCallbacks(queueRefresh)
-        focusIndicatorHandler.post(queueRefresh)
+        // Recover the application-scoped job if an Activity was replaced
+        // (or an earlier UI callback failed before acknowledging it).
+        restorePendingStitchIfNeeded()
         if(::sphereSession.isInitialized)sphereSession.resume()
-        refreshLatestThumbnail()
+        if(!::sphereSession.isInitialized||!sphereSession.isProcessing){
+            focusIndicatorHandler.removeCallbacks(queueRefresh)
+            focusIndicatorHandler.post(queueRefresh)
+            refreshLatestThumbnail()
+        }
     }
 
     private fun refreshLatestThumbnail(){

@@ -87,8 +87,8 @@ internal class SphereCaptureSession(
     private var processing = false
         set(value) {
             field=value
-            if(::preview.isInitialized)preview.visibility=if(value)View.INVISIBLE else View.VISIBLE
-            if(::guide.isInitialized)guide.visibility=if(value)View.INVISIBLE else View.VISIBLE
+            if(::preview.isInitialized)preview.visibility=if(value)View.GONE else View.VISIBLE
+            if(::guide.isInitialized)guide.visibility=if(value)View.GONE else View.VISIBLE
             if(::assist.isInitialized)assist.visibility=View.GONE
             if(::status.isInitialized)status.visibility=if(value)View.GONE else View.VISIBLE
             if(::animation.isInitialized)animation.visibility=if(value)View.VISIBLE else View.GONE
@@ -108,16 +108,35 @@ internal class SphereCaptureSession(
     private var sensorHeightMm=0.0
     private var returnMode=ReferenceRenderer.Mode.DAY
     private val jobObserver: (SphereProcessingJob.Snapshot)->Unit = ::onJobUpdate
+    private fun observeProcessing(){
+        if(processing&&resumed&&!host.isDestroyed&&!host.isFinishing&&!host.isChangingConfigurations)
+            SphereProcessingJob.attach(jobObserver)
+    }
+
+    /** The animation fills the new display bounds without touching the camera,
+     * capture orientation, directory, or native processing job. */
+    fun refreshProcessingPresentation(){
+        if(!entered||!processing)return
+        container.visibility=View.VISIBLE
+        preview.visibility=View.GONE
+        guide.visibility=View.GONE
+        assist.visibility=View.GONE
+        status.visibility=View.GONE
+        animation.visibility=View.VISIBLE
+        animation.invalidate()
+        observeProcessing()
+    }
+
     private fun onJobUpdate(snapshot:SphereProcessingJob.Snapshot){
-        // It is possible for the old screen to receive a last UI callback
-        // just before destruction. Leave the result for the replacement screen.
-        if(!host.isDestroyed && !host.isFinishing && !host.isChangingConfigurations && entered && processing){
-            stage(snapshot.stage)
-            snapshot.result?.let{result->
-                SphereProcessingJob.detach(jobObserver)
-                SphereProcessingJob.consume(snapshot.id)
-                finishProcessing(result.message,result.uri)
-            }
+        // Completion must be delivered to a resumed screen, not one that is
+        // paused or being destroyed by rotation. The application mailbox
+        // replays the latest snapshot when the screen reattaches.
+        if(!resumed||host.isDestroyed||host.isFinishing||host.isChangingConfigurations||!entered||!processing)return
+        stage(snapshot.stage)
+        snapshot.result?.let{result->
+            finishProcessing(result.message,result.uri)
+            // Acknowledge only after successful UI delivery.
+            SphereProcessingJob.acknowledge(snapshot.id,jobObserver)
         }
     }
     fun reprocess(uri:android.net.Uri,previousMode:ReferenceRenderer.Mode){
@@ -127,7 +146,7 @@ internal class SphereCaptureSession(
         container.visibility=View.VISIBLE
         processing=true
         SphereProcessingJob.reprocess(host.applicationContext,uri,returnMode)
-        SphereProcessingJob.attach(jobObserver)
+        observeProcessing()
     }
     fun importPanorama(uris:List<android.net.Uri>,previousMode:ReferenceRenderer.Mode){
         check(!processing&&!busy&&(!entered||canImportPanorama))
@@ -137,7 +156,7 @@ internal class SphereCaptureSession(
         container.visibility=View.VISIBLE
         processing=true
         SphereProcessingJob.importPanorama(host.applicationContext,uris,returnMode)
-        SphereProcessingJob.attach(jobObserver)
+        observeProcessing()
     }
     fun restoreProcessing(snapshot:SphereProcessingJob.Snapshot){
         check(!entered && !processing)
@@ -146,7 +165,7 @@ internal class SphereCaptureSession(
         returnMode=snapshot.returnMode
         container.visibility=View.VISIBLE
         processing=true
-        SphereProcessingJob.attach(jobObserver)
+        observeProcessing()
     }
     private var lastAnalysis=0L
     private var sharpness=0.0
@@ -362,16 +381,19 @@ internal class SphereCaptureSession(
     }
     private fun finishProcessing(message:String,uri:android.net.Uri?){
         active=false;entered=false;unregisterSensors();clearCapture();ownsDirectory=false;provider=null
-        processing=false;container.visibility=View.GONE
+        container.visibility=View.GONE;processing=false
         controlsChanged();onFinished(message,uri)
     }
     fun resume(){
         resumed=true
-        if(entered&&!processing)registerSensors()
+        if(entered&&processing)refreshProcessingPresentation()
+        else if(entered)registerSensors()
         controlsChanged()
     }
     fun pause(){
-        resumed=false;unregisterSensors();stableSince=0L;previous=null
+        resumed=false
+        if(processing)SphereProcessingJob.detach(jobObserver)
+        unregisterSensors();stableSince=0L;previous=null
         if(horizontal&&!active)timestamp=0L
         controlsChanged()
     }
@@ -521,7 +543,7 @@ internal class SphereCaptureSession(
         processing=true
         ownsDirectory=false // the app-scoped job now owns the captured files
         SphereProcessingJob.capture(host.applicationContext,directory,horizontal,returnMode)
-        SphereProcessingJob.attach(jobObserver)
+        observeProcessing()
     }
 
 }

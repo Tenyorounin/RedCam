@@ -21,28 +21,34 @@ internal object SphereProcessingJob {
     )
     private val main=Handler(Looper.getMainLooper())
     private var sequence=0L
-    private var listener:((Snapshot)->Unit)?=null
-    var current:Snapshot?=null
-        private set
+    private val mailbox=StitchJobMailbox<Snapshot>({it.id},{it.result!=null})
+    val current:Snapshot? get()=mailbox.current
+
+    // The worker and its sticky snapshot outlive the screen. A rendering
+    // exception in an Activity callback must not interrupt the native job or
+    // erase an unacknowledged result.
+    private fun deliverUi(action:()->Unit){
+        try{action()}catch(e:RuntimeException){
+            android.util.Log.e("UltraToneSphere","Stitch UI callback failed; retaining job snapshot",e)
+        }
+    }
 
     fun attach(observer:(Snapshot)->Unit){
         check(Looper.myLooper()==Looper.getMainLooper())
-        listener=observer
         current?.let{
             android.util.Log.i("UltraToneSphere","Attached to stitch ${it.id}, completed=${it.result!=null}")
-            observer(it)
         }
+        deliverUi{mailbox.attach(observer)}
     }
     fun detach(observer:(Snapshot)->Unit){
         check(Looper.myLooper()==Looper.getMainLooper())
-        if(listener===observer){
-            listener=null
+        if(mailbox.detach(observer)){
             current?.let{android.util.Log.i("UltraToneSphere","Detached from stitch ${it.id}; worker continues")}
         }
     }
-    fun consume(id:Long){
+    fun acknowledge(id:Long,observer:(Snapshot)->Unit){
         check(Looper.myLooper()==Looper.getMainLooper())
-        if(current?.id==id && current?.result!=null)current=null
+        mailbox.acknowledge(id,observer)
     }
 
     fun capture(context:Context,work:File,panorama:Boolean,returnMode:ReferenceRenderer.Mode){
@@ -62,7 +68,7 @@ internal object SphereProcessingJob {
         check(Looper.myLooper()==Looper.getMainLooper())
         check(current==null){"A stitch is already active"}
         val id=++sequence
-        current=Snapshot(id,mode,returnMode,initialStage)
+        mailbox.begin(Snapshot(id,mode,returnMode,initialStage))
         android.util.Log.i("UltraToneSphere","Started stitch $id in $mode")
         val app=context.applicationContext
         // Acquire before queuing, while the camera Activity is visible. If Android
@@ -73,9 +79,8 @@ internal object SphereProcessingJob {
             main.post {
                 current?.takeIf{it.id==id}?.let{
                     val completed=it.copy(result=result)
-                    current=completed
                     android.util.Log.i("UltraToneSphere","Finished stitch $id: ${result.message}")
-                    listener?.invoke(completed)
+                    deliverUi{mailbox.publish(completed)}
                 }
             }
         }
@@ -86,8 +91,7 @@ internal object SphereProcessingJob {
                         main.post {
                             current?.takeIf{it.id==id && it.result==null}?.let{
                                 val updated=it.copy(stage=message)
-                                current=updated
-                                listener?.invoke(updated)
+                                deliverUi{mailbox.publish(updated)}
                             }
                         }
                     }
