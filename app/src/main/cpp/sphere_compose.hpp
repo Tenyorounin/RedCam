@@ -592,7 +592,7 @@ static void refineVisibleNarrowShape(Result& result,const std::function<void(con
     if(applied)report("REW: verified "+std::to_string(applied)+" final visible seam shape correction");
 }
 
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* originals=nullptr,bool horizontalCrop=false){
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* originals=nullptr,bool horizontalCrop=false,Vec3f chartGravity=Vec3f(0,0,0)){
     int height=width/2;const int n=static_cast<int>(frames.size());Result result;
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
     report("OpenCV: matching brightness and colour across overlapping original photographs");
@@ -603,6 +603,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     result.gains=exposure(baseline);
     if(joint)joint_ground::pole_lines::balance(frames,result.gains);
     result.local=alignLocal(baseline,report);
+    if(horizontalCrop)result.local.horizonGravity=chartGravity;
     // Strong, localized parallax between middle views can pull a straight
     // facade into an S. Protect the full height of the affected column.
     // On the upper ring avoid spreading cap-only offsets down into beams.

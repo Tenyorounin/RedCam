@@ -1,5 +1,6 @@
 #include "../../main/cpp/sphere_panorama_crop.hpp"
 #include "../../main/cpp/sphere_panorama_axis.hpp"
+#include "../../main/cpp/sphere_panorama_level.hpp"
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -50,4 +51,34 @@ int main(){
     assert(!panorama_axis::inferVertical(horizontal));
     assert(panorama_axis::inferVertical({vertical[0],vertical[4]}));
     assert(!panorama_axis::inferVertical({horizontal[1],horizontal[3]}));
+    // Gravity determines the horizon even when the whole sweep is tilted.
+    using namespace panorama_level;
+    const Vec gravity=unit({.15,.97,-.18});
+    auto estimate=consensus({gravity,unit({.16,.97,-.17}),unit({.14,.97,-.19}),{1,0,0}});
+    assert(estimate.support==3&&panorama_level::dot(estimate.gravity,gravity)>.9999);
+    assert(consensus({{1,0,0},{0,1,0},{0,0,1}}).support==0);
+    assert(consensus({{0,1,0},{0,0,0}}).support==0);
+    const auto horizontalDown=chartDown({0,1,0},estimate.gravity,false);
+    assert(panorama_level::dot(horizontalDown,gravity)>.9999);
+    const auto verticalDown=chartDown({1,.12,0},estimate.gravity,true);
+    assert(valid(verticalDown)&&std::abs(panorama_level::dot(verticalDown,estimate.gravity))<1e-10);
+    // The vertical chart equator contains gravity; after the exact 90-degree
+    // output rotation its two horizon crossings are horizontal rows.
+    assert(std::abs(panorama_level::dot(verticalDown,estimate.gravity))<1e-10);
+
+    // Lines from two independent images establish world vertical despite roll.
+    const Vec tilted=unit({.10,.99,.04});
+    const auto normal=[&](Vec along){return unit(cross(along,tilted));};
+    const std::vector<Line> structural={
+        {normal({1,0,0}),0,.4},{normal({.7,0,.7}),0,.4},
+        {normal({0,0,1}),1,.4},{normal({-.7,0,.7}),1,.4},
+        {{1,0,0},0,.11}};
+    const auto visual=verticalLines(structural,{0,1,0});
+    assert(visual.support>=4&&panorama_level::dot(visual.gravity,tilted)>.99999);
+    assert(verticalLines({structural[0],structural[1]},{0,1,0}).support==0);
+    assert(verticalLines({structural[0],structural[0],structural[0],structural[0]},{0,1,0}).support==0);
+    const auto distant=horizonLines({{tilted,0,.45},{tilted,1,.40}},{0,1,0});
+    assert(distant.support==2&&panorama_level::dot(distant.gravity,tilted)>.99999);
+    assert(horizonLines({{tilted,0,.45},{tilted,0,.40}},{0,1,0}).support==0);
+
 }

@@ -86,6 +86,22 @@ struct NarrowWarp {
 };
 struct LocalAlignment {
     std::vector<Mat> field, seamResidual;
+    // Only set for a panorama with a trustworthy global level. A horizontal
+    // horizon is a constant row; for an up/down panorama it is a constant
+    // working-chart longitude (the final output is rotated by 90 degrees).
+    Vec3f horizonGravity=Vec3f(0,0,0);
+    void protectHorizon(const Vec3f& ray,Vec2f& shift) const {
+        if(std::abs(horizonGravity[1])>.99f){
+            shift[1]*=smooth(std::abs(ray[1])/.06975647f);
+        }else if(std::abs(horizonGravity[0])+std::abs(horizonGravity[2])>.9f){
+            const float radial=std::hypot(ray[0],ray[2]);
+            if(radial>1e-5f){
+                const float distance=std::abs(ray[0]*horizonGravity[0]+ray[2]*horizonGravity[2])/radial;
+                shift[0]*=smooth(distance/.06975647f);
+            }
+        }
+    }
+
     std::string seamResidualDiagnostics="{}",narrowSeamDiagnostics="{}",visibleShapeDiagnostics="{}";
     std::vector<int> accepted;
     std::vector<LocalPair> pairs;
@@ -138,6 +154,7 @@ inline bool projectLocalBase(const Frame& f,int id,const LocalAlignment& local,c
             d=elastic+(d-elastic)*(1.f-w);
         }else d*=1.f-w;
     }
+    local.protectHorizon(ray,d);
     if(std::abs(d[0])+std::abs(d[1])>.03f){
         float px,py,ps;
         // Never silently switch to the unwarped image when the corrected
@@ -151,7 +168,8 @@ inline bool projectLocal(const Frame& f,int id,const LocalAlignment& local,const
                           float u,float v,float& x,float& y,float& score){
     // Compose the residual in output coordinates with the already solved
     // REW/plane map: do not replace it or add a second image resampling.
-    const Vec2f d=local.residualOffset(id,u,v);
+    Vec2f d=local.residualOffset(id,u,v);
+    local.protectHorizon(ray,d);
     if(std::abs(d[0])+std::abs(d[1])>.03f)
         return projectLocalBase(f,id,local,localRay(u+d[0],v+d[1]),u+d[0],v+d[1],x,y,score);
     return projectLocalBase(f,id,local,ray,u,v,x,y,score);

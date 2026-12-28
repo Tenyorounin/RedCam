@@ -16,6 +16,7 @@
 #include "sphere_line_registration.hpp"
 #include "sphere_panorama_crop.hpp"
 #include "sphere_panorama_axis.hpp"
+#include "sphere_panorama_level.hpp"
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -998,7 +999,62 @@ static cv::Mat orientSphere(std::vector<CameraParams>& cameras,const std::vector
 
 // One rigid world rotation for the entire horizontal ring. Camera centers
 // and relative rotations remain exactly as estimated by OpenCV.
-static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3d& down,bool& applied,bool vertical){
+static panorama_level::Vec levelVec(const Vec3d& v){return {v[0],v[1],v[2]};}
+static Vec3d cvVec(const panorama_level::Vec& v){return Vec3d(v[0],v[1],v[2]);}
+
+static panorama_level::Estimate visualPanoramaGravity(const std::vector<CameraParams>& cameras,
+        const std::vector<Mat>& images,const std::vector<int>& included,bool& horizonEvidence){
+    using namespace panorama_level;
+    panorama_level::Vec prior{0,0,0};
+    for(const auto& c:cameras){
+        Mat R;c.R.convertTo(R,CV_64F);
+        prior=add(prior,{R.at<double>(0,1),R.at<double>(1,1),R.at<double>(2,1)});
+    }
+    prior=unit(prior);if(!valid(prior))return {};
+    std::vector<panorama_level::Line> vertical,horizontal;
+    auto detector=cv::createLineSegmentDetector(cv::LSD_REFINE_STD);
+    for(size_t i=0;i<cameras.size();++i){
+        const Mat& image=images[included[i]];
+        Mat gray;cvtColor(image,gray,COLOR_BGR2GRAY);
+        std::vector<Vec4f> lines;detector->detect(gray,lines);
+        auto length=[](const Vec4f& l){return std::hypot(l[2]-l[0],l[3]-l[1]);};
+        std::sort(lines.begin(),lines.end(),[&](const Vec4f& a,const Vec4f& b){return length(a)>length(b);});
+        Mat R,K;cameras[i].R.convertTo(R,CV_64F);cameras[i].K().convertTo(K,CV_64F);
+        Matx33d projection;Mat P=R*K.inv();
+        for(int y=0;y<3;++y)for(int x=0;x<3;++x)projection(y,x)=P.at<double>(y,x);
+        const double size=std::max(image.rows,image.cols);
+        int nv=0,nh=0;
+        for(const auto& l:lines){
+            const double len=length(l);if(len<size*.10||(nv>=16&&nh>=8))break;
+            const Vec3d a=projection*Vec3d(l[0],l[1],1),b=projection*Vec3d(l[2],l[3],1);
+            auto normal=unit(levelVec(a.cross(b)));
+            if(!valid(normal))continue;
+            const double alignment=dot(normal,prior);
+            if(std::abs(alignment)<.258819045&&nv<16){
+                // Near-vertical image lines; line plane must contain gravity.
+                // Filter by actual direction as well, to exclude short oblique edges.
+                const double dx=l[2]-l[0],dy=l[3]-l[1];
+                if(std::abs(dy)<.75*std::abs(dx))continue;
+                vertical.push_back({normal,int(i),len/size});++nv;
+            }else if(std::abs(alignment)>.990268069&&len>size*.24&&nh<8){
+                if(alignment<0)normal=scale(normal,-1);
+                horizontal.push_back({normal,int(i),len/size});++nh;
+            }
+        }
+    }
+    horizonEvidence=false;
+    auto v=verticalLines(vertical,prior);
+    if(v.support)return v;
+    // Accept recurring distant horizon evidence only in the absence of
+    // sufficient architectural vertical evidence. Never infer it from a single line.
+    if(vertical.size()>=4)return {};
+    auto h=horizonLines(horizontal,prior);
+    horizonEvidence=h.support>0;
+    return h;
+}
+
+static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3d& down,bool& applied,bool vertical,
+        const panorama_level::Estimate& gravity,Vec3d& chartGravity){
     // For a vertical sweep use camera-right as chart-down. The same
     // original-resolution chart renderer then sweeps horizontally in working
     // coordinates. A single counterclockwise raster rotation restores upright.
@@ -1022,6 +1078,10 @@ static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3
             if(normal.dot(down)>.85 && values.at<double>(1)>.15 && values.at<double>(2)<.1*values.at<double>(1))down=normal;
         }
     }
+    if(gravity.support>0){
+        const auto corrected=panorama_level::chartDown(levelVec(down),gravity.gravity,vertical);
+        if(panorama_level::valid(corrected))down=cvVec(corrected);
+    }
     auto forward=cameraDirection(cameras.front());
     forward-=down*forward.dot(down);
     if(cv::norm(forward)<1e-6)return;
@@ -1031,6 +1091,10 @@ static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3
     Matx33d rotation(right[0],right[1],right[2],down[0],down[1],down[2],forward[0],forward[1],forward[2]);
     Mat Q;Mat(rotation).convertTo(Q,CV_32F);
     for(auto& camera:cameras){Mat R;camera.R.convertTo(R,CV_32F);camera.R=Q*R;}
+    if(gravity.support>0){
+        Vec3d g=rotation*cvVec(gravity.gravity);
+        if(vertical?std::abs(g[1])<1e-5:std::abs(g[1]-1.)<1e-5)chartGravity=g;
+    }
     applied=true;
 }
 
@@ -1592,7 +1656,7 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jboolean horizontalPanorama,jint panoramaAxis,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jboolean horizontalPanorama,jint panoramaAxis,jfloatArray panoramaGravity,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2 || panoramaAxis<0 || panoramaAxis>2) throw std::runtime_error("Invalid panorama inputs");
@@ -1823,9 +1887,34 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }
             verticalPanorama=panorama_axis::inferVertical(views);
         }
+        panorama_level::Estimate level;
+        std::string orientationMethod="middle-ring plane with upper/lower sign";
+        Vec3d chartGravity(0,0,0);
         if(horizontalPanorama){
-            orientHorizontalPanorama(cameras,down,oriented,verticalPanorama);
+            if(panoramaGravity&&env->GetArrayLength(panoramaGravity)==n*3){
+                std::vector<jfloat> data(n*3);
+                env->GetFloatArrayRegion(panoramaGravity,0,n*3,data.data());
+                if(env->ExceptionCheck())return;
+                std::vector<panorama_level::Vec> measured;
+                for(size_t i=0;i<cameras.size();++i){
+                    const int j=included[i]*3;
+                    Vec3d g(data[j],data[j+1],data[j+2]);
+                    if(!std::isfinite(cv::norm(g))||std::abs(cv::norm(g)-1.)>.1)continue;
+                    measured.push_back(levelVec(matrix33(cameras[i].R)*g));
+                }
+                level=panorama_level::consensus(measured);
+            }
+            if(level.support>0)orientationMethod="gravity-aligned camera world";
+            else{
+                bool distantHorizon=false;
+                try{level=visualPanoramaGravity(cameras,images,included,distantHorizon);}
+                catch(const cv::Exception&){level={};}
+                if(level.support>0)orientationMethod=distantHorizon?"corroborated distant horizon":"corroborated scene verticals";
+                else orientationMethod=verticalPanorama?"vertical camera sweep and camera right axes":"horizontal camera sweep and camera down axes";
+            }
+            orientHorizontalPanorama(cameras,down,oriented,verticalPanorama,level,chartGravity);
             if(!oriented)throw std::runtime_error("Could not establish panorama orientation");
+            reportStage("OpenCV: panorama leveling: "+orientationMethod+" ("+std::to_string(level.support)+" supports)");
         }else orientSphere(cameras,included,targetIds,down,oriented);
         reportStage("OpenCV: solving shared ground plane from verified lines and points");
         std::vector<ground::Placement> placements(images.size());
@@ -1953,8 +2042,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
-             <<",\"orientationMethod\":\""<<(horizontalPanorama?(verticalPanorama?"vertical camera sweep and camera right axes":"horizontal camera sweep and camera down axes"):"middle-ring plane with upper/lower sign")<<"\",\"relativeCameraGeometryChanged\":false"
-             <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.rewFitted>0||localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
+             <<",\"orientationMethod\":\""<<orientationMethod<<"\",\"relativeCameraGeometryChanged\":false"
+             <<",\"panoramaLevelSupports\":"<<level.support<<",\"panoramaLevelResidualDegrees\":"<<level.rmsDegrees<<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.rewFitted>0||localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
              <<",\"sensorDirectionGuidanceAvailable\":false,\"acceptedLocalMeshes\":"<<std::count_if(localDiagnostics.accepted.begin(),localDiagnostics.accepted.end(),[](int n){return n>0;})<<",\"freeFormMeshDisabled\":true,\"boundedMeasuredOffsets\":true"
              <<",\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoveragePlacements\":"<<rejectedCoveragePlacements
              <<",\"compositor\":\"direct_output_strip_verified_point_coherent_band_and_seam_composition\",\"graphCutDisabled\":true,\"multibandDisabled\":true,\"contrastAwareNarrowFeather\":true"
@@ -2088,7 +2177,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 panorama.latitude.push_back(std::asin(std::clamp(d[1],-1.,1.)));
             }
         }
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama);
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama,Vec3f(float(chartGravity[0]),float(chartGravity[1]),float(chartGravity[2])));
         if(horizontalPanorama)width=composed.chartWidth;
         else {
             std::ofstream resolution(diagnosticRoot+"/sphere-resolution.json");

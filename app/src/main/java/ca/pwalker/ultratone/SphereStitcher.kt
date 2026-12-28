@@ -83,6 +83,18 @@ object SphereStitcher {
         }
         return directions
     }
+    private fun recordedPanoramaGravity(files:List<File>):FloatArray {
+        val data=FloatArray(files.size*3)
+        for(i in files.indices){
+            val pose=runCatching{JSONObject(File(files[i].parentFile,files[i].nameWithoutExtension+".json").readText())}.getOrNull() ?: continue
+            if(pose.optLong("sensorTimestampNs",0L)<=0L)continue
+            val matrix=pose.optJSONArray("rotationMatrix") ?: continue
+            if(matrix.length()!=9)continue
+            val gravity=PanoramaGravity.imageDown(FloatArray(3){matrix.optDouble(6+it,Double.NaN).toFloat()},pose.optInt("displayRotation",-1)) ?: continue
+            gravity.copyInto(data,i*3)
+        }
+        return data
+    }
     // The original sensor attitude and EXIF focal calibration are used only
     // for ground-plane matching. OpenCV keeps its own unrestricted intrinsics.
     private fun recordedGroundCalibration(files:List<File>):FloatArray {
@@ -179,6 +191,7 @@ object SphereStitcher {
             val mask=ByteArray(0) // All possible pairs are considered from the first pass.
             val targetLabels=if(horizontalPanorama)IntArray(0) else completeTargetIds(files)
             val measuredDirections=if(targetLabels.isNotEmpty())recordedDirections(files) else FloatArray(0)
+            val panoramaGravity=if(horizontalPanorama&&mode!=Dataset.IMPORTED)recordedPanoramaGravity(files) else FloatArray(0)
             val groundCalibration=if(targetLabels.isNotEmpty())recordedGroundCalibration(files) else FloatArray(0)
             report.put("postSolveLocalRefinementRequested",false).put("groundLineAlignmentRequested",true)
                 .put("groundCalibrationAvailable",groundCalibration.isNotEmpty()).put("recordedDirectionsAvailable",measuredDirections.isNotEmpty())
@@ -220,7 +233,7 @@ object SphereStitcher {
             report.put("jointSurfaceRequested",jointSurface).put("surfaceAiRequested",jointSurface&&options.aiSurfaceOpenCv)
             val depthMaps=if(jointSurface&&options.aiSurfaceOpenCv)
                 sphereSurfaceDepth(files,targetLabels,context,progress,report) else FloatArray(0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,grouped,measuredDirections,groundCalibration,maxIterations,subjectModel,jointSurface,depthMaps,visualRequested&&context!=null,horizontalPanorama,mode.nativeAxis,SphereNative.StageReporter{message->progress(message)})
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,grouped,measuredDirections,groundCalibration,maxIterations,subjectModel,jointSurface,depthMaps,visualRequested&&context!=null,horizontalPanorama,mode.nativeAxis,panoramaGravity,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()==files.size){"OpenCV did not connect all captured images"}
