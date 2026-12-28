@@ -49,6 +49,11 @@ internal object SphereProcessingJob {
         val mode=if(panorama)ReferenceRenderer.Mode.LANDSCAPE else ReferenceRenderer.Mode.SPHERE
         start(context,mode,returnMode,"Preparing capture dataset"){worker->worker.capture(work,panorama)}
     }
+    fun importPanorama(context:Context,uris:List<Uri>,returnMode:ReferenceRenderer.Mode){
+        val selected=uris.distinct()
+        require(selected.size in 2..5)
+        start(context,ReferenceRenderer.Mode.LANDSCAPE,returnMode,"Preparing photos"){worker->worker.importPanorama(selected)}
+    }
     fun reprocess(context:Context,uri:Uri,returnMode:ReferenceRenderer.Mode){
         start(context,ReferenceRenderer.Mode.SPHERE,returnMode,"Reading dataset"){worker->worker.reprocess(uri)}
     }
@@ -126,7 +131,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
                 while(true){
                     val entry=zip.nextEntry ?: break
                     require(++entries<=100) {"Too many ZIP entries"}
-                    if(!entry.isDirectory && (entry.name=="capture.json" || entry.name.matches(Regex("frame-[0-9]+\\.(jpg|json)")))){
+                    if(!entry.isDirectory && (entry.name=="capture.json" || entry.name.matches(Regex("frame-[0-9]+\\.(jpg|png|json)")))){
                         File(work,entry.name).outputStream().use { out ->
                             val buffer=ByteArray(65536)
                             while(true){val n=zip.read(buffer);if(n<0)break;bytes+=n;require(bytes<=600_000_000L){"Dataset too large"};out.write(buffer,0,n)}
@@ -135,8 +140,8 @@ private class SphereProcessingWorker(private val context:Context, private val st
                     zip.closeEntry()
                 }
             }
-            require(work.listFiles()?.any{it.extension=="jpg"}==true){"Missing source frames or poses"}
-            panorama=SphereStitcher.isHorizontalDataset(work)
+            require(work.listFiles()?.any{it.extension in setOf("jpg","png")}==true){"Missing source frames or poses"}
+            panorama=SphereStitcher.isPanoramaDataset(work)
             val output=File(work,"result.tmp")
             SphereStitcher.stitch(work,output,options,context){msg->stage(msg)}
             saved=publishSphere(output,"UltraTone-"+(if(panorama)"panorama-" else "")+"REW-reprocessed-"+System.currentTimeMillis()+".jpg",work,panorama)
@@ -153,6 +158,83 @@ private class SphereProcessingWorker(private val context:Context, private val st
             }
         }
         return SphereProcessingJob.Result(message,saved?.uri)
+    }
+
+    /** Copy JPEGs intact (including EXIF orientation). Android decodes other
+     * still formats to full-resolution lossless PNGs, with upright pixels.
+     * The original gallery items are never modified or deleted. */
+    private fun importFrame(uri:Uri,work:File,index:Int) {
+        val source=File(work,"input-$index.source")
+        var copied=0L
+        val maxBytes=600_000_000L
+        contentResolver.openInputStream(uri)?.use{input->
+            source.outputStream().use{out->
+                val buffer=ByteArray(65536)
+                while(true){
+                    val count=input.read(buffer)
+                    if(count<0)break
+                    copied+=count
+                    require(copied<=maxBytes){"Photo is too large to import"}
+                    out.write(buffer,0,count)
+                }
+            }
+        }?:error("Cannot open selected photo ${index+1}")
+        require(copied>0){"Selected photo ${index+1} is empty"}
+        val jpeg=source.inputStream().use{it.read()==0xff&&it.read()==0xd8&&it.read()==0xff}
+        if(jpeg){
+            val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
+            android.graphics.BitmapFactory.decodeFile(source.absolutePath,bounds)
+            require(bounds.outWidth>0&&bounds.outHeight>0){"Cannot read selected JPEG ${index+1}"}
+            check(source.renameTo(File(work,"frame-$index.jpg"))){"Cannot prepare selected JPEG"}
+            return
+        }
+        val bitmap=if(android.os.Build.VERSION.SDK_INT>=28){
+            android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(source)){decoder,info,_->
+                require(info.size.width.toLong()*info.size.height<=100_000_000L){"Photo is too large to decode"}
+                decoder.allocator=android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetColorSpace(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
+            }
+        }else{
+            // API 26/27: BitmapFactory does not apply EXIF rotation by itself.
+            val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
+            android.graphics.BitmapFactory.decodeFile(source.absolutePath,bounds)
+            require(bounds.outWidth>0&&bounds.outHeight>0&&bounds.outWidth.toLong()*bounds.outHeight<=100_000_000L){"Cannot decode selected photo"}
+            val raw=android.graphics.BitmapFactory.decodeFile(source.absolutePath)?:error("Cannot decode selected photo")
+            val exif=runCatching{androidx.exifinterface.media.ExifInterface(source.absolutePath)}.getOrNull()
+            val matrix=android.graphics.Matrix()
+            if(exif?.isFlipped==true)matrix.postScale(-1f,1f)
+            matrix.postRotate((exif?.rotationDegrees?:0).toFloat())
+            android.graphics.Bitmap.createBitmap(raw,0,0,raw.width,raw.height,matrix,true).also{if(it!==raw)raw.recycle()}
+        }
+        try{
+            val frame=File(work,"frame-$index.png")
+            frame.outputStream().use{check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)){"Cannot prepare selected photo"}}
+        }finally{bitmap.recycle();source.delete()}
+    }
+
+    fun importPanorama(uris:List<Uri>):SphereProcessingJob.Result {
+        val work=File(cacheDir,"panorama-import-"+java.util.UUID.randomUUID()).apply{check(mkdirs())}
+        val output=File(work,"result.jpg")
+        try {
+            require(uris.size in 2..5){"Select 2 to 5 overlapping photos"}
+            for((i,uri) in uris.withIndex()){
+                stage("Preparing photos ${i+1}/${uris.size}")
+                importFrame(uri,work,i)
+            }
+            File(work,"capture.json").writeText(JSONObject().put("mode","imported_panorama").put("targetCount",uris.size).toString())
+            SphereStitcher.stitch(work,output,options.copy(diagnostics=false),context,stage)
+            stage("Saving image")
+            val saved=publishSphere(output,"UltraTone-panorama-import-"+System.currentTimeMillis()+".jpg",work,true)
+            return SphereProcessingJob.Result(if(saved.isPublic){
+                if(saved.location.startsWith("Saved to Download"))"Panorama saved to Downloads" else "Panorama saved"
+            }else "Gallery save failed; recovery copy retained",saved.uri)
+        }catch(e:Exception){
+            return SphereProcessingJob.Result("Panorama failed: "+(e.message?:"Could not stitch selected photos"),null)
+        }finally{
+            // The selected originals are already in the user's gallery. Do
+            // not export duplicate source sets; only save the final result.
+            work.deleteRecursively()
+        }
     }
 
     fun capture(work:File,panorama:Boolean):SphereProcessingJob.Result {
@@ -200,7 +282,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
         val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
         android.graphics.BitmapFactory.decodeFile(file.absolutePath,bounds)
         if(horizontalPanorama){
-            check(bounds.outHeight>0&&bounds.outWidth>bounds.outHeight&&bounds.outMimeType=="image/jpeg"){"Invalid landscape panorama JPEG"}
+            check(bounds.outHeight>0&&bounds.outWidth>0&&bounds.outMimeType=="image/jpeg"){"Invalid panorama JPEG"}
             return
         }
         check(bounds.outWidth>0&&bounds.outWidth==2*bounds.outHeight&&bounds.outMimeType=="image/jpeg"){"Invalid 2:1 panorama JPEG"}
@@ -253,7 +335,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
             }
             androidx.exifinterface.media.ExifInterface(output.absolutePath).apply {
                 setAttribute(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_DESCRIPTION,
-                    (if(horizontalPanorama)"UltraTone Landscape Panorama" else "UltraTone Photo Sphere")+" | Variant: "+variant+" | "+name)
+                    (if(horizontalPanorama)"UltraTone Panorama" else "UltraTone Photo Sphere")+" | Variant: "+variant+" | "+name)
                 setAttribute(androidx.exifinterface.media.ExifInterface.TAG_USER_COMMENT,
                     "UltraTone-Geometry="+variant)
                 saveAttributes()

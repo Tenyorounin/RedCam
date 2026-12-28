@@ -34,7 +34,13 @@ internal class SphereCaptureSession(
     private var inputPaused=false
     private var binding=false
     private var undoTarget=-1
+    // "horizontal" is the existing sweep-mode flag (as opposed to Photo Sphere).
     private var horizontal=false
+    private var sweepPlan:PanoramaSweepGeometry.Plan?=null
+    private var sweepDisplayRotation=Surface.ROTATION_0
+    private fun landscapeDisplay()=windowManager.defaultDisplay.rotation in listOf(Surface.ROTATION_90,Surface.ROTATION_270)
+    private fun panoramaHint()=if(landscapeDisplay())"Press shutter to start up/down panorama" else "Press shutter to start left/right panorama"
+    val canImportPanorama get()=entered&&horizontal&&!processing&&!busy&&!active&&origin==null&&done.isEmpty()
     private val captureName get()=if(horizontal) "Panorama" else "Photo Sphere"
     val canStartPanorama get()=entered && horizontal && resumed && !inputPaused && !processing &&
         !busy && !active && origin==null && capture!=null && timestamp!=0L &&
@@ -53,7 +59,7 @@ internal class SphereCaptureSession(
             "gallery" in m || "publish" in m || "saving" in m -> "Saving image"
             "local ai" in m || "gap fill" in m || "inpaint" in m -> "Finishing image"
             "compos" in m || "blend" in m || "render" in m || "warp" in m -> "Stitching photos"
-            "reading dataset" in m || "capture dataset" in m || "export" in m -> "Preparing photos"
+            "preparing photos" in m || "reading dataset" in m || "capture dataset" in m || "export" in m -> "Preparing photos"
             "align" in m || "rew" in m || "surface" in m || "plane" in m || "seam" in m -> "Aligning photos"
             else -> "Matching photos"
         }
@@ -121,6 +127,16 @@ internal class SphereCaptureSession(
         container.visibility=View.VISIBLE
         processing=true
         SphereProcessingJob.reprocess(host.applicationContext,uri,returnMode)
+        SphereProcessingJob.attach(jobObserver)
+    }
+    fun importPanorama(uris:List<android.net.Uri>,previousMode:ReferenceRenderer.Mode){
+        check(!processing&&!busy&&(!entered||canImportPanorama))
+        require(uris.size in 2..5)
+        returnMode=previousMode
+        entered=true;horizontal=true
+        container.visibility=View.VISIBLE
+        processing=true
+        SphereProcessingJob.importPanorama(host.applicationContext,uris,returnMode)
         SphereProcessingJob.attach(jobObserver)
     }
     fun restoreProcessing(snapshot:SphereProcessingJob.Snapshot){
@@ -249,6 +265,7 @@ internal class SphereCaptureSession(
         lp.gravity=Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
         lp.bottomMargin=dp(if(landscape) 32 else 166)
         status.layoutParams=lp
+        if(entered&&canImportPanorama)status.text=panoramaHint()
     }
     fun enter(cameraProvider:ProcessCameraProvider?,horizontalPanorama:Boolean,previousMode:ReferenceRenderer.Mode){
         if(entered)return
@@ -258,7 +275,7 @@ internal class SphereCaptureSession(
         active=false;inputPaused=false;undoTarget=-1;timestamp=0L
         lastAnalysis=0L;analysisTime=0L;sharpness=0.0;angle=180.0
         container.visibility=View.VISIBLE;preview.visibility=View.VISIBLE;guide.visibility=View.VISIBLE
-        status.visibility=View.VISIBLE;status.text=if(horizontal)"Press the shutter to start panorama" else "Point toward the horizon"
+        status.visibility=View.VISIBLE;status.text=if(horizontal)panoramaHint() else "Point toward the horizon"
         animation.visibility=View.GONE
         if(resumed)registerSensors()
         cameraProvider?.let{bind(it)}
@@ -297,9 +314,9 @@ internal class SphereCaptureSession(
         if(!canStartPanorama)return
         // Anchor the sweep to the heading selected by the photographer.
         startSession()
-        if(!active)return // tilted too far to establish a horizontal heading
+        if(!active)return // tilted too far to establish the sweep plane
         status.text="Taking first photograph"
-        takeFrame(0)
+        takeFrame(sweepPlan!!.first)
         controlsChanged()
     }
     fun stop(){
@@ -332,7 +349,7 @@ internal class SphereCaptureSession(
     }
     private fun clearCapture(){
         tiles.values.forEach{it.recycle()};tiles.clear();poses.clear();tileRotations.clear();done.clear();targets.clear()
-        origin=null;previous=null;stableSince=0L;softSince=0L;undoTarget=-1
+        origin=null;sweepPlan=null;previous=null;stableSince=0L;softSince=0L;undoTarget=-1
         guide.invalidate()
     }
     private fun leave(){
@@ -374,34 +391,43 @@ internal class SphereCaptureSession(
         sensorsRegistered=false;stableSince=0L;previous=null
     }
     private fun startSession() {
-        // Establish a level reference frame using gravity and the initial optical heading.
-        val forward=floatArrayOf(-sensorRotation[2],-sensorRotation[5],0f)
-        val n=hypot(forward[0],forward[1]); if(n<0.2f) { status.text="Point toward the horizon first"; return }
-        val fx=forward[0]/n; val fy=forward[1]/n
-        origin=floatArrayOf(fy,0f,fx,-fx,0f,fy,0f,1f,0f)
         targets.clear()
         if(horizontal){
-            for(i in 0 until 15){val a=2*PI*i/15;targets.add(floatArrayOf(sin(a).toFloat(),0f,cos(a).toFloat()))}
-        }else for (pitch in listOf(-90,-45,0,45,90)) {
-            val p=Math.toRadians(pitch.toDouble())
-            val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else 8
-            for(i in 0 until count) {
-                val a=2*PI*i/count
-                targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
+            sweepDisplayRotation=windowManager.defaultDisplay.rotation
+            val vertical=sweepDisplayRotation==Surface.ROTATION_90||sweepDisplayRotation==Surface.ROTATION_270
+            val plan=PanoramaSweepGeometry.plan(floatArrayOf(-sensorRotation[2],-sensorRotation[5],-sensorRotation[8]),vertical)
+            if(plan==null){status.text="Point slightly away from straight up/down first";return}
+            sweepPlan=plan
+            origin=plan.basis
+            targets.addAll(plan.targets)
+        }else{
+            // Preserve Photo Sphere's original fixed gravity-aligned target grid.
+            val forward=floatArrayOf(-sensorRotation[2],-sensorRotation[5],0f)
+            val n=hypot(forward[0],forward[1]); if(n<0.2f) { status.text="Point toward the horizon first"; return }
+            val fx=forward[0]/n; val fy=forward[1]/n
+            origin=floatArrayOf(fy,0f,fx,-fx,0f,fy,0f,1f,0f)
+            for (pitch in listOf(-90,-45,0,45,90)) {
+                val p=Math.toRadians(pitch.toDouble())
+                val count=if(abs(pitch)==90) 1 else if(pitch==0) 10 else 8
+                for(i in 0 until count) {
+                    val a=2*PI*i/count
+                    targets.add(floatArrayOf((cos(p)*sin(a)).toFloat(),sin(p).toFloat(),(cos(p)*cos(a)).toFloat()))
+                }
             }
         }
         directory = File(host.getExternalFilesDir(null) ?: filesDir, (if(horizontal)"panorama-" else "sphere-")+System.currentTimeMillis()).apply { mkdirs() }
         ownsDirectory=true
-        if(horizontal)File(directory,"capture.json").writeText(JSONObject().put("mode","horizontal_panorama").put("targetCount",15).put("stepDegrees",24).toString())
+        if(horizontal)File(directory,"capture.json").writeText(JSONObject()
+            .put("mode",if(sweepPlan!!.vertical)"vertical_panorama" else "horizontal_panorama")
+            .put("targetCount",targets.size).put("firstTarget",sweepPlan!!.first)
+            .put("stepDegrees",PanoramaSweepGeometry.STEP_DEGREES).toString())
         previous=null; stableSince=0L
         active=true
     }
     private fun isEligibleTarget(i:Int):Boolean {
         if(i in done)return false
         if(!horizontal)return true
-        if(done.isEmpty())return i==0
-        val n=targets.size
-        return (i+n-1)%n in done || (i+1)%n in done
+        return sweepPlan?.eligible(i,done)==true
     }
     override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int) {}
     override fun onSensorChanged(event:SensorEvent) {
@@ -432,7 +458,7 @@ internal class SphereCaptureSession(
         val dr=windowManager.defaultDisplay.rotation
         val sx=when(dr){Surface.ROTATION_90 -> -ty;Surface.ROTATION_180 -> -tx;Surface.ROTATION_270 -> ty;else -> tx}
         val sy=when(dr){Surface.ROTATION_90 -> tx;Surface.ROTATION_180 -> -ty;Surface.ROTATION_270 -> -tx;else -> ty}
-        val prompt=if(angle<3) "HOLD" else if(horizontal && abs(current[1])>sin(Math.toRadians(3.0))) "LEVEL" else if(angle>90) "TURN ↻" else if(abs(sx)>abs(sy)) if(sx>0) "RIGHT →" else "← LEFT" else if(sy>0) "↑ UP" else "↓ DOWN"
+        val prompt=if(angle<3) "HOLD" else if(horizontal && abs(current[1])>sin(Math.toRadians(3.0))) if(sweepPlan?.vertical==true) "KEEP IN LINE" else "LEVEL" else if(angle>90) "TURN ↻" else if(abs(sx)>abs(sy)) if(sx>0) "RIGHT →" else "← LEFT" else if(sy>0) "↑ UP" else "↓ DOWN"
         assist.visibility=View.VISIBLE;assist.text=prompt
         status.text="${done.size}/${targets.size}"
         if(angle<3 && old!=null && distance(old,current)<0.35) {
@@ -450,7 +476,7 @@ internal class SphereCaptureSession(
         val ic=capture ?: return
         busy=true; stableSince=0
         val pose=sensorRotation.copyOf(); val time=timestamp
-        val captureRotation=windowManager.defaultDisplay.rotation
+        val captureRotation=if(horizontal)sweepDisplayRotation else windowManager.defaultDisplay.rotation
         ic.targetRotation=captureRotation
         val file=File(directory,"frame-$i.jpg")
         ic.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(host),object:ImageCapture.OnImageSavedCallback {
@@ -470,7 +496,7 @@ internal class SphereCaptureSession(
                     tileRotations[i]=captureRotation
                     done.add(i)
                 } catch(e:Exception) { file.delete(); status.text="Metadata save failed" }
-                if(horizontal && i==0 && done.isEmpty()){
+                if(horizontal && i==sweepPlan?.first && done.isEmpty()){
                     active=false;clearCapture()
                     if(ownsDirectory)directory.deleteRecursively()
                     ownsDirectory=false
@@ -480,7 +506,7 @@ internal class SphereCaptureSession(
                 if(done.size==targets.size && active && entered && !host.isDestroyed && !host.isFinishing) { active=false; exportDataset() }
             }
             override fun onError(exception:ImageCaptureException) {
-                if(horizontal && i==0 && done.isEmpty()){
+                if(horizontal && i==sweepPlan?.first && done.isEmpty()){
                     active=false;clearCapture()
                     if(ownsDirectory)directory.deleteRecursively()
                     ownsDirectory=false

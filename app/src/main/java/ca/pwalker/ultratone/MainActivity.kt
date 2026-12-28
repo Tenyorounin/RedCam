@@ -221,6 +221,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var sphereControls: LinearLayout
     private lateinit var sphereStop: TextView
     private lateinit var sphereUndo: TextView
+    private lateinit var panoramaImport: TextView
     private var previousSphereMode=ReferenceRenderer.Mode.DAY
     private val sphereBackCallback=object: androidx.activity.OnBackPressedCallback(false){
         override fun handleOnBackPressed(){ requestSphereBack() }
@@ -228,6 +229,18 @@ class MainActivity : ComponentActivity() {
     private val sphereZipPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri ->
         if(uri!=null&&!isBusy&&!longExposureHoldActive&&!isSweepMode())
             enterSphereMode(zip=uri)
+    }
+    private val panoramaPhotoPicker=registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(5)){photos ->
+        if(photos.isNotEmpty()){
+            val selected=photos.distinct()
+            if(selected.size !in 2..5){message("Select 2 to 5 overlapping photos")}
+            else if(!isBusy&&!longExposureHoldActive){
+                if(activeMode==ReferenceRenderer.Mode.LANDSCAPE&&sphereSession.canImportPanorama){
+                    moreMenuExpanded=false;updateMoreMenu()
+                    sphereSession.importPanorama(selected,previousSphereMode)
+                }else if(!isSweepMode())enterSphereMode(ReferenceRenderer.Mode.LANDSCAPE,importPhotos=selected)
+            }
+        }
     }
     private lateinit var nightCaptureIndicator: LinearLayout
     private lateinit var bottomPanel: LinearLayout
@@ -417,7 +430,11 @@ class MainActivity : ComponentActivity() {
             contentDescription="Stop capture and stitch photographs"
         }
         sphereUndo=pill("Undo"){sphereSession.undo()}.apply {contentDescription="Undo last photograph"}
-        for(button in listOf(sphereStop,sphereUndo))sphereControls.addView(button)
+        panoramaImport=pill("Import photos"){
+            if(sphereSession.canImportPanorama)
+                panoramaPhotoPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }.apply {contentDescription="Select 2 to 5 overlapping photos to stitch";textSize=12f;visibility=View.GONE}
+        for(button in listOf(sphereStop,sphereUndo,panoramaImport))sphereControls.addView(button)
         overlay.addView(sphereControls,FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP))
 
         bottomPanel = LinearLayout(this).apply {
@@ -764,8 +781,9 @@ class MainActivity : ComponentActivity() {
             sphereControls.layoutParams=if(landscape)
                 FrameLayout.LayoutParams(dp(76),dp(104),Gravity.START or Gravity.CENTER_VERTICAL).apply{marginStart=dp(12)}
             else FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP).apply{topMargin=dp(52);marginStart=dp(12);marginEnd=dp(12)}
-            for(button in listOf(sphereStop,sphereUndo))
-                button.layoutParams=if(landscape)LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(3);bottomMargin=dp(3)}
+            for(button in listOf(sphereStop,sphereUndo,panoramaImport))
+                button.layoutParams=if(landscape&&button===panoramaImport)LinearLayout.LayoutParams(-1,dp(42))
+                else if(landscape)LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(3);bottomMargin=dp(3)}
                 else LinearLayout.LayoutParams(0,-1,1f).apply{marginStart=dp(3);marginEnd=dp(3)}
         }
         if(::sphereSession.isInitialized)sphereSession.layout(landscape,previewOffset)
@@ -1594,7 +1612,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun enterSphereMode(mode:ReferenceRenderer.Mode=ReferenceRenderer.Mode.SPHERE,zip:Uri?=null,
-                                restore:SphereProcessingJob.Snapshot?=null){
+                                restore:SphereProcessingJob.Snapshot?=null,importPhotos:List<Uri>?=null){
         if((isSweepMode()&&sphereSession.entered)||isBusy||longExposureHoldActive)return
         if(restore!=null)previousSphereMode=restore.returnMode
         else if(!isSweepMode())previousSphereMode=activeMode
@@ -1624,6 +1642,8 @@ class MainActivity : ComponentActivity() {
         setNightCaptureActive(false)
         if(restore!=null){
             sphereSession.restoreProcessing(restore)
+        }else if(importPhotos!=null){
+            sphereSession.importPanorama(importPhotos,previousSphereMode)
         }else if(zip==null){
             sphereSession.enter(cameraProvider,mode==ReferenceRenderer.Mode.LANDSCAPE,previousSphereMode)
             if(cameraProvider==null){
@@ -1717,6 +1737,12 @@ class MainActivity : ComponentActivity() {
             modeSelector.isEnabled=!blocked
             thumbnailButton.isEnabled=!blocked
             moreButton.isEnabled=!blocked
+            val importingAvailable=activeMode==ReferenceRenderer.Mode.LANDSCAPE&&sphereSession.canImportPanorama
+            panoramaImport.visibility=if(importingAvailable)View.VISIBLE else View.GONE
+            // In idle panorama mode, Import occupies the sweep controls; Stop/Undo
+            // appear as soon as capture starts. The camera shutter still starts capture.
+            sphereStop.visibility=if(importingAvailable)View.GONE else View.VISIBLE
+            sphereUndo.visibility=if(importingAvailable)View.GONE else View.VISIBLE
             val buttons=listOf(sphereStop to sphereSession.canStop,sphereUndo to sphereSession.canUndo)
             for((button,enabled) in buttons){button.isEnabled=enabled;button.alpha=if(enabled)1f else .42f}
         }else{
@@ -2368,7 +2394,7 @@ class MainActivity : ComponentActivity() {
         val menuWasOpen = moreMenuExpanded
         val steps = listOf(
             HelpTour.Step("Take a photo", "Tap the white shutter. The Polaroid border confirms capture; wait for the saved message. In Long exp., hold the shutter and release to finish. Try it for flowing water or light trails.") { shutterButton },
-            HelpTour.Step("Choose a mode", "Tap a name or drag the yellow arrow along the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for horizontal panoramas; Photo Sphere for a full 360° capture. Press the shutter to start a Landscape panorama; Photo Sphere starts automatically. Modes change when you release the selector.") { modeSelector },
+            HelpTour.Step("Choose a mode", "Tap a name or drag the yellow arrow along the ribbed selector. Day is for everyday scenes; Night for dim light; Bokeh for separated subjects; Sunset for warm skies; Landscape for panoramas; Photo Sphere for a full 360° capture. Press the shutter to sweep left/right in portrait or up/down in landscape orientation, or use Import to stitch 2 to 5 overlapping photos; Photo Sphere starts automatically. Modes change when you release the selector.") { modeSelector },
             HelpTour.Step("Zoom and focus", "Drag this rail or pinch the image to zoom. Yellow marks show major positions. Tap your subject in the image to focus; black borders are not focus targets. Try a wider view for scenery and tighter framing for details.") { zoomRow },
             HelpTour.Step("AF, Infinity and Macro", "AF suits everyday photos. Infinity is for distant subjects and disables Bokeh blur. Macro requests a supported close-focusing camera with autofocus—try flowers or small objects. Availability depends on the phone.") { infinityFocusButton },
             HelpTour.Step("Flash and camera", "Flash can light nearby subjects but may reflect off glass. Use the camera-switch button for front or rear views; it moves beneath B&W in landscape.") { flashButton },

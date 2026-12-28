@@ -70,6 +70,8 @@ struct Input {
     std::vector<std::string> jpegPaths; // same order as solved cameras
     std::vector<double> focal;          // pixels in registration images
     std::vector<double> longitude;      // solved camera centre, radians
+    std::vector<double> latitude;       // positive down, radians
+    bool imported=false;                // arbitrary covered aspect; retain every centre
 };
 inline int chartWidth(const std::vector<double>& nativeFocal){
     if(nativeFocal.empty())throw std::runtime_error("Missing panorama camera scale");
@@ -79,6 +81,9 @@ inline int chartWidth(const std::vector<double>& nativeFocal){
     if(!std::isfinite(w)||w<2||w>200000)
         throw std::runtime_error("Invalid full-resolution panorama focal scale");
     return static_cast<int>(w);
+}
+inline int row(double latitude,int height){
+    return std::clamp(int(std::floor((latitude+CV_PI/2)*height/CV_PI)),0,height-1);
 }
 inline int column(double longitude,int width){
     return std::clamp(int(std::floor((longitude+CV_PI)*width/(2*CV_PI))),0,width-1);

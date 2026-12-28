@@ -15,6 +15,7 @@
 #include <opencv2/dnn.hpp>
 #include "sphere_line_registration.hpp"
 #include "sphere_panorama_crop.hpp"
+#include "sphere_panorama_axis.hpp"
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -997,12 +998,16 @@ static cv::Mat orientSphere(std::vector<CameraParams>& cameras,const std::vector
 
 // One rigid world rotation for the entire horizontal ring. Camera centers
 // and relative rotations remain exactly as estimated by OpenCV.
-static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3d& down,bool& applied){
+static void orientHorizontalPanorama(std::vector<CameraParams>& cameras,cv::Vec3d& down,bool& applied,bool vertical){
+    // For a vertical sweep use camera-right as chart-down. The same
+    // original-resolution chart renderer then sweeps horizontally in working
+    // coordinates. A single counterclockwise raster rotation restores upright.
     down=cv::Vec3d(0,0,0);applied=false;
     Mat covariance=Mat::zeros(3,3,CV_64F);
     for(const auto& camera:cameras){
         Mat R;camera.R.convertTo(R,CV_64F);
-        down+=cv::Vec3d(R.at<double>(0,1),R.at<double>(1,1),R.at<double>(2,1));
+        const int axis=vertical?0:1;
+        down+=cv::Vec3d(R.at<double>(0,axis),R.at<double>(1,axis),R.at<double>(2,axis));
         const auto d=cameraDirection(camera);
         for(int r=0;r<3;++r)for(int c=0;c<3;++c)covariance.at<double>(r,c)+=d[r]*d[c];
     }
@@ -1587,10 +1592,12 @@ static bool inImage(const Point2f& p,const Size& size){
 }
 
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jboolean horizontalPanorama,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jboolean horizontalPanorama,jint panoramaAxis,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
-        if(n<2 || width<2 || width%2) throw std::runtime_error("Invalid panorama inputs");
+        if(n<2 || width<2 || width%2 || panoramaAxis<0 || panoramaAxis>2) throw std::runtime_error("Invalid panorama inputs");
+        const bool importedPanorama=horizontalPanorama&&panoramaAxis==2;
+        if(importedPanorama&&n>5)throw std::runtime_error("Select 2 to 5 photos");
         const auto report=str(env,reportPath);
         const auto stagePath=report.substr(0,report.find_last_of('/'))+"/opencv-stages.txt";
         const auto featurePath=report.substr(0,report.find_last_of('/'))+"/opencv-features.json";
@@ -1795,9 +1802,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 if(!missing.empty())missing+=", ";
                 missing+=std::to_string(i+1);
             }
-            throw std::runtime_error("OpenCV could not connect all "+std::to_string(n)+" images. Disconnected input positions: "+missing+"; no partial sphere saved");
+            throw std::runtime_error("OpenCV could not connect all "+std::to_string(n)+" images. Disconnected input positions: "+missing+"; no partial image saved");
         }
-        if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status)+"; no partial sphere saved");
+        if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status)+"; no partial image saved");
         verifiedCache.baseline.clear();verifiedCache.pairs.clear();
         reportStage("OpenCV: orienting solved sphere and calculating spherical layout");
         auto cameras=stitcher->cameras();
@@ -1805,8 +1812,21 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<cv::Vec3d> originalDirections;
         for(const auto& c:cameras)originalDirections.push_back(cameraDirection(c));
         cv::Vec3d down;bool oriented=false;
-        if(horizontalPanorama)orientHorizontalPanorama(cameras,down,oriented);
-        else orientSphere(cameras,included,targetIds,down,oriented);
+        bool verticalPanorama=horizontalPanorama&&panoramaAxis==1;
+        if(importedPanorama){
+            std::vector<panorama_axis::View> views;
+            for(const auto& camera:cameras){
+                Mat R;camera.R.convertTo(R,CV_64F);
+                panorama_axis::View v;
+                for(int j=0;j<3;++j){v.right[j]=R.at<double>(j,0);v.down[j]=R.at<double>(j,1);v.forward[j]=R.at<double>(j,2);}
+                views.push_back(v);
+            }
+            verticalPanorama=panorama_axis::inferVertical(views);
+        }
+        if(horizontalPanorama){
+            orientHorizontalPanorama(cameras,down,oriented,verticalPanorama);
+            if(!oriented)throw std::runtime_error("Could not establish panorama orientation");
+        }else orientSphere(cameras,included,targetIds,down,oriented);
         reportStage("OpenCV: solving shared ground plane from verified lines and points");
         std::vector<ground::Placement> placements(images.size());
         try{placements=groundModel.solve(cameras,included,sensor,reportStage);}
@@ -1933,7 +1953,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
             f<<"{\"stage\":\""<<stage<<"\",\"orientationApplied\":"<<(oriented?"true":"false")
-             <<",\"orientationMethod\":\""<<(horizontalPanorama?"horizontal camera ring and camera down axes":"middle-ring plane with upper/lower sign")<<"\",\"relativeCameraGeometryChanged\":false"
+             <<",\"orientationMethod\":\""<<(horizontalPanorama?(verticalPanorama?"vertical camera sweep and camera right axes":"horizontal camera sweep and camera down axes"):"middle-ring plane with upper/lower sign")<<"\",\"relativeCameraGeometryChanged\":false"
              <<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.rewFitted>0||localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
              <<",\"sensorDirectionGuidanceAvailable\":false,\"acceptedLocalMeshes\":"<<std::count_if(localDiagnostics.accepted.begin(),localDiagnostics.accepted.end(),[](int n){return n>0;})<<",\"freeFormMeshDisabled\":true,\"boundedMeasuredOffsets\":true"
              <<",\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoveragePlacements\":"<<rejectedCoveragePlacements
@@ -2050,6 +2070,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         Mat nadirDepth;
         for(size_t i=0;i<renderFrames.size();++i)if(renderFrames[i].target==0){nadirDepth=aiDepth[included[i]];break;}
         panorama_resolution::Input panorama;
+        panorama.imported=importedPanorama;
         // Keep the existing small developer preview. The standard sphere and
         // Landscape both sample original JPEGs, but only Landscape crops and
         // derives its final chart scale from camera focal length.
@@ -2064,6 +2085,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 panorama.focal.push_back(cameras[i].focal);
                 const auto d=cameraDirection(cameras[i]);
                 panorama.longitude.push_back(std::atan2(d[0],d[2]));
+                panorama.latitude.push_back(std::asin(std::clamp(d[1],-1.,1.)));
             }
         }
         auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama);
@@ -2145,31 +2167,48 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }catch(const std::exception&){ /* optional AI must not block the original JPEG */ }
         }
         Mat canvas=composed.image;
+        std::unique_ptr<panorama_resolution::MappedMat> upright;
         if(horizontalPanorama){
             reportStage("OpenCV: checking original-resolution panorama coverage");
             const auto& v=composed.viewport;
             const int w=composed.chartWidth,h=composed.chartHeight;
             panorama_crop::Crop crop{0,0,v.width,v.height};
-            if(cv::countNonZero(composed.mask)!=composed.mask.total()){
+            if(importedPanorama||cv::countNonZero(composed.mask)!=composed.mask.total()){
                 // The coarse crop was measured at registration scale. Trim
                 // any subpixel border gaps against the actual full-res mask.
-                std::vector<int> centers;
+                std::vector<int> centers,centerRows;
                 for(double longitude:panorama.longitude){
                     const int x=(panorama_resolution::column(longitude,w)-v.x+w)%w;
                     if(x>=v.width)throw std::runtime_error("Full-resolution panorama lost a captured centre");
                     centers.push_back(x);
                 }
-                crop=panorama_crop::find(v.width,v.height,h/2-v.y,centers,
-                    [&](int x,int y){return composed.mask.ptr<uchar>(y)[x]!=0;},false);
+                if(importedPanorama)for(double latitude:panorama.latitude){
+                    const int y=panorama_resolution::row(latitude,h)-v.y;
+                    if(y<0||y>=v.height)throw std::runtime_error("Full-resolution panorama lost a selected photo centre");
+                    centerRows.push_back(y);
+                }
+                // Imported sets need not include the working horizon.
+                const int horizon=importedPanorama?centerRows.front():h/2-v.y;
+                crop=panorama_crop::find(v.width,v.height,horizon,centers,
+                    [&](int x,int y){return composed.mask.ptr<uchar>(y)[x]!=0;},false,centerRows,!importedPanorama);
             }
-            if(crop.height<std::max(1,h/10)||crop.width<=crop.height)
-                throw std::runtime_error("No fully covered original-resolution panorama across every captured frame. Keep the phone level and recapture.");
+            if(crop.height<2||crop.width<2||(!importedPanorama&&(crop.height<std::max(1,h/10)||crop.width<=crop.height)))
+                throw std::runtime_error(importedPanorama?"No fully covered panorama includes every selected photo. Choose photos with more overlap.":"No fully covered original-resolution panorama across every captured frame. Keep the phone aligned and recapture.");
             const Rect roi(crop.x,crop.y,crop.width,crop.height);
             if(cv::countNonZero(composed.mask(roi))!=crop.area())
                 throw std::runtime_error("Panorama crop contains uncovered pixels");
             canvas=composed.image(roi);
+            if(verticalPanorama){
+                // Exact pixel permutation (no resampling, no extra JPEG encode).
+                // File-backed output avoids a second large heap allocation.
+                reportStage("OpenCV: rotating the vertical panorama upright");
+                upright=std::make_unique<panorama_resolution::MappedMat>(diagnosticRoot,canvas.cols,canvas.rows,canvas.type());
+                cv::rotate(canvas,upright->mat,cv::ROTATE_90_COUNTERCLOCKWISE);
+                canvas=upright->mat;
+            }
             std::ofstream cropReport(diagnosticRoot+"/panorama-crop.json");
             cropReport<<"{\"x\":"<<(v.x+crop.x)%w<<",\"y\":"<<v.y+crop.y<<",\"width\":"<<crop.width<<",\"height\":"<<crop.height
+                <<",\"outputWidth\":"<<canvas.cols<<",\"outputHeight\":"<<canvas.rows<<",\"vertical\":"<<(verticalPanorama?"true":"false")<<",\"imported\":"<<(importedPanorama?"true":"false")
                 <<",\"chartWidth\":"<<w<<",\"chartHeight\":"<<h<<",\"coveredPixels\":"<<crop.area()
                 <<",\"fullResolutionSourceSampling\":true,\"resampledFromPreview\":false,\"renderFocalPx\":"<<w/(2*CV_PI)<<",\"sourceDimensions\":[";
             for(size_t i=0;i<composed.nativeSourceSizes.size();++i){
@@ -2178,7 +2217,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }
             cropReport<<"]}";
             saveReport(2,static_cast<int>(Stitcher::OK),canvas.cols,canvas.rows);
-            reportStage("OpenCV: encoding original-resolution landscape panorama");
+            reportStage("OpenCV: encoding original-resolution panorama");
         }
         std::vector<uchar> bytes;
         if(!imencode(".jpg",canvas,bytes,{IMWRITE_JPEG_QUALITY,95}))throw std::runtime_error("JPEG encode failed");

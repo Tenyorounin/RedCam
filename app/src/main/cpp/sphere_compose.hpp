@@ -748,11 +748,13 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                 }
             }
         });
-        std::vector<int> centers;
+        std::vector<int> centers,centerRows;
         for(double longitude:originals->longitude)centers.push_back(panorama_resolution::column(longitude,planWidth));
-        crop=panorama_crop::find(planWidth,planHeight,planHeight/2,centers,[&](int x,int y){return covered.ptr<uchar>(y)[x]!=0;});
-        if(crop.height<std::max(1,planHeight/10)||crop.width<=crop.height)
-            throw std::runtime_error("No fully covered horizontal panorama across every captured frame. Keep the phone level and recapture.");
+        if(originals->imported)for(double latitude:originals->latitude)centerRows.push_back(panorama_resolution::row(latitude,planHeight));
+        crop=panorama_crop::find(planWidth,planHeight,planHeight/2,centers,[&](int x,int y){return covered.ptr<uchar>(y)[x]!=0;},
+            true,centerRows,!originals->imported);
+        if(crop.height<2||crop.width<2||(!originals->imported&&(crop.height<std::max(1,planHeight/10)||crop.width<=crop.height)))
+            throw std::runtime_error(originals->imported?"No fully covered crop includes every selected photo. Choose photos with more overlap.":"No fully covered panorama across every captured frame. Keep the phone aligned and recapture.");
     }
     std::vector<double> nativeFocal;
     if(originals){
@@ -779,7 +781,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         const int top=int(std::ceil(crop.y*scale));
         const int bottom=int(std::floor((crop.y+crop.height)*scale));
         viewport={left%width,top,std::min(width,right-left),bottom-top};
-        if(viewport.width<=viewport.height||viewport.height<1||
+        if((!originals->imported&&viewport.width<=viewport.height)||viewport.width<1||viewport.height<1||
            viewport.width>65500||viewport.height>65500||viewport.area()>std::numeric_limits<int>::max())
             throw std::runtime_error("Full-resolution panorama exceeds the JPEG raster limits");
         report("OpenCV: rendering original-resolution panorama "+std::to_string(viewport.width)+" x "+std::to_string(viewport.height));
