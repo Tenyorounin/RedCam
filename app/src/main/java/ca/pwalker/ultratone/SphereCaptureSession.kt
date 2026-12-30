@@ -158,6 +158,13 @@ internal class SphereCaptureSession(
         SphereProcessingJob.importPanorama(host.applicationContext,uris,returnMode)
         observeProcessing()
     }
+    fun repairSphere(request:SphereRepairImport.Request,previousMode:ReferenceRenderer.Mode){
+        check(!processing&&!busy&&!entered)
+        returnMode=previousMode;entered=true;horizontal=false
+        container.visibility=View.VISIBLE;processing=true
+        SphereProcessingJob.repairSphere(host.applicationContext,request,returnMode)
+        observeProcessing()
+    }
     fun restoreProcessing(snapshot:SphereProcessingJob.Snapshot){
         check(!entered && !processing)
         entered=true

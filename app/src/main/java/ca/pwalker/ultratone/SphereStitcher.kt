@@ -444,9 +444,15 @@ object SphereStitcher {
             saveAttributes()
         }
     }
-    private fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int){
+    internal fun writeSphereMetadata(out:File,width:Int,height:Int,count:Int,view:Map<String,Double> = emptyMap()){
         writeGalleryExif(out)
-        val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" GPano:CaptureSoftware="UltraTone" GPano:StitchingSoftware="UltraTone" GPano:SourcePhotosCount="$count" GPano:InitialViewPitchDegrees="0" GPano:InitialViewRollDegrees="0" GPano:InitialHorizontalFOVDegrees="75" xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
+        val pitch=view["InitialViewPitchDegrees"]?:0.0
+        val roll=view["InitialViewRollDegrees"]?:0.0
+        val fov=view["InitialHorizontalFOVDegrees"]?.takeIf{it in 1.0..179.0}?:75.0
+        fun numeric(value:Double)=if(value==value.toInt().toDouble())value.toInt().toString() else value.toString()
+        val extra=listOf("PoseHeadingDegrees","PosePitchDegrees","PoseRollDegrees","InitialViewHeadingDegrees")
+            .mapNotNull{key->view[key]?.takeIf{it.isFinite()&&abs(it)<=360.0}?.let{" GPano:"+key+"=\""+numeric(it)+"\""}}.joinToString("")
+        val xmp="""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" GPano:CaptureSoftware="UltraTone" GPano:StitchingSoftware="UltraTone" GPano:SourcePhotosCount="$count" GPano:InitialViewPitchDegrees="${numeric(pitch)}" GPano:InitialViewRollDegrees="${numeric(roll)}" GPano:InitialHorizontalFOVDegrees="${numeric(fov)}"$extra xmlns:GPano="http://ns.google.com/photos/1.0/panorama/" GPano:ProjectionType="equirectangular" GPano:UsePanoramaViewer="True" GPano:FullPanoWidthPixels="$width" GPano:FullPanoHeightPixels="$height" GPano:CroppedAreaImageWidthPixels="$width" GPano:CroppedAreaImageHeightPixels="$height" GPano:CroppedAreaLeftPixels="0" GPano:CroppedAreaTopPixels="0"/></rdf:RDF></x:xmpmeta>"""
         val header="http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
         val payload=header+xmp.toByteArray(Charsets.UTF_8)
         require(payload.size+2<=65535)

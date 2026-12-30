@@ -60,6 +60,10 @@ internal object SphereProcessingJob {
         require(selected.size in 2..5)
         start(context,ReferenceRenderer.Mode.LANDSCAPE,returnMode,"Preparing photos"){worker->worker.importPanorama(selected)}
     }
+    fun repairSphere(context:Context,request:SphereRepairImport.Request,returnMode:ReferenceRenderer.Mode){
+        require(request.photos.isNotEmpty()&&request.photos.size<=12)
+        start(context,ReferenceRenderer.Mode.SPHERE,returnMode,"Preparing Photo Sphere repair"){worker->worker.repairSphere(request)}
+    }
     fun reprocess(context:Context,uri:Uri,returnMode:ReferenceRenderer.Mode){
         start(context,ReferenceRenderer.Mode.SPHERE,returnMode,"Reading dataset"){worker->worker.reprocess(uri)}
     }
@@ -240,6 +244,58 @@ private class SphereProcessingWorker(private val context:Context, private val st
             // not export duplicate source sets; only save the final result.
             work.deleteRecursively()
         }
+    }
+
+    fun repairSphere(request:SphereRepairImport.Request):SphereProcessingJob.Result {
+        val work=File(cacheDir,"sphere-repair-"+java.util.UUID.randomUUID()).apply{check(mkdirs())}
+        val output=File(work,"result.jpg")
+        try{
+            stage("Preparing existing Photo Sphere")
+            val g=SphereRepairImport.readGeometry(context,request.sphere)
+            importFrame(request.sphere,work,0)
+            fun frame(index:Int)=File(work,"frame-$index.jpg").takeIf{it.isFile}?:File(work,"frame-$index.png")
+            val photos=request.photos.distinct().filter{it!=request.sphere}
+            require(photos.size in 1..12){"Select 1 to 12 repair photos"}
+            val files=ArrayList<String>()
+            for((i,uri) in photos.withIndex()){
+                stage("Preparing repair photos "+(i+1)+"/"+photos.size)
+                importFrame(uri,work,i+1);files.add(frame(i+1).absolutePath)
+            }
+            SphereNative.repairSphere(frame(0).absolutePath,files.toTypedArray(),g.native(),request.marks,
+                output.absolutePath,work.absolutePath,options.aiGapCleanup,SphereNative.StageReporter{stage(it)})
+            val result=JSONObject(File(work,"repair.json").readText())
+            val used=result.getJSONArray("included").length()
+            check(used>0){"No repair photographs were registered"}
+            fun validate(file:File){
+                val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
+                android.graphics.BitmapFactory.decodeFile(file.absolutePath,bounds)
+                check(file.length()>0&&bounds.outWidth==g.width&&bounds.outHeight==g.height){"Invalid Photo Sphere repair output"}
+            }
+            validate(output)
+            SphereStitcher.writeSphereMetadata(output,g.width,g.height,(g.sourceCount+used).coerceAtLeast(used),g.view)
+            val baseline=File(work,"ai-baseline.png");val coverage=File(work,"ai-coverage-full.png");val safe=File(work,"ai-recovery-mask.png")
+            if(baseline.isFile&&coverage.isFile&&safe.isFile){
+                var candidate:File?=null
+                try{
+                    stage("Local AI: repairing small remaining gaps")
+                    val temp=File.createTempFile("sphere-repair-ai-",".jpg",work)
+                    candidate=temp
+                    if(SphereInpainting.repair(context,baseline,coverage,safe,null,temp,JSONObject(),stage,recoveryOnly=true,jpegQuality=100)){
+                        validate(temp)
+                        SphereStitcher.writeSphereMetadata(temp,g.width,g.height,(g.sourceCount+used).coerceAtLeast(used),g.view)
+                        android.system.Os.rename(temp.absolutePath,output.absolutePath)
+                    }
+                }catch(e:Exception){android.util.Log.w("UltraToneSphere","Optional repair AI unavailable",e)}
+                catch(e:OutOfMemoryError){android.util.Log.w("UltraToneSphere","Optional repair AI out of memory")}
+                finally{candidate?.delete()}
+            }
+            stage("Saving repaired Photo Sphere")
+            val saved=publishSphere(output,"UltraTone-sphere-repaired-"+System.currentTimeMillis()+".jpg",null,false)
+            val label="Repaired Photo Sphere saved ("+used+"/"+photos.size+" photos used)"
+            return SphereProcessingJob.Result(if(saved.isPublic)label else "Gallery save failed; repaired sphere retained",saved.uri)
+        }catch(e:Exception){
+            return SphereProcessingJob.Result("Photo Sphere repair failed: "+(e.message?:"Could not repair the selected sphere"),null)
+        }finally{work.deleteRecursively()}
     }
 
     fun capture(work:File,panorama:Boolean):SphereProcessingJob.Result {

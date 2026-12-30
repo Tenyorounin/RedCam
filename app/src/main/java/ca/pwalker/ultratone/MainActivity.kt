@@ -222,6 +222,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var sphereStop: TextView
     private lateinit var sphereUndo: TextView
     private lateinit var panoramaImport: TextView
+    private lateinit var sphereRepair: TextView
+    private var repairBaseUri:Uri?=null
+    private var repairMarks=FloatArray(0)
     private var previousSphereMode=ReferenceRenderer.Mode.DAY
     private val sphereBackCallback=object: androidx.activity.OnBackPressedCallback(false){
         override fun handleOnBackPressed(){ requestSphereBack() }
@@ -241,6 +244,69 @@ class MainActivity : ComponentActivity() {
                 }else if(!isSweepMode())enterSphereMode(ReferenceRenderer.Mode.LANDSCAPE,importPhotos=selected)
             }
         }
+    }
+    private val repairSpherePicker=registerForActivityResult(ActivityResultContracts.PickVisualMedia()){uri->
+        if(uri!=null&&!isBusy&&!longExposureHoldActive&&!isSweepMode()){
+            repairBaseUri=uri;repairMarks=FloatArray(0)
+            showSphereRepairSelection(uri)
+        }else{repairBaseUri=null;repairMarks=FloatArray(0)}
+    }
+    private val repairPhotosPicker=registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(12)){photos->
+        val base=repairBaseUri
+        val marks=repairMarks
+        repairBaseUri=null;repairMarks=FloatArray(0)
+        if(base!=null&&photos.isNotEmpty()&&!isBusy&&!longExposureHoldActive&&!isSweepMode()){
+            val selected=photos.distinct().filter{it!=base}
+            if(selected.size !in 1..12)message("Select 1 to 12 overlapping repair photos, not the Photo Sphere itself")
+            else enterSphereMode(repairRequest=SphereRepairImport.Request(base,selected,marks))
+        }
+    }
+    private fun launchSphereRepair(){
+        if(!isSweepMode()||activeMode!=ReferenceRenderer.Mode.SPHERE||!sphereSession.canLeave)return
+        moreMenuExpanded=false;updateMoreMenu()
+        // Use the existing discard confirmation when a capture has started;
+        // entering repair never silently deletes captured frames.
+        sphereSession.requestLeave{
+            leaveSphereMode(previousSphereMode)
+            repairSpherePicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
+    }
+    private fun showSphereRepairSelection(uri:Uri){
+        setStatusMessage("Loading Photo Sphere",3000L)
+        Thread{
+            val loaded=runCatching{SphereRepairImport.preview(applicationContext,uri)}
+            runOnUiThread{
+                if(isDestroyed||isFinishing||repairBaseUri!=uri){loaded.getOrNull()?.bitmap?.recycle();return@runOnUiThread}
+                val preview=loaded.getOrElse{
+                    repairBaseUri=null
+                    message(it.message?:"Cannot open Photo Sphere")
+                    return@runOnUiThread
+                }
+                val marks=SphereRepairMarkView(this,preview)
+                val content=LinearLayout(this).apply{
+                    orientation=LinearLayout.VERTICAL
+                    setPadding(dp(16),dp(12),dp(16),0)
+                    addView(TextView(this@MainActivity).apply{
+                        text="Black gaps are detected automatically. Tap any damaged area you also want to replace."
+                        setTextColor(Color.WHITE);textSize=14f
+                    })
+                    addView(marks,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
+                }
+                var next=false
+                val dialog=android.app.AlertDialog.Builder(this).setTitle("Repair Photo Sphere")
+                    .setView(content)
+                    .setPositiveButton("Add photos"){_,_->
+                        next=true;repairMarks=marks.selections()
+                        repairPhotosPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }.setNeutralButton("Clear",null).setNegativeButton("Cancel",null)
+                    .setOnDismissListener{
+                        marks.release()
+                        if(!next){repairBaseUri=null;repairMarks=FloatArray(0)}
+                    }.create()
+                dialog.show()
+                dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener{marks.clearMarks()}
+            }
+        }.start()
     }
     private lateinit var nightCaptureIndicator: LinearLayout
     private lateinit var bottomPanel: LinearLayout
@@ -306,6 +372,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(android.R.style.Theme_Material_NoActionBar)
         super.onCreate(savedInstanceState)
+        repairBaseUri=savedInstanceState?.getString("sphereRepairBase")?.let(Uri::parse)
+        repairMarks=savedInstanceState?.getFloatArray("sphereRepairMarks")?:FloatArray(0)
         cameraExecutor = Executors.newSingleThreadExecutor()
         analysisExecutor = Executors.newSingleThreadExecutor()
         photoProcessingExecutor = PhotoProcessingService.executor
@@ -327,6 +395,12 @@ class MainActivity : ComponentActivity() {
         if(stitch!=null){
             enterSphereMode(stitch.mode,restore=stitch)
         }else openOrdinaryCamera(offerHelp=true)
+    }
+
+    override fun onSaveInstanceState(outState:Bundle){
+        super.onSaveInstanceState(outState)
+        repairBaseUri?.let{outState.putString("sphereRepairBase",it.toString())}
+        outState.putFloatArray("sphereRepairMarks",repairMarks)
     }
 
     private fun openOrdinaryCamera(offerHelp:Boolean=false){
@@ -445,7 +519,11 @@ class MainActivity : ComponentActivity() {
             if(sphereSession.canImportPanorama)
                 panoramaPhotoPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         }.apply {contentDescription="Select 2 to 5 overlapping photos to stitch";textSize=12f;visibility=View.GONE}
-        for(button in listOf(sphereStop,sphereUndo,panoramaImport))sphereControls.addView(button)
+        sphereRepair=pill("Repair sphere"){launchSphereRepair()}.apply{
+            contentDescription="Load an existing Photo Sphere and add repair photos"
+            textSize=12f;visibility=View.GONE
+        }
+        for(button in listOf(sphereStop,sphereUndo,panoramaImport,sphereRepair))sphereControls.addView(button)
         overlay.addView(sphereControls,FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP))
 
         bottomPanel = LinearLayout(this).apply {
@@ -790,10 +868,10 @@ class MainActivity : ComponentActivity() {
         if(::sphereControls.isInitialized){
             sphereControls.orientation=if(landscape)LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             sphereControls.layoutParams=if(landscape)
-                FrameLayout.LayoutParams(dp(76),dp(104),Gravity.START or Gravity.CENTER_VERTICAL).apply{marginStart=dp(12)}
+                FrameLayout.LayoutParams(dp(76),dp(if(activeMode==ReferenceRenderer.Mode.SPHERE)148 else 104),Gravity.START or Gravity.CENTER_VERTICAL).apply{marginStart=dp(12)}
             else FrameLayout.LayoutParams(-1,dp(38),Gravity.TOP).apply{topMargin=dp(52);marginStart=dp(12);marginEnd=dp(12)}
-            for(button in listOf(sphereStop,sphereUndo,panoramaImport))
-                button.layoutParams=if(landscape&&button===panoramaImport)LinearLayout.LayoutParams(-1,dp(42))
+            for(button in listOf(sphereStop,sphereUndo,panoramaImport,sphereRepair))
+                button.layoutParams=if(landscape&&(button===panoramaImport||button===sphereRepair))LinearLayout.LayoutParams(-1,dp(42))
                 else if(landscape)LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(3);bottomMargin=dp(3)}
                 else LinearLayout.LayoutParams(0,-1,1f).apply{marginStart=dp(3);marginEnd=dp(3)}
         }
@@ -1624,7 +1702,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun enterSphereMode(mode:ReferenceRenderer.Mode=ReferenceRenderer.Mode.SPHERE,zip:Uri?=null,
-                                restore:SphereProcessingJob.Snapshot?=null,importPhotos:List<Uri>?=null){
+                                restore:SphereProcessingJob.Snapshot?=null,importPhotos:List<Uri>?=null,repairRequest:SphereRepairImport.Request?=null){
         if((isSweepMode()&&sphereSession.entered)||isBusy||longExposureHoldActive)return
         if(restore!=null)previousSphereMode=restore.returnMode
         else if(!isSweepMode())previousSphereMode=activeMode
@@ -1656,6 +1734,8 @@ class MainActivity : ComponentActivity() {
             sphereSession.restoreProcessing(restore)
         }else if(importPhotos!=null){
             sphereSession.importPanorama(importPhotos,previousSphereMode)
+        }else if(repairRequest!=null){
+            sphereSession.repairSphere(repairRequest,previousSphereMode)
         }else if(zip==null){
             sphereSession.enter(cameraProvider,mode==ReferenceRenderer.Mode.LANDSCAPE,previousSphereMode)
             if(cameraProvider==null){
@@ -1774,6 +1854,13 @@ class MainActivity : ComponentActivity() {
             moreButton.isEnabled=!blocked
             val importingAvailable=activeMode==ReferenceRenderer.Mode.LANDSCAPE&&sphereSession.canImportPanorama
             panoramaImport.visibility=if(importingAvailable)View.VISIBLE else View.GONE
+            val repairAvailable=activeMode==ReferenceRenderer.Mode.SPHERE&&sphereSession.canLeave
+            if(sphereControls.orientation==LinearLayout.VERTICAL){
+                val wanted=dp(if(activeMode==ReferenceRenderer.Mode.SPHERE)148 else 104)
+                if(sphereControls.layoutParams.height!=wanted)sphereControls.layoutParams=sphereControls.layoutParams.apply{height=wanted}
+            }
+            sphereRepair.visibility=if(activeMode==ReferenceRenderer.Mode.SPHERE)View.VISIBLE else View.GONE
+            sphereRepair.isEnabled=repairAvailable;sphereRepair.alpha=if(repairAvailable)1f else .42f
             // In idle panorama mode, Import occupies the sweep controls; Stop/Undo
             // appear as soon as capture starts. The camera shutter still starts capture.
             sphereStop.visibility=if(importingAvailable)View.GONE else View.VISIBLE

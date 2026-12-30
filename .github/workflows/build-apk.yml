@@ -44,6 +44,9 @@ jobs:
       - name: Test Photo Sphere recovery policy
         run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/sphere_recovery_policy_test.cpp -o /tmp/sphere-recovery-test && /tmp/sphere-recovery-test
 
+      - name: Test Photo Sphere repair geometry
+        run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/sphere_repair_math_test.cpp -o /tmp/sphere-repair-test && /tmp/sphere-repair-test
+
       - name: Verify colour rendering and build UltraTone release APK
         run: gradle --no-daemon :app:testReleaseUnitTest :app:assembleRelease
 

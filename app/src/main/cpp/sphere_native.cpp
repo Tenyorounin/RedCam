@@ -155,6 +155,7 @@ struct GeometricLink {
 #include "sphere_poles.hpp"
 #include "sphere_compose.hpp"
 #include "sphere_partial_recovery.hpp"
+#include "sphere_repair.hpp"
 struct VerifiedMatchCache {
     std::vector<GeometricLink> geometry;
     std::vector<cv::detail::ImageFeatures> baseline;
@@ -2430,6 +2431,29 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_recover
             if(env->ExceptionCheck())throw std::runtime_error("Recovery progress callback failed");
         };
         sphere_partial::recover(files,width,str(env,output),str(env,diagnosticDir),data,ai,stage);
+    }catch(const std::exception& e){
+        if(!env->ExceptionCheck())env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_repairSphere(
+        JNIEnv* env,jobject,jstring base,jobjectArray paths,jintArray geometry,jfloatArray marks,
+        jstring output,jstring root,jboolean ai,jobject reporter){
+    try{
+        std::vector<std::string> files;
+        for(int i=0;i<env->GetArrayLength(paths);++i){
+            auto p=(jstring)env->GetObjectArrayElement(paths,i);files.push_back(str(env,p));env->DeleteLocalRef(p);
+        }
+        std::vector<int> g(env->GetArrayLength(geometry));env->GetIntArrayRegion(geometry,0,g.size(),g.data());
+        std::vector<float> points(env->GetArrayLength(marks));if(!points.empty())env->GetFloatArrayRegion(marks,0,points.size(),points.data());
+        jclass cls=env->GetObjectClass(reporter);jmethodID update=env->GetMethodID(cls,"update","(Ljava/lang/String;)V");env->DeleteLocalRef(cls);
+        if(env->ExceptionCheck()||!update)return;
+        StageReporter stage=[&](const std::string& msg){
+            auto text=env->NewStringUTF(msg.c_str());if(!text)throw std::runtime_error("Repair progress allocation failed");
+            env->CallVoidMethod(reporter,update,text);env->DeleteLocalRef(text);
+            if(env->ExceptionCheck())throw std::runtime_error("Repair progress callback failed");
+        };
+        sphere_repair::repair(str(env,base),files,g,points,str(env,output),str(env,root),ai,stage);
     }catch(const std::exception& e){
         if(!env->ExceptionCheck())env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());
     }

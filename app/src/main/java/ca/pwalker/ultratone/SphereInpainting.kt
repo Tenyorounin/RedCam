@@ -38,7 +38,7 @@ internal object SphereInpainting {
         BitmapFactory.Options().apply{inPreferredConfig=Bitmap.Config.RGB_565})
 
     fun repair(context:Context,baseline:File,coverage:File,sceneRepair:File?,nadirRepair:File?,candidate:File,
-               report:JSONObject,progress:(String)->Unit,recoveryOnly:Boolean=false):Boolean {
+               report:JSONObject,progress:(String)->Unit,recoveryOnly:Boolean=false,jpegQuality:Int=95):Boolean {
         val started=android.os.SystemClock.elapsedRealtime()
         val image=BitmapFactory.decodeFile(baseline.absolutePath,BitmapFactory.Options().apply{inMutable=true})
             ?:error("Invalid lossless sphere input")
@@ -143,7 +143,7 @@ internal object SphereInpainting {
             if(filled+sceneFilled+nadirFilled==0){report.put("status","no_safe_repair");return false}
             // Encode once. Outside the explicit repair masks, retain the
             // lossless native baseline exactly.
-            candidate.outputStream().use{check(image.compress(Bitmap.CompressFormat.JPEG,95,it)){"AI JPEG encode failed"}}
+            candidate.outputStream().use{check(image.compress(Bitmap.CompressFormat.JPEG,jpegQuality.coerceIn(90,100),it)){"AI JPEG encode failed"}}
             return candidate.length()>0
         }finally{image.recycle()}
     }
