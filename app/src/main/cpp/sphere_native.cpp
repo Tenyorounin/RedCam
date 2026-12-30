@@ -36,6 +36,7 @@ static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s
 // These wrappers only report stages while preserving OpenCV's native algorithms.
 using StageReporter = std::function<void(const std::string&)>;
 #include "sphere_match_recovery.hpp"
+#include "sphere_natural_tracks.hpp"
 
 // Use the same OpenCV SIFT descriptors; only increase detector sensitivity on
 // low-feature images. No pose input, image correction or invented features.
@@ -155,6 +156,7 @@ struct GeometricLink {
 #include "sphere_poles.hpp"
 #include "sphere_compose.hpp"
 #include "sphere_partial_recovery.hpp"
+#include "sphere_progressive_recovery.hpp"
 #include "sphere_repair.hpp"
 #include "coach_native.hpp"
 struct VerifiedMatchCache {
@@ -372,7 +374,7 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     void recoverGuided(const Features& features,Matches& pairs,std::vector<int>& connected,std::vector<PairLog>& logs){
         if(!guide_||guide_->edges.empty())return;
         const int n=int(features.size());
-        struct Bridge {int a,b;double score;size_t log;cv::detail::MatchesInfo forward,reverse;};
+        struct Bridge {int a,b;double score;size_t log;cv::detail::MatchesInfo forward,reverse;bool corroborated=false;};
         std::vector<Bridge> bridges;
         for(const auto& e:guide_->edges){
             if(e.a<0||e.b<0||e.a>=n||e.b>=n||e.a==e.b||e.H.empty()||e.tracks.size()!=e.inliers.size())continue;
@@ -398,7 +400,7 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
                 for(auto& d:reverse.matches)std::swap(d.queryIdx,d.trainIdx);
                 if(valid){
                     double score=p.inliers*p.ratio*std::sqrt(std::min(p.coverageA,p.coverageB));
-                    bridges.push_back({e.a,e.b,score,logs.size(),m,reverse});
+                    bridges.push_back({e.a,e.b,score,logs.size(),m,reverse,e.corroborated});
                     p.reason="validated_guided_candidate";
                 }
             }
@@ -422,6 +424,14 @@ class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
                 found=true;break;
             }
             if(!found)break;
+        }
+        // The progressive tracker independently confirmed these additional
+        // anchor links in a common pose chart. Keep them for global bundle
+        // adjustment rather than reducing successful recovery to a tree.
+        std::vector<uchar> core(n,0);for(int i:connected)core[i]=1;
+        for(const auto& b:bridges)if(b.corroborated&&core[b.a]&&core[b.b]&&pairs[b.a*n+b.b].H.empty()){
+            pairs[b.a*n+b.b]=b.forward;pairs[b.b*n+b.a]=b.reverse;
+            logs[b.log].accepted=true;logs[b.log].reason="accepted_independent_anchor_confirmation";
         }
     }
 public:
@@ -1878,9 +1888,19 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                     }
                     reportStage("OpenCV: increasing feature density for disconnected images and their expected neighbors");
                     if(fullLayout&&calibration.size()==size_t(n*10)){
-                        reportStage("OpenCV: searching actual overlaps using recorded camera attitude");
-                        try{guided=match_recovery::prepare(images,calibration,expectedOverlap,included,reportStage);}
-                        catch(const cv::Exception&){reportStage("OpenCV: pose-guided pixel tracking unavailable; retaining descriptor recovery");}
+                        reportStage("OpenCV: searching actual overlaps from the verified image component");
+                        try {
+                            sphere_partial::ProgressiveStats progress;
+                            if(verifiedCache.bestSize>=2)
+                                guided=sphere_partial::prepareProgressive(images,calibration,expectedOverlap,included,
+                                    verifiedCache.recoveryFeatures,verifiedCache.recoveryPairs,reportStage,progress);
+                            else guided=match_recovery::prepare(images,calibration,expectedOverlap,included,reportStage);
+                            std::ofstream g(recoverySeed+".progressive.json");g<<"{\"seed\":"<<progress.seed
+                              <<",\"initialFrames\":"<<progress.initial<<",\"newFrames\":"<<progress.linked
+                              <<",\"testedOverlaps\":"<<progress.tested<<",\"naturalTrackAdditions\":"<<progress.natural
+                              <<",\"verifiedLinks\":"<<progress.links<<",\"corroboratedLinks\":"<<progress.corroborated
+                              <<",\"rotationUpdates\":"<<progress.rotationUpdates<<"}";
+                        }catch(const cv::Exception&){reportStage("OpenCV: progressive pixel tracking unavailable; retaining descriptor recovery");}
                     }
                 }else reportStage("OpenCV: retrying camera initialization with verified matches");
             }

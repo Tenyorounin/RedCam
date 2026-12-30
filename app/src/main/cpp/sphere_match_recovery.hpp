@@ -4,7 +4,7 @@
 // independently tracked, real image corners, not a sensor-generated match.
 namespace match_recovery {
 struct Track {int a=-1,b=-1;float correlation=0;};
-struct Edge {int a=-1,b=-1;std::vector<Track> tracks;cv::Mat H;std::vector<uchar> inliers;int held=0,heldGood=0;};
+struct Edge {int a=-1,b=-1;std::vector<Track> tracks;cv::Mat H;std::vector<uchar> inliers;int held=0,heldGood=0;bool corroborated=false;};
 struct Data {
     std::vector<std::vector<cv::Point2f>> points;
     std::vector<Edge> edges;

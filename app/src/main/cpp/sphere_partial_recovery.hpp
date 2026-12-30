@@ -202,6 +202,8 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         <<",\"missingPixels\":"<<(width*height-covered)<<",\"outputWidth\":"<<width<<",\"outputHeight\":"<<height;
     std::ifstream geometry(root+"/recovery-cameras.txt.geometry.json");
     if(geometry){std::ostringstream data;data<<geometry.rdbuf();if(!data.str().empty())json<<",\"visualRecovery\":"<<data.str();}
+    std::ifstream progressive(root+"/recovery-cameras.txt.progressive.json");
+    if(progressive){std::ostringstream data;data<<progressive.rdbuf();if(!data.str().empty())json<<",\"progressiveRecovery\":"<<data.str();}
     json<<"}";
 }
 }
