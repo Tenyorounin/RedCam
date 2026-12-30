@@ -46,7 +46,7 @@ public:
         net.setPreferableTarget(dnn::DNN_TARGET_CPU);
         if(net.empty())throw std::runtime_error("empty subject detector");
     }
-    std::vector<SubjectBox> detect(const Frame& frame,int id,Rect crop){
+    std::vector<SubjectBox> detect(const Frame& frame,int id,Rect crop,bool allClasses=false){
         constexpr int side=416;
         auto& im=*frame.image;
         crop&=Rect(0,0,im.cols,im.rows);
@@ -93,7 +93,7 @@ public:
             for(int k=0;k<l.n;++k){
                 const float* c=l.classes.ptr<float>(k);
                 int cls=int(std::max_element(c,c+80)-c);
-                if(!dynamicClass(cls)||!std::isfinite(c[cls])||c[cls]<(cls==0?.34f:.40f))continue;
+                if((!allClasses&&!dynamicClass(cls))||!std::isfinite(c[cls])||c[cls]<(allClasses?.40f:(cls==0?.34f:.40f)))continue;
                 const float* dist=l.dist.ptr<float>(k);float d[4]={};
                 bool valid=true;
                 for(int j=0;j<4;++j){
@@ -111,7 +111,7 @@ public:
                 if(raw.width<=0||raw.height<=0)continue;
                 Rect2f b=raw&Rect2f(float(crop.x),float(crop.y),float(crop.width),float(crop.height));
                 if(b.width<7||b.height<10||b.area()<.55f*raw.area())continue;
-                if(b.area()>.55f*im.total())continue;
+                if(b.area()>(allClasses?.98f:.55f)*im.total())continue;
                 bool clipped=b.x<3||b.y<3||b.br().x>im.cols-4||b.br().y>im.rows-4;
                 bool cropClipped=b.x<crop.x+3||b.y<crop.y+3||b.br().x>crop.br().x-4||b.br().y>crop.br().y-4;
                 boxes.push_back({id,cls,b,c[cls],clipped,cropClipped&&!clipped});

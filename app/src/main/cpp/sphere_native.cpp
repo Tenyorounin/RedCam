@@ -156,6 +156,7 @@ struct GeometricLink {
 #include "sphere_compose.hpp"
 #include "sphere_partial_recovery.hpp"
 #include "sphere_repair.hpp"
+#include "coach_native.hpp"
 struct VerifiedMatchCache {
     std::vector<GeometricLink> geometry;
     std::vector<cv::detail::ImageFeatures> baseline;

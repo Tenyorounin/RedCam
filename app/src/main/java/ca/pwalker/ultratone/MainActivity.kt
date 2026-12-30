@@ -85,8 +85,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var topBar: LinearLayout
     private lateinit var longExposureHint: TextView
-    private lateinit var strength: SeekBar
-    private lateinit var strengthRow: LinearLayout
     private lateinit var exposureRow: LinearLayout
     private lateinit var exposure: SeekBar
     private lateinit var exposureLabel: TextView
@@ -159,7 +157,7 @@ class MainActivity : ComponentActivity() {
     private var livePreviewAvailable = false
     @Volatile private var focusX = 0.5f
     @Volatile private var focusY = 0.5f
-    @Volatile private var styleStrength = 0.75f
+    private val styleStrength = 0.75f // Preserve the established rendering strength.
     private var currentZoomRatio = 1f
     // Keep the user's selection separate from CameraX's temporary 1x state on rebind.
     private var requestedZoomRatio = 1f
@@ -196,6 +194,8 @@ class MainActivity : ComponentActivity() {
     private var thumbnailGeneration = 0
     private lateinit var infinityFocusButton: TextView
     private lateinit var lutButton: TextView
+    private lateinit var coachButton: TextView
+    private lateinit var coach: CoachController
     private var lutPopup: PopupWindow? = null
     private var lutList: LinearLayout? = null
     private var lutScroll: ScrollView? = null
@@ -214,6 +214,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var shadowRecoveryBar: SeekBar
     @Volatile private var shadowRecoveryEnabled = false
     @Volatile private var shadowRecoveryStrength = 0.5f
+    @Volatile private var nightShadowRecoveryEnabled = true
+    @Volatile private var nightShadowRecoveryStrength = 1f
     private lateinit var shutterButton: ImageButton
     private lateinit var thumbnailButton: ImageButton
     private lateinit var zoomRow: LensZoomControl
@@ -387,6 +389,8 @@ class MainActivity : ComponentActivity() {
         vignetteEnabled = getPreferences(MODE_PRIVATE).getBoolean("effect_vignette", false)
         shadowRecoveryEnabled = getPreferences(MODE_PRIVATE).getBoolean("shadow_recovery_enabled", false)
         shadowRecoveryStrength = getPreferences(MODE_PRIVATE).getInt("shadow_recovery_strength", 50).coerceIn(0, 100) / 100f
+        nightShadowRecoveryEnabled = getPreferences(MODE_PRIVATE).getBoolean("night_shadow_recovery_enabled", true)
+        nightShadowRecoveryStrength = getPreferences(MODE_PRIVATE).getInt("night_shadow_recovery_strength", 100).coerceIn(0, 100) / 100f
         lutIntensity = getPreferences(MODE_PRIVATE).getInt("lut_intensity", 100).coerceIn(0, 100) / 100f
         buildScreen()
         restoreLutLibrary()
@@ -488,6 +492,17 @@ class MainActivity : ComponentActivity() {
         lutButton = pill("LUT") { if (lutPopup?.isShowing == true) lutPopup?.dismiss() else showLutPopup() }
         topBar.addView(lutButton, LinearLayout.LayoutParams(dp(50), dp(36)).apply { marginStart = dp(6) })
         updateLutButton()
+        coachButton = pill("Coach") {
+            if (::coach.isInitialized) {
+                if (coach.isActive) coach.close() else {
+                    moreMenuExpanded = false
+                    updateMoreMenu()
+                    lutPopup?.dismiss()
+                    coach.open()
+                }
+            }
+        }.apply { contentDescription = "Open Camera Coach" }
+        topBar.addView(coachButton, LinearLayout.LayoutParams(dp(65), dp(36)).apply { marginStart = dp(6) })
         status = TextView(this).apply {
             textSize = 14f
             gravity = Gravity.CENTER
@@ -554,28 +569,6 @@ class MainActivity : ComponentActivity() {
             })
         }
         bottom.addView(finishRow)
-
-        strengthRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-        }
-        strengthRow.addView(TextView(this).apply { text = "UltraTone Style"; textSize = 12f; setTextColor(0xffd4d4d8.toInt()) })
-        strength = SeekBar(this).apply {
-            max = 100
-            progress = 100
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
-                    styleStrength = value / 100f
-                    if (fromUser) updateStatus()
-                }
-                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(bar: SeekBar?) {
-                    sourceBitmap?.let { renderImported(it) }
-                }
-            })
-        }
-        strengthRow.addView(strength, LinearLayout.LayoutParams(0, dp(36), 1f))
 
         exposureRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -670,13 +663,16 @@ class MainActivity : ComponentActivity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
-                    shadowRecoveryStrength = progress / 100f
+                    if (activeMode == ReferenceRenderer.Mode.NIGHT) nightShadowRecoveryStrength = progress / 100f
+                    else shadowRecoveryStrength = progress / 100f
                     updateShadowRecoveryControls()
                     updateLiveLook()
                 }
                 override fun onStartTrackingTouch(bar: SeekBar?) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar?) {
-                    getPreferences(MODE_PRIVATE).edit().putInt("shadow_recovery_strength", (shadowRecoveryStrength * 100f + 0.5f).toInt()).apply()
+                    getPreferences(MODE_PRIVATE).edit().putInt(
+                        if (activeMode == ReferenceRenderer.Mode.NIGHT) "night_shadow_recovery_strength" else "shadow_recovery_strength",
+                        (selectedShadowStrength() * 100f + 0.5f).toInt()).apply()
                     sourceBitmap?.let { renderImported(it) }
                 }
             })
@@ -761,8 +757,10 @@ class MainActivity : ComponentActivity() {
             isClickable = true // Consume gaps and padding instead of focusing the preview behind the menu.
             visibility = View.GONE
         }
-        moreMenuPanel.addView(strengthRow)
         moreMenuPanel.addView(exposureRow)
+        moreMenuPanel.addView(shadowRecoveryRow, LinearLayout.LayoutParams(-1, dp(36)).apply {
+            topMargin = dp(2); bottomMargin = dp(2)
+        })
         photoQualityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(detailMergeButton, LinearLayout.LayoutParams(0,dp(32),1f))
@@ -780,9 +778,6 @@ class MainActivity : ComponentActivity() {
         moreMenuPanel.addView(creativeEffectsRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(32)
         ).apply { topMargin = dp(2); bottomMargin = dp(2) })
-        moreMenuPanel.addView(shadowRecoveryRow, LinearLayout.LayoutParams(-1, dp(36)).apply {
-            topMargin = dp(2); bottomMargin = dp(2)
-        })
         helpButtons = LinearLayout(this).apply {
             addView(pill("User guide") { showUserGuide() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f).apply { marginEnd = dp(6) })
             addView(pill("Quick tutorial") { startTutorial() }.apply { textSize = 10f }, LinearLayout.LayoutParams(0, dp(26), 1f))
@@ -800,6 +795,12 @@ class MainActivity : ComponentActivity() {
         overlay.addView(bottom, FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
         bottomPanel.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             if (resources.configuration.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+                val statusLp = status.layoutParams as? FrameLayout.LayoutParams
+                val statusMargin = bottom - top + dp(18)
+                if (statusLp != null && statusLp.bottomMargin != statusMargin) {
+                    statusLp.bottomMargin = statusMargin
+                    status.layoutParams = statusLp
+                }
                 val lp = moreMenuPanel.layoutParams as? FrameLayout.LayoutParams
                 val margin = bottom - top + dp(24)
                 if (lp != null && lp.bottomMargin != margin) {
@@ -830,6 +831,15 @@ class MainActivity : ComponentActivity() {
         overlay.addView(landscapeActions, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.BOTTOM
         ).apply { marginStart = dp(66); bottomMargin = dp(12) })
+        coach = CoachController(this, root, overlay, previewView,
+            frameRect = { fitCenterContentRect(previewView.width, previewView.height, previewContentAspectRatio()) },
+            mode = { activeMode.name },
+            eligible = { !isSweepMode() && previewView.visibility == View.VISIBLE && !isBusy &&
+                !longExposureHoldActive && PhotoProcessingService.pendingCount == 0 && !moreMenuExpanded },
+            onActiveChanged = { active ->
+                coachButton.setTextColor(if (active) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
+                coachButton.contentDescription = if (active) "Close Camera Coach" else "Open Camera Coach"
+            })
         applyCameraControlLayout(resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
@@ -899,6 +909,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        if (::coach.isInitialized) coach.layout(landscape)
         applyStatusPlacement(landscape)
         updateLongExposureHint()
         applyControlSizing(landscape)
@@ -914,9 +925,11 @@ class MainActivity : ComponentActivity() {
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply { bottomMargin = dp(12) })
         } else {
-            topBar.addView(status, LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginStart = dp(12); marginEnd = dp(12) })
+            // The extra Coach control must not compress capture/save messages.
+            controlOverlay.addView(status, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = bottomPanel.height.takeIf { it > 0 }?.plus(dp(18)) ?: dp(160) })
         }
     }
 
@@ -1580,7 +1593,7 @@ class MainActivity : ComponentActivity() {
                 }
                 return
             }
-            val colorized = ReferenceRenderer.render(oriented, styleStrength, mode, currentZoomRatio, activeFinish, currentEffects(livePreview = true))
+            val colorized = ReferenceRenderer.render(oriented, styleStrength, mode, currentZoomRatio, activeFinish, currentEffects(livePreview = true, mode = mode))
             styled = colorized
             oriented.recycle()
             var output: Bitmap = colorized
@@ -1634,6 +1647,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun switchCamera() {
+        if (::coach.isInitialized) coach.rescan()
         requestedZoomRatio = 1f
         lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
         if (lensFacing == CameraSelector.LENS_FACING_FRONT && activeMode == ReferenceRenderer.Mode.NIGHT) {
@@ -1687,6 +1701,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyOrdinaryMode(mode:ReferenceRenderer.Mode){
+        if (::coach.isInitialized && mode != activeMode) coach.rescan()
         activeMode = mode
         updateFlashButtonAvailability()
         updateDetailMergeButton()
@@ -1819,6 +1834,8 @@ class MainActivity : ComponentActivity() {
     private fun updateSphereControls(){
         if(!::sphereSession.isInitialized||!::sphereControls.isInitialized||!::shutterButton.isInitialized)return
         val sphere=isSweepMode()
+        if (::coachButton.isInitialized) coachButton.visibility = if (sphere || sourceBitmap != null) View.INVISIBLE else View.VISIBLE
+        if (sphere && ::coach.isInitialized) coach.close()
         if(sphereSession.isProcessing){
             // Do not measure/rebuild a hidden camera screen or keep a preview
             // surface alive during the memory-intensive offline stitch.
@@ -1907,7 +1924,7 @@ class MainActivity : ComponentActivity() {
     private fun updateLiveLook() {
         if(isSweepMode())return
         try {
-            liveCameraEffect?.setLook(activeMode, activeFinish, styleStrength, currentZoomRatio, nightEnhancementEnabled, infinityFocusEnabled, currentEffects(), bokehLevel == PortraitBlur.RINGS)
+            liveCameraEffect?.setLook(activeMode, activeFinish, styleStrength, currentZoomRatio, nightEnhancementEnabled, infinityFocusEnabled, currentEffects(), activeMode == ReferenceRenderer.Mode.CLOSE_UP && bokehLevel == PortraitBlur.RINGS)
         } catch (e: Exception) {
             // A device that cannot bind the FP16 atlas uses the same reduced LUT
             // in the CPU viewfinder. Still captures retain the original cube.
@@ -2025,6 +2042,8 @@ class MainActivity : ComponentActivity() {
         thumbnailButton.visibility = visibility
         moreButton.visibility = visibility
         switchCameraButton.visibility = visibility
+        if (::coachButton.isInitialized) coachButton.visibility = visibility
+        if (!cameraVisible && ::coach.isInitialized) coach.close()
     }
 
     private fun resizeControl(view: View?, widthDp: Int, heightDp: Int) {
@@ -2093,6 +2112,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun cycleBokeh() {
+        if (activeMode != ReferenceRenderer.Mode.CLOSE_UP) return
         bokehLevel = (bokehLevel + 1) % 4
         getPreferences(MODE_PRIVATE).edit().putInt("bokeh_level", bokehLevel).apply()
         updateBokehButton()
@@ -2141,15 +2161,24 @@ class MainActivity : ComponentActivity() {
         else -> "Vignette"
     }
 
-    private fun currentEffects(livePreview: Boolean = false) = ReferenceRenderer.Effects(
+    private fun currentEffects(livePreview: Boolean = false, mode: ReferenceRenderer.Mode = activeMode) = ReferenceRenderer.Effects(
         glow = glowEnabled, vignette = vignetteEnabled, sculpt = sculptEnabled,
         lut = if (livePreview) activeLut?.previewForLive() else activeLut, lutStrength = lutIntensity,
-        shadowRecovery = if (shadowRecoveryEnabled) shadowRecoveryStrength else 0f
+        shadowRecovery = if (selectedShadowEnabled(mode)) selectedShadowStrength(mode) else 0f
     )
 
+    private fun selectedShadowEnabled(mode: ReferenceRenderer.Mode = activeMode) = if (mode == ReferenceRenderer.Mode.NIGHT)
+        nightShadowRecoveryEnabled else shadowRecoveryEnabled
+
+    private fun selectedShadowStrength(mode: ReferenceRenderer.Mode = activeMode) = if (mode == ReferenceRenderer.Mode.NIGHT)
+        nightShadowRecoveryStrength else shadowRecoveryStrength
+
     private fun toggleShadowRecovery() {
-        shadowRecoveryEnabled = !shadowRecoveryEnabled
-        getPreferences(MODE_PRIVATE).edit().putBoolean("shadow_recovery_enabled", shadowRecoveryEnabled).apply()
+        val enabled = !selectedShadowEnabled()
+        val night = activeMode == ReferenceRenderer.Mode.NIGHT
+        if (night) nightShadowRecoveryEnabled = enabled else shadowRecoveryEnabled = enabled
+        getPreferences(MODE_PRIVATE).edit().putBoolean(
+            if (night) "night_shadow_recovery_enabled" else "shadow_recovery_enabled", enabled).apply()
         updateShadowRecoveryControls()
         updateLiveLook()
         sourceBitmap?.let { renderImported(it) }
@@ -2157,13 +2186,15 @@ class MainActivity : ComponentActivity() {
 
     private fun updateShadowRecoveryControls() {
         if (!::shadowRecoveryButton.isInitialized || !::shadowRecoveryBar.isInitialized) return
-        val percent = (shadowRecoveryStrength * 100f + 0.5f).toInt()
-        shadowRecoveryButton.text = if (shadowRecoveryEnabled) "Shadow recovery\n$percent%" else "Shadow recovery\nOff"
-        shadowRecoveryButton.setTextColor(if (shadowRecoveryEnabled) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
-        shadowRecoveryButton.setTypeface(null, if (shadowRecoveryEnabled) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-        shadowRecoveryButton.contentDescription = "Shadow recovery " + (if (shadowRecoveryEnabled) "$percent percent" else "off")
-        shadowRecoveryBar.isEnabled = shadowRecoveryEnabled
-        shadowRecoveryBar.alpha = if (shadowRecoveryEnabled) 1f else 0.45f
+        val enabled = selectedShadowEnabled()
+        val percent = (selectedShadowStrength() * 100f + 0.5f).toInt()
+        if (shadowRecoveryBar.progress != percent) shadowRecoveryBar.progress = percent
+        shadowRecoveryButton.text = if (enabled) "Shadow recovery\n$percent%" else "Shadow recovery\nOff"
+        shadowRecoveryButton.setTextColor(if (enabled) 0xffffd28c.toInt() else 0xfff2f2f4.toInt())
+        shadowRecoveryButton.setTypeface(null, if (enabled) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        shadowRecoveryButton.contentDescription = "Shadow recovery " + (if (enabled) "$percent percent" else "off")
+        shadowRecoveryBar.isEnabled = enabled
+        shadowRecoveryBar.alpha = if (enabled) 1f else 0.45f
     }
 
     private fun restoreLutLibrary() {
@@ -2513,6 +2544,7 @@ class MainActivity : ComponentActivity() {
         }
         if (isBusy || longExposureHoldActive) { message("Finish the current capture before starting the tutorial."); return }
         if (helpTour != null) return
+        if (::coach.isInitialized) coach.close()
         val menuWasOpen = moreMenuExpanded
         val steps = listOf(
             HelpTour.Step("Take a photo", "Tap the white shutter. The Polaroid border confirms capture; wait for the saved message. In Long exp., hold the shutter and release to finish. Try it for flowing water or light trails.") { shutterButton },
@@ -2522,10 +2554,10 @@ class MainActivity : ComponentActivity() {
             HelpTour.Step("Flash and camera", "Flash can light nearby subjects but may reflect off glass. Use the camera-switch button for front or rear views; it moves beneath B&W in landscape.") { flashButton },
             HelpTour.Step("Colour or B&W", "Choose Colour for the scene's colours, or B&W for shapes, texture and strong shadows. Your choice affects the preview and saved photo.") { finishRow },
             HelpTour.Step("Your photos", "The thumbnail shows the latest UltraTone photo. Tap to browse, then long-press a photo for Edit, Delete or Move. Delete asks for confirmation; Move takes it out of this album.") { thumbnailButton },
-            HelpTour.Step("Open More", "Tap More to reveal style, exposure, Photo Stack and creative effects, plus the user guide. The next steps open this panel for you.") { moreButton },
-            HelpTour.Step("More: style and exposure", "More contains extra controls. Style adjusts the strength of the rendering. EV changes camera brightness when supported: lower it for bright skies, raise it for dark subjects. These are useful before capturing difficult light.") { strengthRow },
+            HelpTour.Step("Open More", "Tap More to reveal exposure, shadow recovery, Photo Stack and creative effects, plus the user guide. The next steps open this panel for you.") { moreButton },
+            HelpTour.Step("Exposure and shadows", "EV changes camera brightness when supported. Shadow recovery below EV can reveal dark detail. Night starts with recovery enabled at 100%; its setting is separate from other modes.") { shadowRecoveryRow },
             HelpTour.Step("Photo Stack and Night", "Photo Stack combines two captures for detail and reduced noise. Try a stationary subject and hold steady; movement can cause artifacts. Night enhance appears in Night mode for an additional low-light treatment.") { detailMergeButton },
-            HelpTour.Step("Bokeh strength", "In Bokeh mode, cycle Normal, Extra, Max and Rings. Use a distinct subject with lights behind it. Rings adds large highlight circles without extra background blur. Reflections and fine edges may confuse the depth estimate.") { bokehButton },
+            HelpTour.Step("Bokeh strength", "In Bokeh mode, cycle Normal, Extra, Max and Rings. Use a distinct subject with lights behind it. Rings adds large highlight circles without extra background blur. Reflections and fine edges may confuse the depth estimate.") { if (activeMode == ReferenceRenderer.Mode.CLOSE_UP) bokehButton else modeSelector },
             HelpTour.Step("Glow, Vignette and Sculpt", "Glow spreads existing highlights—try lamps or backlighting. Vignette darkens edges to draw attention inward. Sculpt emphasises existing light and shadow—try side-lit faces, textures or architecture. All also work with B&W.") { creativeEffectsRow },
             HelpTour.Step("Help any time", "Open User guide for detailed instructions, examples and limitations. Quick tutorial replays this tour. Your selected mode and effects have not been changed.") { helpButtons }
         )
@@ -2545,7 +2577,7 @@ class MainActivity : ComponentActivity() {
         val show=moreMenuExpanded && (previewView.visibility==View.VISIBLE || (sphere&&!sphereSession.isProcessing))
         if (::moreMenuPanel.isInitialized) moreMenuPanel.visibility = if (show) View.VISIBLE else View.GONE
         val photoSettings=show&&!sphere
-        strengthRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        updateShadowRecoveryControls()
         detailMergeButton.visibility = if (photoSettings) View.VISIBLE else View.GONE
         if (::photoQualityRow.isInitialized) photoQualityRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
         if (::ultraHdrButton.isInitialized) {
@@ -2553,7 +2585,7 @@ class MainActivity : ComponentActivity() {
                 UltraHdrOutput.eligible(activeMode, macroFocusEnabled, stack = false)) View.VISIBLE else View.GONE
             updateUltraHdrButton()
         }
-        bokehButton.visibility = if (photoSettings) View.VISIBLE else View.GONE
+        bokehButton.visibility = if (photoSettings && activeMode == ReferenceRenderer.Mode.CLOSE_UP) View.VISIBLE else View.GONE
         nightEnhancementButton.visibility = if (photoSettings && activeMode == ReferenceRenderer.Mode.NIGHT) View.VISIBLE else View.GONE
         creativeEffectsRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
         if (::shadowRecoveryRow.isInitialized) shadowRecoveryRow.visibility = if (photoSettings) View.VISIBLE else View.GONE
@@ -3425,7 +3457,6 @@ class MainActivity : ComponentActivity() {
                     finishRow.visibility = View.VISIBLE
                     setCaptureControlsVisible(false)
                     editControls.visibility = View.VISIBLE
-                    strengthRow.visibility = View.VISIBLE
                     exposureRow.visibility = View.GONE
                     detailMergeButton.visibility = View.GONE
                     if (::photoQualityRow.isInitialized) photoQualityRow.visibility = View.GONE
@@ -3608,6 +3639,7 @@ class MainActivity : ComponentActivity() {
     private fun message(text: String) = setStatusMessage(text, 2_800L)
 
     override fun onPause() {
+        if (::coach.isInitialized) coach.close()
         if (longExposureHoldActive) finishLongExposureHold()
         if(::sphereSession.isInitialized)sphereSession.pause()
         lutPopup?.dismiss()
@@ -3621,6 +3653,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (::coach.isInitialized) coach.destroy()
         if(::sphereSession.isInitialized)sphereSession.destroy()
         focusIndicatorHandler.removeCallbacks(queueRefresh)
         lutPopup?.dismiss()
