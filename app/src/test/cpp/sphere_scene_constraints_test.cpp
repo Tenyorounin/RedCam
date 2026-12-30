@@ -1,0 +1,62 @@
+#include <cassert>
+#include <iostream>
+#include "../../main/cpp/sphere_scene_constraints.hpp"
+using namespace cv;
+using namespace sphere_scene;
+int main(){
+    // An actual sky/land color boundary, including a gap in source coverage.
+    Mat scene(110,skyWidth,CV_8UC3,Scalar(205,145,85)),valid(scene.size(),CV_8U,Scalar(0));
+    for(int x=40;x<480;++x){
+        valid.col(x).setTo(255);
+        int edge=55+cvRound(7*sin(.075*x)+4*cos(.19*x)+3*sin(.37*x));
+        for(int y=edge;y<scene.rows;++y)scene.at<Vec3b>(y,x)=Vec3b(45,100,83);
+    }
+    auto a=skyline(scene,valid,210);
+    int found=0;for(float v:a)found+=v>=0;
+    assert(found>380);
+    std::vector<float> b(skyWidth,-1);
+    for(int x=0;x<skyWidth;++x)if(a[x]>=0)b[wrap(x+13,skyWidth)]=a[x]-7.f;
+    SkyMatch m;assert(matchSkyline(a,b,m));
+    std::cout<<"Skyline offset "<<m.dx<<","<<m.dy<<" from "<<m.support<<" real profile observations\n";
+    assert(m.dx==13&&std::abs(m.dy+7.f)<.01f&&m.strong);
+    scene.setTo(Scalar(200,145,83));assert(std::count_if(a.begin(),a.end(),[](float v){return v>=0;})>0);
+    auto skyOnly=skyline(scene,valid,210);assert(std::none_of(skyOnly.begin(),skyOnly.end(),[](float v){return v>=0;}));
+    std::vector<float> flat(skyWidth,300);assert(!matchSkyline(flat,flat,m));
+    // Distinct but locally varying translation and scale: the held-out
+    // points must improve; sparse observations must not deform the image.
+    std::vector<Constraint> pts;
+    for(int y=1;y<=9;++y)for(int x=1;x<=9;++x){
+        Point2f p(x*.1f,y*.1f);
+        Point2f d(.022f+.018f*(p.x-.5f),-.018f+.016f*(p.y-.5f));
+        if((x+3*y)%13==0)d+=Point2f(-.028f,.035f);
+        pts.push_back({p,d,1});
+    }
+    auto mesh=fitMesh(pts);
+    assert(!mesh.field.empty());
+    std::cout<<"Mesh held-out median error: "<<mesh.before<<" -> "<<mesh.after<<" ("<<mesh.holdout<<" held out)\n";
+    assert(mesh.after<mesh.before*.82f);
+    for(int y=1;y<9;++y)for(int x=1;x<9;++x){
+        Point2f p(x*.1f,y*.1f);auto q=p+offset(mesh.field,p);
+        assert(norm(inverseOffset(mesh.field,q)-p)<.002f);
+    }
+    pts.resize(6);assert(fitMesh(pts).field.empty());
+    // Two overlapping images with a displaced dark object at the initial
+    // hard seam; the optimization should reduce the graph energy and
+    // never assign a source outside its original coverage.
+    const int w=96,h=64;
+    std::vector<Layer> layers(2);
+    for(auto& l:layers){l.verified=true;l.rank=Mat(h,w,CV_8U,Scalar(0));l.edge=Mat(h,w,CV_8U,Scalar(0));l.color=Mat(h,w,CV_8UC3,Scalar(170,170,170));}
+    for(int y=1;y<h-1;++y)for(int x=0;x<w;++x){
+        if(x<75)layers[0].rank.at<uchar>(y,x)=uchar(230-x);
+        if(x>=20)layers[1].rank.at<uchar>(y,x)=uchar(134+x);
+        if(x>=42&&x<=52){layers[0].color.at<Vec3b>(y,x)=Vec3b(15,35,25);layers[0].edge.at<uchar>(y,x)=230;}
+        if(x>=48&&x<=58){layers[1].color.at<Vec3b>(y,x)=Vec3b(15,35,25);layers[1].edge.at<uchar>(y,x)=230;}
+    }
+    auto seams=chooseSeams(layers);
+    std::cout<<"Seam cost: "<<seams.before<<" -> "<<seams.after<<", changed "<<seams.changed<<" cells\n";
+    assert(seams.changed>0&&seams.after<seams.before);
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        int i=seams.labels.at<short>(y,x);
+        if(y==0||y==h-1)assert(i==-1);else assert(i>=0&&layers[i].rank.at<uchar>(y,x)>0);
+    }
+}

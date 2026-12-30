@@ -1961,6 +1961,10 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 // measured attitude as a bounded prior for outdoor scenes.
                 try {
                     std::vector<sphere_partial::Camera> refined;
+                    // Keep verified source points before component pruning or
+                    // failed bundle adjustment. They also constrain local
+                    // parallax when no single rotation explains the ground.
+                    sphere_partial::saveLocalMatches(recoverySeed+".tracks",fs,ms);
                     auto stats=sphere_partial::refineMeasured(images,fs,ms,calibration,refined);
                     if(stats.refined>0){
                         sphere_partial::saveRefined(recoverySeed+".pose",refined);

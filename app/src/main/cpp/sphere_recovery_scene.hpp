@@ -1,0 +1,214 @@
+// Additional recovery-only registration. A failed global stitch still has
+// genuine point matches; retain and reuse them for localized mesh warps.
+// Skyline matching adds a separate observation for sparse natural contours.
+#pragma once
+namespace sphere_partial {
+struct SceneStats{int profiles=0,skyTests=0,skyLinks=0,skyFrames=0,waterFinalFrames=0,localLinks=0,meshFrames=0,meshTracks=0,meshHeld=0,localAttempts=0;double meshBefore=0,meshAfter=0;};
+struct SourcePair {int a=-1,b=-1;std::vector<std::pair<Point2f,Point2f>> points;};
+inline void saveLocalMatches(const std::string& path,
+        const std::vector<cv::detail::ImageFeatures>& fs,const std::vector<cv::detail::MatchesInfo>& ms){
+    const int n=int(fs.size());if(ms.size()!=size_t(n*n))return;
+    std::ofstream file(path+".tmp");file.precision(8);
+    for(int a=0;a<n;++a)for(int b=a+1;b<n;++b){
+        const auto& m=ms[a*n+b];
+        if(m.H.empty()||m.confidence<=.4||m.inliers_mask.size()!=m.matches.size()||m.num_inliers<12)continue;
+        int step=std::max(1,m.num_inliers/240),cnt=0;
+        for(size_t k=0;k<m.matches.size();++k){
+            if(!m.inliers_mask[k]||cnt++%step)continue;
+            const auto& t=m.matches[k];
+            if(t.queryIdx<0||t.trainIdx<0||t.queryIdx>=int(fs[a].keypoints.size())||t.trainIdx>=int(fs[b].keypoints.size()))continue;
+            auto u=fs[a].keypoints[t.queryIdx].pt,v=fs[b].keypoints[t.trainIdx].pt;
+            if(fs[a].img_size.width<2||fs[b].img_size.width<2||fs[a].img_size.height<2||fs[b].img_size.height<2)continue;
+            file<<a<<" "<<b<<" "<<u.x/(fs[a].img_size.width-1)<<" "<<u.y/(fs[a].img_size.height-1)<<" "<<v.x/(fs[b].img_size.width-1)<<" "<<v.y/(fs[b].img_size.height-1)<<"\n";
+        }
+    }
+    file.close();if(file)std::rename((path+".tmp").c_str(),path.c_str());
+}
+inline std::vector<SourcePair> loadLocalMatches(const std::string& path,int n){
+    std::vector<SourcePair> p;std::ifstream f(path);int a,b;Point2f u,v;
+    while(f>>a>>b>>u.x>>u.y>>v.x>>v.y){
+        if(a<0||b<=a||b>=n||!std::isfinite(u.x)||!std::isfinite(u.y)||!std::isfinite(v.x)||!std::isfinite(v.y)||
+           u.x<0||u.x>1||u.y<0||u.y>1||v.x<0||v.x>1||v.y<0||v.y>1)continue;
+        if(p.empty()||p.back().a!=a||p.back().b!=b)p.push_back({a,b,{}});
+        if(p.back().points.size()<300)p.back().points.emplace_back(u,v);
+    }
+    return p;
+}
+inline std::vector<float> sourceSkyline(const Mat& thumb,const Camera& c){
+    using namespace sphere_scene;
+    if(thumb.empty()||!c.priority||c.R(1,2)>.40)return std::vector<float>(skyWidth,-1.f);
+    const int top=int(skyHeight*.30),bottom=int(skyHeight*.57);
+    Mat strip(bottom-top,skyWidth,CV_8UC3,Scalar(0,0,0)),valid(strip.size(),CV_8U,Scalar(0));
+    sphere_render::Rays rays(skyWidth,skyHeight);
+    auto frame=recoveryFrame(thumb,c);
+    for(int y=top;y<bottom;++y)for(int x=0;x<skyWidth;++x){
+        float u,v,score;
+        if(!sphere_render::project(frame,rays.ray(x,y),u,v,score)||score<.008f)continue;
+        strip.at<Vec3b>(y-top,x)=sample(thumb,u,v);valid.at<uchar>(y-top,x)=255;
+    }
+    return skyline(strip,valid,top);
+}
+inline Vec3d chartRay(int x,float y,int w,int h){
+    double u=(x+.5)*2.*CV_PI/w-CV_PI,v=(y+.5)*CV_PI/h;
+    return {sin(u)*sin(v),-cos(v),cos(u)*sin(v)};
+}
+inline bool skylineRotation(const std::vector<float>& a,const std::vector<float>& b,
+        const sphere_scene::SkyMatch& m,Vec3d& result){
+    using namespace sphere_scene;
+    Matx33d covariance=Matx33d::zeros();std::vector<std::pair<Vec3d,Vec3d>> held;
+    int support=0;
+    for(int x=0;x<skyWidth;++x){
+        int j=wrap(x+m.dx,skyWidth);
+        if(a[x]<0||b[j]<0||std::abs(b[j]-a[x]-m.dy)>3.5f)continue;
+        auto u=chartRay(x,a[x],skyWidth,skyHeight),v=chartRay(j,b[j],skyWidth,skyHeight);
+        if((x/7)%3==1){held.emplace_back(u,v);continue;}
+        for(int r=0;r<3;++r)for(int c=0;c<3;++c)covariance(r,c)+=u[r]*v[c];
+        ++support;
+    }
+    if(support<25||held.size()<10)return false;
+    auto R=properRotation(covariance);result=poseLog(R);
+    if(norm(result)>8.*CV_PI/180.)return false;
+    std::vector<float> err,initial;
+    for(auto u:held){err.push_back(float(angleBetween(u.first,R*u.second)*180./CV_PI));initial.push_back(float(angleBetween(u.first,u.second)*180./CV_PI));}
+    return median(err)<.85f&&median(err)<=median(initial)+.1f;
+}
+inline void refineSkylines(const std::vector<Mat>& thumbs,std::vector<Camera>& cameras,SceneStats& stats){
+    using namespace sphere_scene;
+    const int n=int(cameras.size());
+    std::vector<std::vector<float>> profiles(n);
+    std::vector<int> counts(n,0);
+    for(int i=0;i<n;++i){
+        profiles[i]=sourceSkyline(thumbs[i],cameras[i]);counts[i]=int(std::count_if(profiles[i].begin(),profiles[i].end(),[](float y){return y>=0;}));
+        if(counts[i]>=40)++stats.profiles;
+    }
+    // Iterate from the corrected component. Sky-only images are not promoted
+    // by their color; only an independently distinctive physical silhouette.
+    std::vector<std::vector<uchar>> tested(n,std::vector<uchar>(n,0));
+    for(int pass=0;pass<n;++pass){
+        int pick=-1;Vec3d best(0,0,0);double quality=0;int links=0;
+        for(int i=0;i<n;++i)if(cameras[i].priority==1&&counts[i]>=40){
+            struct Proposal{Vec3d d;SkyMatch m;};std::vector<Proposal> proposed;
+            for(int j=0;j<n;++j)if(cameras[j].priority==2&&counts[j]>=40&&!tested[i][j]){
+                tested[i][j]=1;
+                if(angleBetween(cameras[i].R*Vec3d(0,0,1),cameras[j].R*Vec3d(0,0,1))>85.*CV_PI/180.)continue;
+                ++stats.skyTests;SkyMatch m;Vec3d d;
+                if(matchSkyline(profiles[j],profiles[i],m)&&skylineRotation(profiles[j],profiles[i],m,d))proposed.push_back({d,m});
+            }
+            for(const auto& p:proposed){
+                Vec3d sum(0,0,0);int corroborated=0;double total=0;
+                for(auto q:proposed)if(norm(q.d-p.d)<2.*CV_PI/180.){
+                    double w=q.m.correlation*std::min(160,q.m.support);sum+=w*q.d;total+=w;++corroborated;
+                }
+                if(corroborated<2&&!p.m.strong)continue;
+                if(proposed.size()>1&&corroborated*2<=int(proposed.size()))continue; // conflicting anchors
+                double value=total*(corroborated>=2?2.:1.);
+                if(value>quality){quality=value;pick=i;best=sum/total;links=corroborated;}
+            }
+            // Other qualified candidates may be considered again after
+            // the best-supported observation becomes an anchor.
+            if(!proposed.empty())for(int j=0;j<n;++j)if(cameras[j].priority==2)tested[i][j]=0;
+        }
+        if(pick<0)break;
+        Camera c=cameras[pick];c.R=poseRotation(best)*c.R;
+        if(!valid(c))break;
+        c.priority=2;cameras[pick]=c;
+        profiles[pick]=sourceSkyline(thumbs[pick],c);counts[pick]=int(std::count_if(profiles[pick].begin(),profiles[pick].end(),[](float y){return y>=0;}));
+        ++stats.skyFrames;stats.skyLinks+=links;
+    }
+}
+// Level each independently detected long open-water horizon against
+// gravity after skyline correction. This addresses residual steps between
+// neighboring sea views without straightening a natural hill or treeline.
+inline void refineWater(const std::vector<Mat>& thumbs,std::vector<Camera>& cameras,SceneStats& stats){
+    for(int i=0;i<int(cameras.size());++i)if(cameras[i].priority&&!thumbs[i].empty()){
+        Vec3d d,after;
+        if(!waterHorizon(thumbs[i],cameras[i],d))continue;
+        double error=norm(d),limit=(cameras[i].priority==2?2.:4.)*CV_PI/180.;
+        if(error<.08*CV_PI/180.||error>limit)continue;
+        Camera c=cameras[i];c.R=poseRotation(d)*c.R;
+        if(!valid(c)||!waterHorizon(thumbs[i],c,after)||norm(after)>error*.3)continue;
+        cameras[i]=c;++stats.waterFinalFrames;
+    }
+}
+inline Vec3d localRay(const Camera& c,const Size& size,Point2f normalized){
+    return worldRay(c,size,Point2f(normalized.x*(size.width-1),normalized.y*(size.height-1)));
+}
+inline bool raySource(const Camera& c,const Size& size,Vec3d ray,Point2f& p){
+    auto r=c.R.t()*ray;if(r[2]<=1e-6)return false;
+    double focal=c.focal*std::max(size.width,size.height);
+    p=Point2f(float((focal*r[0]/r[2]+c.cx*size.width)/(size.width-1)),
+              float((focal*r[1]/r[2]+c.cy*size.height)/(size.height-1)));
+    return std::isfinite(p.x)&&std::isfinite(p.y);
+}
+inline match_recovery::Frame registrationFrame(const Mat& thumbnail,const Camera& c){
+    match_recovery::Frame f;f.original=thumbnail.size();cvtColor(thumbnail,f.gray,COLOR_BGR2GRAY);f.R=c.R;
+    double z=c.focal*std::max(f.gray.cols,f.gray.rows);f.K=Matx33d(z,0,c.cx*f.gray.cols,0,z,c.cy*f.gray.rows,0,0,1);
+    return f;
+}
+inline std::vector<Mat> localMeshes(const std::vector<Mat>& thumbs,const std::vector<Camera>& cameras,
+                                   std::vector<SourcePair> pairs,SceneStats& stats){
+    using namespace sphere_scene;
+    int n=int(cameras.size());std::vector<Mat> meshes(n);std::vector<uchar> established(n,0),done(n,0);
+    std::vector<int> degree(n,0);
+    for(auto& e:pairs)if(e.points.size()>=12){degree[e.a]+=int(e.points.size());degree[e.b]+=int(e.points.size());}
+    int root=-1;
+    for(int i=0;i<n;++i)if(cameras[i].priority==2&&!thumbs[i].empty()&&(root<0||degree[i]>degree[root]))root=i;
+    if(root<0)return meshes;
+    // Every already-corrected camera is an anchor. A new, pose-only frame
+    // becomes a usable anchor only when held-out real correspondences
+    // demonstrate its local correction or confirm its existing projection.
+    for(int i=0;i<n;++i)if(cameras[i].priority==2&&!thumbs[i].empty())established[i]=1;
+    done[root]=1;
+    for(int pass=0;pass<n;++pass){
+        int pick=-1,priority=-1;
+        for(int i=0;i<n;++i)if(!done[i]&&cameras[i].priority&&!thumbs[i].empty()){
+            int links=0,points=0;for(auto& p:pairs){int j=p.a==i?p.b:p.b==i?p.a:-1;
+                if(j>=0&&established[j]&&done[j]&&p.points.size()>=12){++links;points+=std::min(120,int(p.points.size()));}}
+            int value=links*1000+points+((cameras[i].priority==2)?40:0);
+            if(value>priority){pick=i;priority=value;}
+        }
+        if(pick<0)break;done[pick]=1;
+        std::vector<Constraint> constraints;int links=0;
+        auto add=[&](int j,const std::vector<std::pair<Point2f,Point2f>>& points,bool flip){
+            size_t before=constraints.size();
+            for(auto p:points){
+                Point2f ref=flip?p.first:p.second,actual=flip?p.second:p.first;
+                auto nominal=inverseOffset(meshes[j],ref);
+                if(nominal.x<0||nominal.x>1||nominal.y<0||nominal.y>1)continue;
+                Point2f q;
+                if(!raySource(cameras[pick],thumbs[pick].size(),localRay(cameras[j],thumbs[j].size(),nominal),q))continue;
+                constraints.push_back({q,actual-q,cameras[j].priority==2?1.f:.7f});
+            }
+            if(constraints.size()>=before+10)++links;
+        };
+        for(auto& p:pairs){int j=p.a==pick?p.b:p.b==pick?p.a:-1;if(j>=0&&established[j]&&done[j]&&p.points.size()>=12)add(j,p.points,p.b==pick);}
+        // A few bounded extra searches help the unresolved nadir/vegetation.
+        // No more global homography requirement: held-out mesh evidence, the
+        // physical displacement bound and nonfolding check decide acceptance.
+        if(constraints.size()<16&&cameras[pick].priority==1&&stats.localAttempts<12&&cameras[pick].R(1,2)>.20){
+            std::vector<std::pair<double,int>> near;
+            for(int j=0;j<n;++j)if(j!=pick&&established[j]&&done[j]&&!thumbs[j].empty()){
+                double a=angleBetween(cameras[pick].R*Vec3d(0,0,1),cameras[j].R*Vec3d(0,0,1));
+                if(a<60.*CV_PI/180.)near.emplace_back(a,j);
+            }
+            std::sort(near.begin(),near.end());
+            for(size_t k=0;k<std::min<size_t>(2,near.size())&&stats.localAttempts<12;++k){
+                int j=near[k].second;++stats.localAttempts;
+                auto a=registrationFrame(thumbs[j],cameras[j]),b=registrationFrame(thumbs[pick],cameras[pick]);
+                auto tracks=match_recovery::naturalTracks(a,b);
+                std::vector<std::pair<Point2f,Point2f>> pts;
+                for(auto t:tracks)pts.emplace_back(Point2f(t.p.x/(a.original.width-1),t.p.y/(a.original.height-1)),
+                                                   Point2f(t.q.x/(b.original.width-1),t.q.y/(b.original.height-1)));
+                if(pts.size()>=14)add(j,pts,true);
+            }
+        }
+        const float bound=cameras[pick].R(1,2)>.3?.14f:.09f;
+        auto fit=fitMesh(constraints,bound);
+        if(!fit.field.empty()){
+            meshes[pick]=fit.field;established[pick]=1;++stats.meshFrames;stats.localLinks+=links;stats.meshTracks+=fit.support;stats.meshHeld+=fit.holdout;
+            stats.meshBefore+=fit.before;stats.meshAfter+=fit.after;
+        }else if(links&&fit.holdout>=4&&fit.before<.006f)established[pick]=1;
+    }
+    return meshes;
+}
+}

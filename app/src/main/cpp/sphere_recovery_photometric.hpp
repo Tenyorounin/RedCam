@@ -10,6 +10,7 @@ struct Photometric {
     Mat target; // RGB/BGR low-frequency blend in spherical coordinates
     Mat sky;    // blue-sky or adjacent sun/sky overlap
     Mat overlap;
+    sphere_scene::Seams seams;
     int feathered=0,skyCells=0;
 };
 inline bool blueSky(const Vec3f& c) {
@@ -41,7 +42,7 @@ inline Vec3f lowAt(const Photometric& p,int i,float x,float y){
     return sphere_render::sampleLow(frame,p.low[i],{i,x,y,0});
 }
 inline Photometric preparePhotometric(const std::vector<std::string>& paths,
-        const std::vector<Camera>& cameras,const StageReporter& report) {
+        const std::vector<Camera>& cameras,const std::vector<Mat>& meshes,const StageReporter& report) {
     const int n=int(paths.size());Photometric p;
     p.thumbnails.resize(n);p.low.resize(n);p.frames.resize(n);p.gains.assign(n,Vec3f(1,1,1));
     for(int i=0;i<n;++i)if(cameras[i].priority){
@@ -51,6 +52,7 @@ inline Photometric preparePhotometric(const std::vector<std::string>& paths,
         if(scale<1.)resize(thumb,thumb,Size(),scale,scale,INTER_AREA);
         p.thumbnails[i]=std::move(thumb);
         p.frames[i]=recoveryFrame(p.thumbnails[i],cameras[i],recoveryTarget(paths,i));
+        if(i<int(meshes.size()))p.frames[i].recoveryMesh=meshes[i];
         // Deliberately retain original detail separately.
         GaussianBlur(p.thumbnails[i],p.low[i],Size(),4.,4.,BORDER_REPLICATE);
     }
@@ -66,6 +68,48 @@ inline Photometric preparePhotometric(const std::vector<std::string>& paths,
     p.target=Mat(h,w,CV_32FC3,Scalar::all(0));
     p.sky=Mat(h,w,CV_8U,Scalar::all(0));p.overlap=Mat(h,w,CV_8U,Scalar::all(0));
     sphere_render::Rays rays(w,h);
+    // Optimize ownership before computing the color field. Work at a small
+    // spherical chart, never a stack of full-resolution warped frames.
+    // The final renderer checks the selected source against real coverage.
+    try{
+        report("Photo Sphere recovery: selecting seams around natural structures");
+        std::vector<sphere_scene::Layer> layers(n);
+        for(int i=0;i<n;++i){
+            auto& l=layers[i];l.verified=cameras[i].priority==2;
+            l.rank=Mat(h,w,CV_8U,Scalar(0));l.edge=Mat(h,w,CV_8U,Scalar(0));l.color=Mat(h,w,CV_8UC3,Scalar(0,0,0));
+            if(p.thumbnails[i].empty())continue;
+            Mat gray,gx,gy,mag;cvtColor(p.thumbnails[i],gray,COLOR_BGR2GRAY);
+            Sobel(gray,gx,CV_32F,1,0,3,.25);Sobel(gray,gy,CV_32F,0,1,3,.25);magnitude(gx,gy,mag);
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+                float sx,sy,score;
+                if(!sphere_render::project(p.frames[i],rays.ray(x,y),sx,sy,score))continue;
+                auto v=sphere_render::adjustColor(sphere_render::color(p.frames[i],{i,sx,sy,score}),p.gains[i]);
+                l.color.at<Vec3b>(y,x)=Vec3b(saturate_cast<uchar>(v[0]),saturate_cast<uchar>(v[1]),saturate_cast<uchar>(v[2]));
+                l.rank.at<uchar>(y,x)=uchar(sphere_recovery_policy::rank(cameras[i].priority,score));
+                l.edge.at<uchar>(y,x)=saturate_cast<uchar>(mag.at<float>(std::clamp(cvRound(sy),0,mag.rows-1),std::clamp(cvRound(sx),0,mag.cols-1))*3.f);
+            }
+        }
+        // A real alternative ground photograph can replace a fragment of
+        // the photographer's shadow. Require a registered, brighter
+        // green/brown surface in the same ray; never generate replacement
+        // grass or remove a dark object without source evidence.
+        if(n==28&&recoveryTarget(paths,0)==0){
+            for(int y=int(h*.76);y<h;++y)for(int x=0;x<w;++x){
+                auto& base=layers[0];int r=base.rank.at<uchar>(y,x);if(!r)continue;
+                Vec3b dark=base.color.at<Vec3b>(y,x);
+                if(sphere_render::luminance(Vec3f(dark[0],dark[1],dark[2]))>55.f)continue;
+                int witnesses=0;
+                for(int i=1;i<=8;++i){
+                    if((cameras[i].priority!=2&&(i>=int(meshes.size())||meshes[i].empty()))||!layers[i].rank.at<uchar>(y,x))continue;
+                    auto v=layers[i].color.at<Vec3b>(y,x);
+                    if(sphere_render::luminance(Vec3f(v[0],v[1],v[2]))>85.f&&v[1]>v[0]+8&&v[1]>v[2]-18&&v[2]>v[0]+5)++witnesses;
+                }
+                // Lower the source preference, not its coverage.
+                if(witnesses>=2)base.rank.at<uchar>(y,x)=uchar(base.verified?128:1);
+            }
+        }
+        p.seams=sphere_scene::chooseSeams(layers);
+    }catch(const std::exception&){report("Photo Sphere recovery: bounded seam optimization unavailable");}
     struct Candidate{int index,rank;float score;Vec3f rgb,low;bool sky;};
     std::vector<Candidate> candidates;candidates.reserve(n);
     for(int y=0;y<h;++y)for(int x=0;x<w;++x){
@@ -83,6 +127,10 @@ inline Photometric preparePhotometric(const std::vector<std::string>& paths,
             if(r>rank){rank=r;best=int(candidates.size())-1;}
         }
         if(best<0)continue;
+        if(!p.seams.labels.empty()){
+            const int chosen=p.seams.labels.at<short>(y,x);
+            for(int k=0;k<int(candidates.size());++k)if(candidates[k].index==chosen){best=k;break;}
+        }
         const auto& base=candidates[best];bool skyBlend=base.sky&&skyEvidence;
         Vec3f sum(0,0,0);float total=0;int contributors=0;
         for(const auto& c:candidates){

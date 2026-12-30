@@ -53,6 +53,11 @@ jobs:
           g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_natural_tracks_test.cpp -o /tmp/natural-tracks-test -lopencv_video -lopencv_calib3d -lopencv_imgproc -lopencv_core
           /tmp/natural-tracks-test
 
+      - name: Test skyline constraints, local mesh and content-aware seam optimization
+        run: |
+          g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_scene_constraints_test.cpp -o /tmp/sphere-scene-test -lopencv_imgproc -lopencv_core
+          /tmp/sphere-scene-test
+
       - name: Test Photo Sphere repair geometry
         run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/sphere_repair_math_test.cpp -o /tmp/sphere-repair-test && /tmp/sphere-repair-test
 

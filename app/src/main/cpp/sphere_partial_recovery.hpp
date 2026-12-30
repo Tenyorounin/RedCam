@@ -80,25 +80,32 @@ inline Vec3b sample(const Mat& image,float x,float y){
 }
 // Include after Camera and the geometry helpers are defined.
 #include "sphere_recovery_photometric.hpp"
+#include "sphere_recovery_scene.hpp"
 namespace sphere_partial {
 inline void projectImage(const Mat& source,const Camera& c,Mat& canvas,Mat& scores,const sphere_render::Rays& rays,
-                         const Photometric* photo=nullptr,int sourceIndex=-1,int target=-1){
-    const auto frame=recoveryFrame(source,c,target);
+                         const Photometric* photo=nullptr,int sourceIndex=-1,int target=-1,const Mat& mesh=Mat()){
+    auto frame=recoveryFrame(source,c,target);frame.recoveryMesh=mesh;
     parallel_for_(Range(0,canvas.rows),[&](const Range& rows){
         for(int y=rows.start;y<rows.end;++y){
             auto* out=canvas.ptr<Vec3b>(y);auto* best=scores.ptr<uchar>(y);
             for(int x=0;x<canvas.cols;++x){
-                if(best[x]>=128&&c.priority==1)continue;
+                if(best[x]==255)continue;
+                bool chosen=false;
+                if(photo&&!photo->seams.labels.empty()){
+                    const Mat& labels=photo->seams.labels;
+                    chosen=labels.at<short>(y*labels.rows/canvas.rows,x*labels.cols/canvas.cols)==sourceIndex;
+                }
+                if(!chosen&&best[x]>=128&&c.priority==1)continue;
                 float sx,sy,score;const auto ray=rays.ray(x,y);
                 if(!sphere_render::project(frame,ray,sx,sy,score))continue;
                 const int rank=sphere_recovery_policy::rank(c.priority,score);
-                if(rank>best[x]){
+                if(chosen||rank>best[x]){
                     auto raw=sample(source,sx,sy);
                     if(photo){
                         auto v=featherColor(photo,sourceIndex,sx,sy,source,ray,x,y,canvas.cols,canvas.rows,raw);
                         out[x]=Vec3b(saturate_cast<uchar>(v[0]),saturate_cast<uchar>(v[1]),saturate_cast<uchar>(v[2]));
                     }else out[x]=raw;
-                    best[x]=uchar(rank);
+                    best[x]=chosen?uchar(255):uchar(rank);
                 }
             }
         }
@@ -143,9 +150,27 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         cameras=measured;
         for(int i=0;i<n;++i)if(poseRefined[i].priority==2&&measured[i].priority==1)cameras[i]=poseRefined[i];
     }else refined=0; // diagnostics describe cameras actually used
+    // Preserve the baseline camera solution. Additional corrections are
+    // independent, bounded, and optional if recovery resources are limited.
+    SceneStats scene;std::vector<Mat> meshes(n);
+    try{
+        std::vector<Mat> thumbs(n);
+        for(int i=0;i<n;++i)if(cameras[i].priority){
+            auto img=imread(paths[i],IMREAD_REDUCED_COLOR_4);if(img.empty())continue;
+            double scale=std::min(1.,640./std::max(img.cols,img.rows));
+            if(scale<1.)resize(img,thumbs[i],Size(),scale,scale,INTER_AREA);else thumbs[i]=img;
+        }
+        report("Photo Sphere recovery: matching natural skyline contours");
+        auto refinedCameras=cameras;
+        refineSkylines(thumbs,refinedCameras,scene);
+        refineWater(thumbs,refinedCameras,scene);
+        cameras=std::move(refinedCameras);
+        report("Photo Sphere recovery: aligning local ground and vegetation texture");
+        meshes=localMeshes(thumbs,cameras,loadLocalMatches(root+"/recovery-cameras.txt.tracks",n),scene);
+    }catch(const std::exception&){report("Photo Sphere recovery: optional scene refinement unavailable; retaining working geometry");}
     Photometric photo;bool photometric=false;
     try {
-        photo=preparePhotometric(paths,cameras,report);
+        photo=preparePhotometric(paths,cameras,meshes,report);
         photometric=!photo.target.empty();
         if(photometric)report("Photo Sphere recovery: feathering exposure and sky transitions");
     }catch(const std::exception&){report("Photo Sphere recovery: exposure matching unavailable; preserving source pixels");}
@@ -161,7 +186,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         Mat image;try{image=imread(paths[i],IMREAD_COLOR);}catch(const cv::Exception&){}
         if(image.empty())try{image=imread(paths[i],IMREAD_REDUCED_COLOR_2);}catch(const cv::Exception&){}
         if(image.empty())continue;
-        projectImage(image,cameras[i],canvas,scores,rays,photometric?&photo:nullptr,i,recoveryTarget(paths,i));
+        projectImage(image,cameras[i],canvas,scores,rays,photometric?&photo:nullptr,i,recoveryTarget(paths,i),meshes[i]);
         included.push_back(i);if(pr==2)++verified;else ++pose;
     }
     // Legacy datasets with neither reliable matches nor attitude: preserve
@@ -200,6 +225,16 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         <<",\"poseRefinedFrames\":"<<refined<<",\"photometricApplied\":"<<(photometric?"true":"false")
         <<",\"featheredCells\":"<<photo.feathered<<",\"skyFeatherCells\":"<<photo.skyCells
         <<",\"missingPixels\":"<<(width*height-covered)<<",\"outputWidth\":"<<width<<",\"outputHeight\":"<<height;
+    json<<",\"sceneRecovery\":{\"skylineProfiles\":"<<scene.profiles<<",\"skylineTests\":"<<scene.skyTests
+        <<",\"skylineLinks\":"<<scene.skyLinks<<",\"skylineFrames\":"<<scene.skyFrames
+        <<",\"waterRefinedFrames\":"<<scene.waterFinalFrames
+        <<",\"localMeshFrames\":"<<scene.meshFrames<<",\"localMeshLinks\":"<<scene.localLinks
+        <<",\"localMeshTracks\":"<<scene.meshTracks<<",\"localMeshHoldout\":"<<scene.meshHeld
+        <<",\"localTrackAttempts\":"<<scene.localAttempts
+        <<",\"localMeshMedianBefore\":"<<(scene.meshFrames?scene.meshBefore/scene.meshFrames:0)
+        <<",\"localMeshMedianAfter\":"<<(scene.meshFrames?scene.meshAfter/scene.meshFrames:0)
+        <<",\"seamChangedCells\":"<<photo.seams.changed<<",\"seamCostBefore\":"<<photo.seams.before
+        <<",\"seamCostAfter\":"<<photo.seams.after<<"}";
     std::ifstream geometry(root+"/recovery-cameras.txt.geometry.json");
     if(geometry){std::ostringstream data;data<<geometry.rdbuf();if(!data.str().empty())json<<",\"visualRecovery\":"<<data.str();}
     std::ifstream progressive(root+"/recovery-cameras.txt.progressive.json");

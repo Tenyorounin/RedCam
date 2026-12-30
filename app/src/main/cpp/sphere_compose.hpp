@@ -3,6 +3,7 @@
 // graphs, full-width warped frame stacks, or native-resolution pyramids.
 #pragma once
 #include "sphere_panorama_resolution.hpp"
+#include "sphere_scene_constraints.hpp"
 namespace sphere_render {
 using namespace cv;
 struct Frame {
@@ -16,6 +17,7 @@ struct Frame {
     bool jointGround=false;
     Matx33f jointProjection=Matx33f::eye();
     Mat jointSupport; // 128x128 soft plane confidence in X/Y,Z/Y chart.
+    Mat recoveryMesh; // Optional bounded inverse warp, only partial-sphere recovery.
 };
 static std::vector<Frame> makeFrames(const std::vector<Mat>& images,
         const std::vector<detail::CameraParams>& cameras,const std::vector<int>& included,
@@ -101,6 +103,12 @@ inline bool project(const Frame& f,const Vec3f& ray,float& x,float& y,float& sco
         const float latitude=f.target==0?ray[1]:-ray[1];
         if(f.target==0)score-=.18f*(1.f-smooth((latitude-.82f)/.15f));
         else score-=.50f*(1.f-smooth((latitude-.91f)/.075f));
+    }
+    if(!original&&!f.recoveryMesh.empty()){
+        const auto d=sphere_scene::offset(f.recoveryMesh,Point2f(u,v));
+        const float xx=x+d.x*(f.image->cols-1),yy=y+d.y*(f.image->rows-1);
+        // A correction never removes real coverage at a sensor footprint.
+        if(xx>=0&&yy>=0&&xx<=f.image->cols-1&&yy<=f.image->rows-1){x=xx;y=yy;}
     }
     return true;
 }
