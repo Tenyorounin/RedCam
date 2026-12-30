@@ -126,6 +126,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
         val work=File(cacheDir,"sphere-import-"+System.currentTimeMillis()).apply{mkdirs()}
         var retained=false
         var saved:PublishedSphere?=null
+        var partial=false
         var failure:String?=null
         var panorama=false
         var message="Reprocess failed"
@@ -147,7 +148,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
             require(work.listFiles()?.any{it.extension in setOf("jpg","png")}==true){"Missing source frames or poses"}
             panorama=SphereStitcher.isPanoramaDataset(work)
             val output=File(work,"result.tmp")
-            SphereStitcher.stitch(work,output,options,context){msg->stage(msg)}
+            partial=SphereStitcher.stitch(work,output,options,context){msg->stage(msg)}.partial
             saved=publishSphere(output,"UltraTone-"+(if(panorama)"panorama-" else "")+"REW-reprocessed-"+System.currentTimeMillis()+".jpg",work,panorama)
             retained=true
         }catch(e:Exception){failure=e.message?:e.javaClass.simpleName}
@@ -157,7 +158,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
             val result=saved
             message=when{
                 failure!=null -> "Reprocess failed: $failure"
-                result?.isPublic==true -> (if(panorama)"Panorama" else "Photo Sphere")+" saved"+(if(result.location.startsWith("Saved to Download"))" to Downloads" else "")
+                result?.isPublic==true -> (if(panorama)"Panorama" else if(partial)"Partial Photo Sphere" else "Photo Sphere")+" saved"+(if(result.location.startsWith("Saved to Download"))" to Downloads" else "")
                 else -> "Gallery save failed; recovery copy retained"
             }
         }
@@ -244,6 +245,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
     fun capture(work:File,panorama:Boolean):SphereProcessingJob.Result {
         val name=if(panorama)"Panorama" else "Photo Sphere"
         var saved:PublishedSphere?=null
+        var partial=false
         var error:String?=null
         var datasetError:String?=null
         try {
@@ -254,7 +256,7 @@ private class SphereProcessingWorker(private val context:Context, private val st
             try{saveDataset(zip)}catch(e:Exception){datasetError=e.message?:"Dataset export failed"}
             val output=File(cacheDir,work.name+".jpg")
             try {
-                SphereStitcher.stitch(work,output,options,context){msg->stage(msg)}
+                partial=SphereStitcher.stitch(work,output,options,context){msg->stage(msg)}.partial
                 saved=publishSphere(output,"UltraTone-"+work.name+"-REW.jpg",work,panorama)
             }catch(e:Exception){error=e.message?:"Stitching failed"}
             finally{if(saved!=null)output.delete()}
@@ -264,8 +266,8 @@ private class SphereProcessingWorker(private val context:Context, private val st
         val result=saved
         val message=when{
             error!=null -> "$name failed: $error"
-            result?.isPublic==true && datasetError==null -> if(result.location.startsWith("Saved to Download"))"$name saved to Downloads" else "$name saved"
-            result?.isPublic==true -> "$name saved; source dataset retained privately"
+            result?.isPublic==true && datasetError==null -> (if(partial)"Partial Photo Sphere" else name)+" saved"+(if(result.location.startsWith("Saved to Download"))" to Downloads" else "")
+            result?.isPublic==true -> (if(partial)"Partial Photo Sphere" else name)+" saved; source dataset retained privately"
             else -> "Gallery save failed; recovery copy retained"
         }
         return SphereProcessingJob.Result(message,result?.uri)

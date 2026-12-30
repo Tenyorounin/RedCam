@@ -30,14 +30,107 @@ object SphereStitcher {
         return Dataset.values().firstOrNull{it.metadata==mode}?:Dataset.SPHERE
     }
     internal fun isPanoramaDataset(dir:File)=dataset(dir).isPanorama
-    fun stitch(dir:File,out:File,options:Options=Options(),context:android.content.Context?=null,progress:(String)->Unit) {
+    data class Outcome(val partial:Boolean=false,val used:Int=0,val total:Int=0)
+    fun stitch(dir:File,out:File,options:Options=Options(),context:android.content.Context?=null,progress:(String)->Unit):Outcome {
         val files=dir.listFiles()?.filter{it.extension in setOf("jpg","png")&&it.name.startsWith("frame-")}
             ?.sortedBy{it.nameWithoutExtension.substringAfterLast('-').toIntOrNull() ?: 0} ?: error("No frames")
         require(files.isNotEmpty())
         val mode=dataset(dir)
         if(mode==Dataset.IMPORTED)require(files.size in 2..5){"Select 2 to 5 photos"}
         val width=renderWidth(mode.isPanorama,options.fastPreview)
-        stitchOpenCv(files,dir,out,width,width/2,options,context,mode,progress)
+        try {
+            stitchOpenCv(files,dir,out,width,width/2,options,context,mode,progress)
+            return Outcome(false,files.size,files.size)
+        } catch(e:Exception) {
+            if(mode.isPanorama||e is java.util.concurrent.CancellationException)throw e
+            return recoverSphere(files,dir,out,width,options,context,e,progress)
+        } catch(e:OutOfMemoryError) {
+            if(mode.isPanorama)throw e
+            return recoverSphere(files,dir,out,width,options,context,e,progress)
+        } finally {
+            if(!options.diagnostics)File(dir,"sphere-diagnostics").deleteRecursively()
+        }
+    }
+
+    // Every pose is independent: one damaged JSON or unknown focal length
+    // does not invalidate the rest of a capture. Never invent a camera pose.
+    private fun recoveryPoses(files:List<File>):FloatArray {
+        val result=FloatArray(files.size*10)
+        for(i in files.indices){
+            val json=runCatching{JSONObject(File(files[i].parentFile,files[i].nameWithoutExtension+".json").readText())}.getOrNull() ?: continue
+            if(json.optInt("displayRotation",-1)!=0||json.optLong("sensorTimestampNs",0L)<=0L)continue
+            val r=json.optJSONArray("rotationMatrix") ?: continue
+            if(r.length()!=9)continue
+            val values=FloatArray(9){r.optDouble(it,Double.NaN).toFloat()}
+            if(values.any{!it.isFinite()||abs(it)>1.01f})continue
+            val sensor=max(json.optDouble("sensorWidthMm",0.0),json.optDouble("sensorHeightMm",0.0))
+            val focal=runCatching{ExifInterface(files[i].path).getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH,0.0)}.getOrDefault(0.0)
+            val ratio=focal/sensor
+            if(!ratio.isFinite()||ratio !in .35..2.0)continue
+            values.copyInto(result,i*10)
+            result[i*10+9]=ratio.toFloat()
+        }
+        return result
+    }
+
+    private fun recoverSphere(files:List<File>,dir:File,out:File,width:Int,options:Options,
+                              context:android.content.Context?,failure:Throwable,progress:(String)->Unit):Outcome {
+        val diagnostics=File(dir,"sphere-diagnostics").apply{mkdirs()}
+        val reportFile=File(diagnostics,"report.json")
+        val report=runCatching{JSONObject(reportFile.readText())}.getOrDefault(JSONObject())
+        report.put("fullStitchError",failure.message?:failure.javaClass.simpleName)
+        val baseline=File(diagnostics,"ai-baseline.png")
+        val coverage=File(diagnostics,"ai-coverage-full.png")
+        val safeMask=File(diagnostics,"ai-recovery-mask.png")
+        // Never reuse stale AI inputs from a failed full compositor.
+        listOf(baseline,coverage,safeMask,File(diagnostics,"ai-scene-repair-full.png"),
+            File(diagnostics,"nadir-repair-mask.png"),File(diagnostics,"recovery.json")).forEach{it.delete()}
+        val temp=File.createTempFile("sphere-recovery-",".jpg",out.parentFile)
+        var aiCandidate:File?=null
+        try {
+            progress("Photo Sphere: full stitch failed; recovering captured images")
+            val ai=options.aiGapCleanup&&context!=null
+            SphereNative.recoverSphere(files.map{it.absolutePath}.toTypedArray(),width,temp.absolutePath,
+                diagnostics.absolutePath,recoveryPoses(files),ai,SphereNative.StageReporter{progress(it)})
+            val recovery=JSONObject(File(diagnostics,"recovery.json").readText())
+            val used=recovery.getJSONArray("included").length()
+            check(used>0){"No recoverable photographs"}
+            fun validate(file:File){
+                val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
+                BitmapFactory.decodeFile(file.absolutePath,bounds)
+                check(file.length()>0&&bounds.outWidth==width&&bounds.outHeight==width/2){"Invalid recovery JPEG"}
+            }
+            validate(temp)
+            writeSphereMetadata(temp,width,width/2,used)
+            android.system.Os.rename(temp.absolutePath,out.absolutePath)
+            report.put("status","partial_saved").put("recovery",recovery).put("requireAllFrames",false)
+            val aiReport=JSONObject().put("status","not_run")
+            report.put("recoveryAi",aiReport)
+            if(ai&&context!=null&&baseline.isFile&&coverage.isFile&&safeMask.isFile){
+                try {
+                    progress("Local AI: repairing small isolated gaps")
+                    val candidate=File.createTempFile("sphere-recovery-ai-",".jpg",out.parentFile)
+                    aiCandidate=candidate
+                    if(SphereInpainting.repair(context,baseline,coverage,safeMask,null,candidate,aiReport,progress,recoveryOnly=true)){
+                        validate(candidate)
+                        writeSphereMetadata(candidate,width,width/2,used)
+                        android.system.Os.rename(candidate.absolutePath,out.absolutePath)
+                        aiReport.put("status","applied")
+                    }
+                }catch(e:Exception){aiReport.put("status","fallback_original").put("error",e.message?:e.javaClass.simpleName)}
+                 catch(e:OutOfMemoryError){aiReport.put("status","fallback_original").put("error","Insufficient memory for local AI")}
+            }else aiReport.put("status","no_safe_repair_mask_or_disabled")
+            // Diagnostics must never prevent publishing the verified recovery.
+            if(options.diagnostics)runCatching{out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)}
+            progress("Recovered Photo Sphere: "+used+"/"+files.size+" source frames")
+            return Outcome(true,used,files.size)
+        } catch(e:Exception){
+            report.put("status","recovery_failed").put("recoveryError",e.message?:e.javaClass.simpleName)
+            throw IllegalStateException("Photo Sphere recovery failed: "+(e.message?:e.javaClass.simpleName),e)
+        }finally{
+            temp.delete();aiCandidate?.delete();baseline.delete();coverage.delete();safeMask.delete()
+            if(options.diagnostics)runCatching{reportFile.writeText(report.toString(2))}
+        }
     }
     // Fixed adjacency for the 28 existing capture target IDs. Each bit is a
     // candidate overlapping target. Generated once from the known capture layout
@@ -330,7 +423,7 @@ object SphereStitcher {
             report.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
             android.util.Log.i("UltraToneSphere",report.toString())
             if(options.diagnostics)File(diagnostics,"report.json").writeText(report.toString(2))
-            else diagnostics.deleteRecursively()
+            else if(horizontalPanorama)diagnostics.deleteRecursively()
         }
     }
     // Use the composite's creation time, not the orientation or timestamp of

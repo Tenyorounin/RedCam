@@ -41,6 +41,9 @@ jobs:
       - name: Test panorama crop
         run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/panorama_crop_test.cpp -o /tmp/panorama-crop-test && /tmp/panorama-crop-test
 
+      - name: Test Photo Sphere recovery policy
+        run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/sphere_recovery_policy_test.cpp -o /tmp/sphere-recovery-test && /tmp/sphere-recovery-test
+
       - name: Verify colour rendering and build UltraTone release APK
         run: gradle --no-daemon :app:testReleaseUnitTest :app:assembleRelease
 

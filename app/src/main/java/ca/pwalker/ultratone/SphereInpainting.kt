@@ -38,7 +38,7 @@ internal object SphereInpainting {
         BitmapFactory.Options().apply{inPreferredConfig=Bitmap.Config.RGB_565})
 
     fun repair(context:Context,baseline:File,coverage:File,sceneRepair:File?,nadirRepair:File?,candidate:File,
-               report:JSONObject,progress:(String)->Unit):Boolean {
+               report:JSONObject,progress:(String)->Unit,recoveryOnly:Boolean=false):Boolean {
         val started=android.os.SystemClock.elapsedRealtime()
         val image=BitmapFactory.decodeFile(baseline.absolutePath,BitmapFactory.Options().apply{inMutable=true})
             ?:error("Invalid lossless sphere input")
@@ -66,7 +66,7 @@ internal object SphereInpainting {
             // missing rays. Admit only pixels in the nadir chart and cap size.
             var nadir: BitSet?=null
             var nadirCount=0
-            if(nadirRepair?.isFile==true){
+            if(!recoveryOnly&&nadirRepair?.isFile==true){
                 val nm=decodeMask(nadirRepair)
                 if(nm!=null)try{
                     check(nm.width==w&&nm.height==h){"Nadir mask dimensions differ"}
@@ -94,7 +94,7 @@ internal object SphereInpainting {
                     val row=IntArray(w)
                     for(y in 0 until h){
                         sm.getPixels(row,0,w,0,y,w,1)
-                        for(x in 0 until w)if((row[x] and 255)>127&&!holes[y*w+x]){
+                        for(x in 0 until w)if((row[x] and 255)>127&&(if(recoveryOnly)holes[y*w+x] else !holes[y*w+x])){
                             scene[y*w+x]=true;sceneCount++
                         }
                     }
@@ -103,7 +103,7 @@ internal object SphereInpainting {
             // Deliberately mask only small, explicitly detected fragments.
             // Never reinterpret structural pixels/black areas as scene holes.
             val sceneAllowed=sceneCount>0&&sceneCount.toDouble()/(w*h)<=.007
-            val poleAllowed=missing>0&&missing.toDouble()/(w*h)<=MAX_MISSING_FRACTION
+            val poleAllowed=!recoveryOnly&&missing>0&&missing.toDouble()/(w*h)<=MAX_MISSING_FRACTION
             report.put("sceneRepairRequestedPixels",sceneCount).put("sceneRepairAllowed",sceneAllowed)
             if((!poleAllowed||poleCounts.sum()==0)&&!nadirAllowed&&!sceneAllowed){report.put("status","no_safe_repair_mask");return false}
             val pixels=PixelAccess(image)
@@ -127,7 +127,7 @@ internal object SphereInpainting {
                         nadirFilled+=repaired.foreground
                     }
                     if(sceneAllowed){
-                        progress("Local AI: repairing masked cropped foreground")
+                        progress(if(recoveryOnly)"Local AI: repairing isolated recovery holes" else "Local AI: repairing masked cropped foreground")
                         try{
                             sceneFilled=repairScene(environment,session,pixels,holes,scene,w,h,report)
                         }catch(e:Exception){
@@ -136,9 +136,9 @@ internal object SphereInpainting {
                     }
                 }
             }finally{options.close()}
-            report.put("synthesizedPixels",filled+sceneFilled+nadirFilled).put("nativeSynthesizedPixels",filled)
+            report.put("synthesizedPixels",filled+sceneFilled+nadirFilled).put("nativeSynthesizedPixels",filled+(if(recoveryOnly)sceneFilled else 0))
                 .put("sceneSynthesizedPixels",sceneFilled).put("nadirSynthesizedPixels",nadirFilled)
-                .put("remainingNativeHoles",missing-filled).put("remainingNadirForeground",nadirCount-nadirFilled)
+                .put("remainingNativeHoles",missing-filled-(if(recoveryOnly)sceneFilled else 0)).put("remainingNadirForeground",nadirCount-nadirFilled)
                 .put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
             if(filled+sceneFilled+nadirFilled==0){report.put("status","no_safe_repair");return false}
             // Encode once. Outside the explicit repair masks, retain the

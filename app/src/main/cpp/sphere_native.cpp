@@ -154,11 +154,16 @@ struct GeometricLink {
 #include "sphere_tracks.hpp"
 #include "sphere_poles.hpp"
 #include "sphere_compose.hpp"
+#include "sphere_partial_recovery.hpp"
 struct VerifiedMatchCache {
     std::vector<GeometricLink> geometry;
     std::vector<cv::detail::ImageFeatures> baseline;
     std::vector<cv::detail::MatchesInfo> pairs;
     bool ready=false;
+    bool preservePartial=false;
+    size_t bestSize=0;
+    std::vector<cv::detail::ImageFeatures> recoveryFeatures;
+    std::vector<cv::detail::MatchesInfo> recoveryPairs;
 };
 class ReportingMatcher : public cv::detail::BestOf2NearestMatcher {
     using Features=std::vector<cv::detail::ImageFeatures>;
@@ -541,6 +546,10 @@ protected:
             recoverGuided(features,pairs,connected,recoveryLogs);
         }
         saveFeatures(true);
+        if(cache_&&cache_->preservePartial&&connected.size()>=2&&connected.size()>=cache_->bestSize){
+            cache_->bestSize=connected.size();
+            cache_->recoveryFeatures=features;cache_->recoveryPairs=pairs;
+        }
         if(connected.size()!=features.size())throw IncompleteComponent(connected);
         if(cache_){
             cache_->geometry.clear();
@@ -1820,6 +1829,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         bool groupedUsed=false,groupedFallback=false,groupedEverUsed=false,groupedEverFallback=false;
         int groupedCompleted=0,groupedBestCompleted=0;
         VerifiedMatchCache verifiedCache;
+        verifiedCache.preservePartial=!horizontalPanorama;
+        const std::string recoverySeed=report.substr(0,report.find_last_of('/'))+"/recovery-cameras.txt";
         float matchConfidence=0.3f,normalConfidence=1.0f,componentConfidence=0.4f;
         const auto estimateStart=std::chrono::steady_clock::now();
         int64_t estimateMs=0;
@@ -1898,6 +1909,15 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }catch(const IncompleteComponent& e){
                 included=e.included;
                 status=Stitcher::ERR_NEED_MORE_IMGS;
+            }catch(const cv::Exception&){
+                if(horizontalPanorama)throw;
+                // Try the verified graph and then measured poses even if an
+                // OpenCV camera optimizer throws rather than returns a status.
+                status=Stitcher::ERR_CAMERA_PARAMS_ADJUST_FAIL;
+                if(verifiedCache.bestSize>=2){
+                    auto fs=verifiedCache.recoveryFeatures;auto ms=verifiedCache.recoveryPairs;
+                    included=cv::detail::leaveBiggestComponent(fs,ms,componentConfidence);
+                }
             }
             groupedEverUsed=groupedEverUsed||groupedUsed;
             groupedEverFallback=groupedEverFallback||groupedFallback;
@@ -1906,16 +1926,36 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             saveReport(1,static_cast<int>(status),0,0);
             if(status==Stitcher::OK && included.size()==static_cast<size_t>(n))break;
         }
+        // Keep the largest verified component if the full solve fails.
+        // This is deliberately separate from the ordinary full-set renderer.
+        if(!horizontalPanorama&&(status!=Stitcher::OK||included.size()!=static_cast<size_t>(n))&&verifiedCache.bestSize>=2){
+            try{
+                reportStage("Photo Sphere recovery: solving largest verified image component");
+                auto fs=std::move(verifiedCache.recoveryFeatures);
+                auto ms=std::move(verifiedCache.recoveryPairs);
+                auto ids=cv::detail::leaveBiggestComponent(fs,ms,componentConfidence);
+                std::vector<CameraParams> solved;
+                cv::detail::HomographyBasedEstimator estimator;
+                if(ids.size()>=2&&estimator(fs,ms,solved)){
+                    for(auto& c:solved)c.R.convertTo(c.R,CV_32F);
+                    cv::detail::BundleAdjusterRay adjust;
+                    adjust.setConfThresh(componentConfidence);
+                    adjust.setTermCriteria(cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,100,1e-6));
+                    if(adjust(fs,ms,solved))sphere_partial::checkpoint(recoverySeed,solved,ids,images);
+                }
+            }catch(const std::exception&){ /* measured orientation is the next fallback */ }
+        }
         if(included.size()!=static_cast<size_t>(n)){
             std::string missing;
             for(int i=0;i<n;++i)if(std::find(included.begin(),included.end(),i)==included.end()){
                 if(!missing.empty())missing+=", ";
                 missing+=std::to_string(i+1);
             }
-            throw std::runtime_error("OpenCV could not connect all "+std::to_string(n)+" images. Disconnected input positions: "+missing+"; no partial image saved");
+            throw std::runtime_error("OpenCV could not connect all "+std::to_string(n)+" images. Disconnected input positions: "+missing+(horizontalPanorama?"; no partial panorama saved":"; starting Photo Sphere recovery"));
         }
-        if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status)+"; no partial image saved");
+        if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status)+(horizontalPanorama?"; no partial panorama saved":"; starting Photo Sphere recovery"));
         verifiedCache.baseline.clear();verifiedCache.pairs.clear();
+        verifiedCache.recoveryFeatures.clear();verifiedCache.recoveryPairs.clear();
         reportStage("OpenCV: orienting solved sphere and calculating spherical layout");
         auto cameras=stitcher->cameras();
         if(cameras.size()!=included.size())throw std::runtime_error("OpenCV camera/component mismatch");
@@ -1960,7 +2000,12 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             orientHorizontalPanorama(cameras,down,oriented,verticalPanorama,level,chartGravity,importedPanorama);
             if(!oriented)throw std::runtime_error("Could not establish panorama orientation");
             reportStage("OpenCV: panorama leveling: "+orientationMethod+" ("+std::to_string(level.support)+" supports)");
-        }else orientSphere(cameras,included,targetIds,down,oriented);
+        }else {
+            orientSphere(cameras,included,targetIds,down,oriented);
+            // If later geometry/compositing fails the solved camera set survives.
+            try{sphere_partial::checkpoint(recoverySeed,cameras,included,images);}
+            catch(const std::exception&){}
+        }
         reportStage("OpenCV: solving shared ground plane from verified lines and points");
         std::vector<ground::Placement> placements(images.size());
         try{placements=groundModel.solve(cameras,included,sensor,reportStage);}
@@ -2363,5 +2408,29 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         if(env->ExceptionCheck())return;
         jclass c=env->FindClass("java/lang/IllegalStateException");
         env->ThrowNew(c,e.what());
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_recoverSphere(
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring diagnosticDir,
+        jfloatArray poses,jboolean ai,jobject reporter){
+    try{
+        std::vector<std::string> files;
+        for(int i=0;i<env->GetArrayLength(paths);++i){
+            auto p=(jstring)env->GetObjectArrayElement(paths,i);files.push_back(str(env,p));env->DeleteLocalRef(p);
+        }
+        std::vector<float> data(env->GetArrayLength(poses));
+        if(!data.empty())env->GetFloatArrayRegion(poses,0,data.size(),data.data());
+        jclass cls=env->GetObjectClass(reporter);jmethodID update=env->GetMethodID(cls,"update","(Ljava/lang/String;)V");env->DeleteLocalRef(cls);
+        if(env->ExceptionCheck()||!update)return;
+        StageReporter stage=[&](const std::string& msg){
+            auto text=env->NewStringUTF(msg.c_str());
+            if(!text)throw std::runtime_error("Recovery progress allocation failed");
+            env->CallVoidMethod(reporter,update,text);env->DeleteLocalRef(text);
+            if(env->ExceptionCheck())throw std::runtime_error("Recovery progress callback failed");
+        };
+        sphere_partial::recover(files,width,str(env,output),str(env,diagnosticDir),data,ai,stage);
+    }catch(const std::exception& e){
+        if(!env->ExceptionCheck())env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());
     }
 }
