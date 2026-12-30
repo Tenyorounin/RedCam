@@ -233,6 +233,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         <<",\"localTrackAttempts\":"<<scene.localAttempts
         <<",\"localMeshMedianBefore\":"<<(scene.meshFrames?scene.meshBefore/scene.meshFrames:0)
         <<",\"localMeshMedianAfter\":"<<(scene.meshFrames?scene.meshAfter/scene.meshFrames:0)
+        <<",\"seamGraphCuts\":"<<photo.seams.graphCuts
         <<",\"seamChangedCells\":"<<photo.seams.changed<<",\"seamCostBefore\":"<<photo.seams.before
         <<",\"seamCostAfter\":"<<photo.seams.after<<"}";
     std::ifstream geometry(root+"/recovery-cameras.txt.geometry.json");

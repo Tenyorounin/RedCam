@@ -191,7 +191,74 @@ inline float seamCost(const std::vector<Layer>& layers,int a,int b,int y,int x,i
     if(a<0||b<0||a==b)return 0.f;
     return .6f+.5f*(mismatch(layers[a],layers[b],y,x)+mismatch(layers[a],layers[b],ny,nx));
 }
-struct Seams {Mat labels;int changed=0;double before=0,after=0;};
+// Pairwise binary graph cut over the overlap of two currently adjacent
+// labels. The per-edge cost is symmetric and nonnegative, so each swap
+// minimizes exactly the same local energy as the full spherical objective.
+class CutGraph {
+    struct Edge{int v,rev;float cap;};
+    std::vector<std::vector<Edge>> graph;
+    std::vector<int> level,next;
+    bool levels(int s,int t){
+        std::fill(level.begin(),level.end(),-1);std::vector<int> q{ s };level[s]=0;
+        for(size_t i=0;i<q.size();++i){int u=q[i];for(const auto& e:graph[u])if(e.cap>1e-5f&&level[e.v]<0){level[e.v]=level[u]+1;q.push_back(e.v);}}
+        return level[t]>=0;
+    }
+    float send(int u,int t,float amount){
+        if(u==t)return amount;
+        for(int& k=next[u];k<int(graph[u].size());++k){
+            auto& e=graph[u][k];if(e.cap<=1e-5f||level[e.v]!=level[u]+1)continue;
+            float f=send(e.v,t,std::min(amount,e.cap));
+            if(f>1e-5f){e.cap-=f;graph[e.v][e.rev].cap+=f;return f;}
+        }
+        return 0;
+    }
+public:
+    explicit CutGraph(int n):graph(n),level(n),next(n){}
+    void link(int u,int v,float cap,float reverse=0){
+        int a=int(graph[u].size()),b=int(graph[v].size());
+        graph[u].push_back({v,b,cap});graph[v].push_back({u,a,reverse});
+    }
+    std::vector<int> cut(int s,int t){
+        while(levels(s,t)){
+            std::fill(next.begin(),next.end(),0);
+            while(send(s,t,1e8f)>1e-5f){}
+        }
+        // The final residual reachability is the source side of the cut.
+        return level;
+    }
+};
+inline int swapLabels(const std::vector<Layer>& layers,Mat& labels,int a,int b){
+    int w=labels.cols,h=labels.rows;
+    Mat index(h,w,CV_32S,Scalar(-1));std::vector<Point> pts;
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        int k=labels.at<short>(y,x);
+        if((k==a||k==b)&&layers[a].rank.at<uchar>(y,x)&&layers[b].rank.at<uchar>(y,x)){
+            index.at<int>(y,x)=int(pts.size());pts.emplace_back(x,y);
+        }
+    }
+    // Bound the allocation and recursive augmenting path length on mobile.
+    if(pts.empty()||pts.size()>45000)return 0;
+    int source=int(pts.size()),sink=source+1;CutGraph graph(sink+1);
+    for(int i=0;i<source;++i){
+        int x=pts[i].x,y=pts[i].y;float ca=dataCost(layers[a],y,x),cb=dataCost(layers[b],y,x);
+        const int xs[]={wrap(x-1,w),wrap(x+1,w),x,x},ys[]={y,y,y-1,y+1};
+        for(int k=0;k<4;++k){
+            int nx=xs[k],ny=ys[k];if(ny<0||ny>=h)continue;
+            int j=index.at<int>(ny,nx);
+            if(j>=0){
+                if(j>i){float c=seamCost(layers,a,b,y,x,ny,nx);graph.link(i,j,c,c);}
+            }else{
+                int fixed=labels.at<short>(ny,nx);
+                ca+=seamCost(layers,a,fixed,y,x,ny,nx);cb+=seamCost(layers,b,fixed,y,x,ny,nx);
+            }
+        }
+        graph.link(source,i,cb);graph.link(i,sink,ca);
+    }
+    auto reachable=graph.cut(source,sink);int changed=0;
+    for(int i=0;i<source;++i){auto& v=labels.at<short>(pts[i]);short k=short(reachable[i]>=0?a:b);changed+=k!=v;v=k;}
+    return changed;
+}
+struct Seams {Mat labels;int changed=0,graphCuts=0;double before=0,after=0;};
 inline Seams chooseSeams(const std::vector<Layer>& layers){
     Seams out;if(layers.empty()||layers[0].rank.empty())return out;
     Size sz=layers[0].rank.size();const int n=int(layers.size()),w=sz.width,h=sz.height;
@@ -263,8 +330,31 @@ inline Seams chooseSeams(const std::vector<Layer>& layers){
         }
         if(!changes)break;
     }
+    // Optimize adjacent source pairs globally within their real overlap.
+    // Unlike local pixel/tile moves, the cut can reroute a whole long seam
+    // around a displaced tree, pole, mountain or other coherent object.
+    for(int pass=0;pass<2;++pass){
+        std::vector<int> adjacent(n*n,0);
+        auto count=[&](int a,int b){if(a>=0&&b>=0&&a!=b){if(a>b)std::swap(a,b);++adjacent[a*n+b];}};
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            int a=out.labels.at<short>(y,x);count(a,out.labels.at<short>(y,wrap(x+1,w)));
+            if(y+1<h)count(a,out.labels.at<short>(y+1,x));
+        }
+        std::vector<std::pair<int,int>> ordered;
+        for(int a=0;a<n;++a)for(int b=a+1;b<n;++b)if(adjacent[a*n+b]>=4)ordered.emplace_back(adjacent[a*n+b],a*n+b);
+        std::sort(ordered.rbegin(),ordered.rend());
+        int changes=0;
+        for(size_t k=0;k<std::min<size_t>(48,ordered.size());++k){
+            int pair=ordered[k].second;
+            // Numerical tolerance and the periodic chart edge are verified
+            // against the exact objective before publication.
+            int c=swapLabels(layers,out.labels,pair/n,pair%n);
+            if(c){++out.graphCuts;changes+=c;}
+        }
+        if(!changes)break;
+    }
     out.after=objective();
-    if(out.after>out.before+1e-4){out.labels=initial;out.after=out.before;}
+    if(out.after>out.before+1e-4){out.labels=initial;out.after=out.before;out.graphCuts=0;}
     out.changed=countNonZero(out.labels!=initial);
     return out;
 }

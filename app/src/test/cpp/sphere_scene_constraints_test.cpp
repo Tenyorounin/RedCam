@@ -4,6 +4,7 @@
 using namespace cv;
 using namespace sphere_scene;
 int main(){
+    std::cout<<std::unitbuf;
     // An actual sky/land color boundary, including a gap in source coverage.
     Mat scene(110,skyWidth,CV_8UC3,Scalar(205,145,85)),valid(scene.size(),CV_8U,Scalar(0));
     for(int x=40;x<480;++x){
@@ -54,7 +55,7 @@ int main(){
     }
     auto seams=chooseSeams(layers);
     std::cout<<"Seam cost: "<<seams.before<<" -> "<<seams.after<<", changed "<<seams.changed<<" cells\n";
-    assert(seams.changed>0&&seams.after<seams.before);
+    assert(seams.changed>0&&seams.after<seams.before&&seams.graphCuts>0);
     for(int y=0;y<h;++y)for(int x=0;x<w;++x){
         int i=seams.labels.at<short>(y,x);
         if(y==0||y==h-1)assert(i==-1);else assert(i>=0&&layers[i].rank.at<uchar>(y,x)>0);
