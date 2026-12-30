@@ -1935,6 +1935,23 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 reportStage("Photo Sphere recovery: solving largest verified image component");
                 auto fs=std::move(verifiedCache.recoveryFeatures);
                 auto ms=std::move(verifiedCache.recoveryPairs);
+                // Preserve visual geometry even if the unconstrained
+                // component estimator or bundle adjustment cannot converge.
+                // Use actual matched rays, physical focal calibration, and
+                // measured attitude as a bounded prior for outdoor scenes.
+                try {
+                    std::vector<sphere_partial::Camera> refined;
+                    auto stats=sphere_partial::refineMeasured(images,fs,ms,calibration,refined);
+                    if(stats.refined>0){
+                        sphere_partial::saveRefined(recoverySeed+".pose",refined);
+                        reportStage("Photo Sphere recovery: "+std::to_string(stats.refined)+" visually constrained cameras, "+
+                                    std::to_string(stats.edges)+" rotation links, "+std::to_string(stats.horizons)+" water horizons");
+                    }
+                    std::ofstream g(recoverySeed+".geometry.json");
+                    g<<"{\"rotationLinks\":"<<stats.edges<<",\"waterHorizons\":"<<stats.horizons
+                     <<",\"refinedFrames\":"<<stats.refined<<",\"rotationResidualBeforeDeg\":"<<stats.before
+                     <<",\"rotationResidualAfterDeg\":"<<stats.after<<"}";
+                }catch(const std::exception& e){reportStage("Photo Sphere recovery: constrained solve unavailable");}
                 auto ids=cv::detail::leaveBiggestComponent(fs,ms,componentConfidence);
                 std::vector<CameraParams> solved;
                 cv::detail::HomographyBasedEstimator estimator;
@@ -1943,9 +1960,12 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                     cv::detail::BundleAdjusterRay adjust;
                     adjust.setConfThresh(componentConfidence);
                     adjust.setTermCriteria(cv::TermCriteria(cv::TermCriteria::COUNT|cv::TermCriteria::EPS,100,1e-6));
-                    if(adjust(fs,ms,solved))sphere_partial::checkpoint(recoverySeed,solved,ids,images);
+                    if(adjust(fs,ms,solved)) {
+                        sphere_partial::checkpoint(recoverySeed,solved,ids,images);
+                        reportStage("Photo Sphere recovery: component bundle adjustment completed");
+                    }else reportStage("Photo Sphere recovery: component bundle adjustment did not converge");
                 }
-            }catch(const std::exception&){ /* measured orientation is the next fallback */ }
+            }catch(const std::exception& e){reportStage("Photo Sphere recovery: component solve failed: "+std::string(e.what()));}
         }
         if(included.size()!=static_cast<size_t>(n)){
             std::string missing;

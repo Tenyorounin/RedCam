@@ -16,6 +16,9 @@ inline bool valid(const Camera& c){
     for(double v:c.R.val)if(!std::isfinite(v))return false;
     return norm(Mat(c.R.t()*c.R-Matx33d::eye()))<.12&&determinant(Mat(c.R))>.9;
 }
+}
+#include "sphere_recovery_geometry.hpp"
+namespace sphere_partial {
 // Use normalized intrinsics so recovery can sample the original JPEG instead
 // of upscaling the registration input. The checkpoint is geometry only.
 inline void checkpoint(const std::string& path,const std::vector<CameraParams>& cameras,
@@ -74,24 +77,29 @@ inline Vec3b sample(const Mat& image,float x,float y){
     for(int c=0;c<3;++c)out[c]=saturate_cast<uchar>((1-dy)*((1-dx)*p[c]+dx*q[c])+dy*((1-dx)*r[c]+dx*s[c]));
     return out;
 }
-inline void projectImage(const Mat& source,const Camera& c,Mat& canvas,Mat& scores,const sphere_render::Rays& rays){
-    const double f=c.focal*std::max(source.cols,source.rows);
-    const Matx33d k(f,0,c.cx*source.cols,0,f,c.cy*source.rows,0,0,1);
-    sphere_render::Frame frame;frame.image=&source;
-    frame.invW=1.f/std::max(1,source.cols-1);frame.invH=1.f/std::max(1,source.rows-1);
-    const auto p=k*c.R.t();
-    for(int j=0;j<9;++j)frame.projection.val[j]=float(p.val[j]);
+}
+// Include after Camera and the geometry helpers are defined.
+#include "sphere_recovery_photometric.hpp"
+namespace sphere_partial {
+inline void projectImage(const Mat& source,const Camera& c,Mat& canvas,Mat& scores,const sphere_render::Rays& rays,
+                         const Photometric* photo=nullptr,int sourceIndex=-1,int target=-1){
+    const auto frame=recoveryFrame(source,c,target);
     parallel_for_(Range(0,canvas.rows),[&](const Range& rows){
         for(int y=rows.start;y<rows.end;++y){
             auto* out=canvas.ptr<Vec3b>(y);auto* best=scores.ptr<uchar>(y);
             for(int x=0;x<canvas.cols;++x){
-                // Score bands ensure measured frames never overwrite verified
-                // coverage, and center pixels win within the same band.
                 if(best[x]>=128&&c.priority==1)continue;
-                float sx,sy,score;
-                if(!sphere_render::project(frame,rays.ray(x,y),sx,sy,score))continue;
+                float sx,sy,score;const auto ray=rays.ray(x,y);
+                if(!sphere_render::project(frame,ray,sx,sy,score))continue;
                 const int rank=sphere_recovery_policy::rank(c.priority,score);
-                if(rank>best[x]){out[x]=sample(source,sx,sy);best[x]=uchar(rank);}
+                if(rank>best[x]){
+                    auto raw=sample(source,sx,sy);
+                    if(photo){
+                        auto v=featherColor(photo,sourceIndex,sx,sy,source,ray,x,y,canvas.cols,canvas.rows,raw);
+                        out[x]=Vec3b(saturate_cast<uchar>(v[0]),saturate_cast<uchar>(v[1]),saturate_cast<uchar>(v[2]));
+                    }else out[x]=raw;
+                    best[x]=uchar(rank);
+                }
             }
         }
     });
@@ -122,16 +130,25 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
     const int n=int(paths.size()),height=width/2;
     if(n<1||width<2||width%2)throw std::runtime_error("Invalid recovery inputs");
     auto matched=load(root+"/recovery-cameras.txt",n);
+    auto poseRefined=load(root+"/recovery-cameras.txt.pose",n);
     std::vector<Camera> measured(n);
-    // Android attitude is device-to-world. Portrait image right/down/forward
-    // are device +X/-Y/-Z; chart right/down/forward are world X/-Z/+Y.
-    const Matx33d chart(1,0,0,0,0,-1,0,1,0),device(1,0,0,0,-1,0,0,0,-1);
-    if(poses.size()==size_t(n*10))for(int i=0;i<n;++i){
-        Camera c;Matx33d R;for(int j=0;j<9;++j)R.val[j]=poses[i*10+j];
-        c.R=chart*R*device;c.focal=poses[i*10+9];
-        if(valid(c)){c.priority=1;measured[i]=c;}
-    }
+    for(int i=0;i<n;++i)measured[i]=measuredCamera(poses,i);
+    int refined=0;
+    for(int i=0;i<n;++i)if(poseRefined[i].priority==2&&measured[i].priority==1)++refined;
+    const int matchedCount=int(std::count_if(matched.begin(),matched.end(),[](const Camera& c){return c.priority==2;}));
     auto cameras=combine(matched,measured);
+    if(refined && refined>=matchedCount){
+        // The constrained solution is already in the measured world chart.
+        // Keep valid geometry and use intact sensor orientations for sky/poles.
+        cameras=measured;
+        for(int i=0;i<n;++i)if(poseRefined[i].priority==2&&measured[i].priority==1)cameras[i]=poseRefined[i];
+    }else refined=0; // diagnostics describe cameras actually used
+    Photometric photo;bool photometric=false;
+    try {
+        photo=preparePhotometric(paths,cameras,report);
+        photometric=!photo.target.empty();
+        if(photometric)report("Photo Sphere recovery: feathering exposure and sky transitions");
+    }catch(const std::exception&){report("Photo Sphere recovery: exposure matching unavailable; preserving source pixels");}
     const auto slash=output.find_last_of('/');
     const std::string scratch=slash==std::string::npos?root:output.substr(0,slash);
     panorama_resolution::MappedMat backing(scratch,height,width,CV_8UC3),scoreBacking(scratch,height,width,CV_8U);
@@ -144,7 +161,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         Mat image;try{image=imread(paths[i],IMREAD_COLOR);}catch(const cv::Exception&){}
         if(image.empty())try{image=imread(paths[i],IMREAD_REDUCED_COLOR_2);}catch(const cv::Exception&){}
         if(image.empty())continue;
-        projectImage(image,cameras[i],canvas,scores,rays);
+        projectImage(image,cameras[i],canvas,scores,rays,photometric?&photo:nullptr,i,recoveryTarget(paths,i));
         included.push_back(i);if(pr==2)++verified;else ++pose;
     }
     // Legacy datasets with neither reliable matches nor attitude: preserve
@@ -180,6 +197,11 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
     json<<"{\"included\":[";
     for(size_t i=0;i<included.size();++i){if(i)json<<",";json<<included[i];}
     json<<"],\"verifiedFrames\":"<<verified<<",\"poseFrames\":"<<pose<<",\"singleFrameFallback\":"<<(single?"true":"false")
-        <<",\"missingPixels\":"<<(width*height-covered)<<",\"outputWidth\":"<<width<<",\"outputHeight\":"<<height<<"}";
+        <<",\"poseRefinedFrames\":"<<refined<<",\"photometricApplied\":"<<(photometric?"true":"false")
+        <<",\"featheredCells\":"<<photo.feathered<<",\"skyFeatherCells\":"<<photo.skyCells
+        <<",\"missingPixels\":"<<(width*height-covered)<<",\"outputWidth\":"<<width<<",\"outputHeight\":"<<height;
+    std::ifstream geometry(root+"/recovery-cameras.txt.geometry.json");
+    if(geometry){std::ostringstream data;data<<geometry.rdbuf();if(!data.str().empty())json<<",\"visualRecovery\":"<<data.str();}
+    json<<"}";
 }
 }

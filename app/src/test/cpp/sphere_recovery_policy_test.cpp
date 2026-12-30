@@ -7,6 +7,14 @@ int main(){
     assert(rank(0,.5f)==0);
     assert(rank(1,0.f)>0);
     assert(rank(2,.4f)>rank(2,.1f));
+    assert(featherWeight(0.f,1,true)==0.f);
+    assert(featherWeight(-.4f,2,true)==0.f);
+    assert(featherWeight(.5f,0,true)==0.f);
+    assert(featherWeight(.5f,2,true)==1.f);
+    assert(featherWeight(.5f,1,true)==.75f);
+    assert(featherWeight(.04f,1,true)<featherWeight(.10f,1,true));
+    assert(featherWeight(.10f,1,true)<featherWeight(.10f,1,false));
+    assert(featherWeight(.03f,2,true)<featherWeight(.2f,1,true)); // soft pose transition
     const int w=1088,h=544;
     assert(admitHole(100,100,10,10,100,w,h,0));
     assert(!admitHole(0,100,10,10,100,w,h,0));
