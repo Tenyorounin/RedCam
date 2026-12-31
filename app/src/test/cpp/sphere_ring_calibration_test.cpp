@@ -1,6 +1,7 @@
 #include <cassert>
 #include <iostream>
 #include "../../main/cpp/sphere_ring_calibration.hpp"
+#include "../../main/cpp/sphere_capture_graph.hpp"
 using namespace cv;
 using namespace sphere_ring;
 static Matx33d yawR(double y){double a=y*deg;return Matx33d(cos(a),0,sin(a),0,1,0,-sin(a),0,cos(a));}
@@ -9,6 +10,54 @@ static Point2f pixel(const View& v,Vec3d world){
     return Point2f(float((q[0]/q[2]*f+v.cx*v.size.width)/(v.size.width-1)),
                    float((q[1]/q[2]*f+v.cy*v.size.height)/(v.size.height-1)));
 }
+
+// Full capture with a genuinely unmatchable floor pole. Real correspondences
+// span the remaining overlapping frames. The primary chart must include the
+// floor at recorded pose without inventing any descriptor matches.
+static void testFullCapture(){
+    std::vector<View> actual,measured;
+    auto pitch=[](double p){double a=-p*deg;return Matx33d(1,0,0,0,cos(a),-sin(a),0,sin(a),cos(a));};
+    for(int i=0;i<28;++i){
+        double yaw=0,p=0;
+        if(i==0)p=90;
+        else if(i<=8){yaw=(i-1)*45.;p=43;}
+        else if(i<=18)yaw=(i-9)*36.;
+        else if(i<=26){yaw=(i-19)*45.;p=-43;}
+        else p=-90;
+        View v{yawR(yaw)*pitch(p),.85,.5,.5,Size(480,640)};actual.push_back(v);
+        v.focal=.7046569;v.R=expRotation(Vec3d(2*sin(i*1.3),2*cos(i*.9),1.2*sin(i*.7))*deg)*v.R;
+        measured.push_back(v);
+    }
+    std::vector<Pair> pairs;
+    for(int a=1;a<28;++a)for(int b=a+1;b<28;++b){
+        Pair e{a,b,{}};
+        for(int x=1;x<20;++x)for(int y=1;y<24;++y){
+            Point2f u(x/20.f,y/24.f);
+            auto world=actual[a].R*ray(actual[a],u,1.);
+            if((actual[b].R.t()*world)[2]<=0)continue;
+            auto q=pixel(actual[b],world);
+            if(q.x<.02||q.x>.98||q.y<.02||q.y>.98)continue;
+            q+=Point2f(.0003f*sin(x*3+y*7),.0003f*cos(x*5-y*2));
+            e.points.emplace_back(u,q);
+        }
+        if(e.points.size()<20)continue;
+        std::vector<std::pair<Point2f,Point2f>> limited;
+        int step=std::max(1,int(e.points.size()/80));
+        for(size_t i=0;i<e.points.size();i+=step)limited.push_back(e.points[i]);
+        e.points.swap(limited);pairs.push_back(std::move(e));
+    }
+    auto r=sphere_capture::solveGraph(measured,pairs);
+    std::cout<<"Full capture graph "<<r.accepted<<": "<<r.visual<<" visual, "<<r.poseOnly
+             <<" pose-only, scale "<<r.scale<<", held-out "<<r.before<<" -> "<<r.after
+             <<", coverage "<<r.coverageAfter<<"\n";
+    assert(r.accepted&&r.views.size()==28&&r.visual>=20&&r.poseOnly>=1&&!r.supported[0]);
+    assert(rotationDistance(r.views[0].R,measured[0].R)<.001);
+    assert(r.after<.85&&r.after<r.before*.70&&r.coverageAfter>=.995);
+    assert(std::abs(r.scale-.85/.7046569)<.08);
+    // A sparse or corrupted graph must still use the established recovery.
+    pairs.resize(4);assert(!sphere_capture::solveGraph(measured,pairs).accepted);
+}
+
 int main(){
     std::cout<<std::unitbuf;
     std::vector<View> actual,prior,baseline;
@@ -71,4 +120,5 @@ int main(){
     assert(!closeHorizon(drift,prior,pairs,incomplete).accepted); // no evidence at missing end
     pairs.pop_back();assert(!solve(prior,baseline,pairs).accepted);
     assert(!closeHorizon(drift,prior,pairs,horizons).accepted);
+    testFullCapture();
 }

@@ -158,6 +158,7 @@ struct GeometricLink {
 #include "sphere_partial_recovery.hpp"
 #include "sphere_progressive_recovery.hpp"
 #include "sphere_unified_scene.hpp"
+#include "sphere_capture_graph.hpp"
 #include "sphere_repair.hpp"
 #include "coach_native.hpp"
 struct VerifiedMatchCache {
@@ -1850,6 +1851,9 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         float matchConfidence=0.3f,normalConfidence=1.0f,componentConfidence=0.4f;
         const auto estimateStart=std::chrono::steady_clock::now();
         int64_t estimateMs=0;
+        sphere_capture::Solution captureGraph;
+        std::vector<CameraParams> captureCameras;
+        int initialVisualComponent=0;
         auto saveReport=[&](int stage,int code,int panoWidth,int panoHeight){
             std::ofstream f(report);
             f<<"{\"opencvVersion\":\""<<CV_VERSION<<"\",\"stage\":"<<stage
@@ -1867,7 +1871,21 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"groupedEverApplied\":"<<(groupedEverUsed?"true":"false")
              <<",\"groupedFallback\":"<<((groupedFallback||groupedEverFallback)?"true":"false")
              <<",\"groupedSectionsCompleted\":"<<groupedCompleted
-             <<",\"groupedBestSectionsCompleted\":"<<groupedBestCompleted<<"}";
+             <<",\"groupedBestSectionsCompleted\":"<<groupedBestCompleted
+             <<",\"captureGraph\":{\"accepted\":"<<(captureGraph.accepted?"true":"false")
+             <<",\"initialVisualComponent\":"<<initialVisualComponent
+             <<",\"visualFrames\":"<<captureGraph.visual<<",\"poseOnlyFrames\":"<<captureGraph.poseOnly
+             <<",\"links\":"<<captureGraph.links<<",\"largestRotationCore\":"<<captureGraph.core
+             <<",\"heldOutTracks\":"<<captureGraph.holdout<<",\"sharedFocalScale\":"<<captureGraph.scale
+             <<",\"meanHeldOutBeforeDeg\":"<<captureGraph.before<<",\"meanHeldOutAfterDeg\":"<<captureGraph.after
+             <<",\"worstHeldOutMedianDeg\":"<<captureGraph.worst
+             <<",\"coverageBefore\":"<<captureGraph.coverageBefore<<",\"coverageAfter\":"<<captureGraph.coverageAfter
+             <<",\"poseOnlyInputIndices\":[";
+            bool first=true;
+            if(captureGraph.accepted)for(int i=0;i<int(captureGraph.supported.size());++i)if(!captureGraph.supported[i]){
+                if(!first)f<<",";first=false;f<<i;
+            }
+            f<<"]}}";
         };
         match_recovery::Data guided;
         for(int attempt=0;attempt<2;++attempt){
@@ -1952,8 +1970,61 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             saveReport(1,static_cast<int>(status),0,0);
             if(status==Stitcher::OK && included.size()==static_cast<size_t>(n))break;
         }
-        // Keep the largest verified component if the full solve fails.
-        // This is deliberately separate from the ordinary full-set renderer.
+        initialVisualComponent=int(included.size());
+        // An isolated featureless floor/pole must not force 27 usable
+        // photographs out of the normal renderer. Before any partial
+        // recovery, solve a coherent full capture chart using real tracks
+        // and the recorded camera attitude, with one calibrated lens scale.
+        // Only a sufficiently supported, held-out-validated solution may
+        // enter the SAME renderer used by the successful OpenCV path.
+        if(!horizontalPanorama&&(status!=Stitcher::OK||included.size()!=size_t(n))&&
+           n==28&&targetIds.size()==28&&verifiedCache.bestSize>=20&&calibration.size()==size_t(n*10)){
+            const auto priorIncluded=included;const auto priorStatus=status;
+            try{
+                bool ordered=true;for(int i=0;i<n;++i)ordered=ordered&&targetIds[i]==i;
+                if(ordered){
+                    reportStage("Photo Sphere: checking full capture geometry against verified image tracks");
+                    auto& fs=verifiedCache.recoveryFeatures;auto& ms=verifiedCache.recoveryPairs;
+                    sphere_partial::saveLocalMatches(recoverySeed+".tracks",fs,ms);
+                    auto matches=sphere_partial::loadLocalMatches(recoverySeed+".tracks",n);
+                    std::vector<sphere_ring::Pair> pairs;
+                    for(auto& p:matches)pairs.push_back({p.a,p.b,p.points});
+                    std::vector<sphere_ring::View> prior;
+                    for(int i=0;i<n;++i)prior.push_back(sphere_partial::ringView(sphere_partial::measuredCamera(calibration,i),images[i]));
+                    captureGraph=sphere_capture::solveGraph(prior,pairs);
+                    if(captureGraph.accepted){
+                        captureCameras.resize(n);
+                        for(int i=0;i<n;++i){
+                            auto& v=captureGraph.views[i];auto& c=captureCameras[i];
+                            c.focal=v.focal*std::max(v.size.width,v.size.height);c.aspect=1.;
+                            c.ppx=v.cx*v.size.width;c.ppy=v.cy*v.size.height;
+                            Mat(v.R).convertTo(c.R,CV_32F);
+                        }
+                        included.resize(n);for(int i=0;i<n;++i)included[i]=i;
+                        status=Stitcher::OK;
+                        reportStage("Photo Sphere: full capture graph verified ("+std::to_string(captureGraph.visual)+
+                            " visually supported cameras, "+std::to_string(captureGraph.poseOnly)+" recorded-pose cameras)");
+                        // The ordinary matcher could throw before it passed
+                        // the verified original points to the floor/ceiling
+                        // model. Preserve them independently of rotation fits.
+                        try{
+                            verifiedCache.geometry.clear();
+                            for(auto& p:matches)for(auto t:p.points){
+                                auto a=images[p.a].size(),b=images[p.b].size();
+                                verifiedCache.geometry.push_back({p.a,p.b,
+                                    Point2f(t.first.x*(a.width-1),t.first.y*(a.height-1)),
+                                    Point2f(t.second.x*(b.width-1),t.second.y*(b.height-1)),1.f});
+                            }
+                            if(groundModel.ready)groundModel.addVerified(verifiedCache.geometry);
+                            groundModel.save(groundReport);
+                        }catch(const std::exception&){reportStage("Photo Sphere: optional ground-track transfer unavailable");}
+                    }else reportStage("Photo Sphere: full capture graph did not pass validation; retaining partial recovery");
+                }
+            }catch(const std::exception&){captureGraph.accepted=false;captureCameras.clear();included=priorIncluded;status=priorStatus;}
+            estimateMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-estimateStart).count();
+            saveReport(1,static_cast<int>(status),0,0);
+        }
+        // Keep the largest verified component if both full solves fail.
         if(!horizontalPanorama&&(status!=Stitcher::OK||included.size()!=static_cast<size_t>(n))&&verifiedCache.bestSize>=2){
             try{
                 reportStage("Photo Sphere recovery: solving largest verified image component");
@@ -2020,7 +2091,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Mat> sceneThumbs;
         std::vector<uchar> protectedSceneFrames(n,0);
         reportStage("OpenCV: orienting solved sphere and calculating spherical layout");
-        auto cameras=stitcher->cameras();
+        auto cameras=captureGraph.accepted?std::move(captureCameras):stitcher->cameras();
         if(cameras.size()!=included.size())throw std::runtime_error("OpenCV camera/component mismatch");
         std::vector<cv::Vec3d> originalDirections;
         for(const auto& c:cameras)originalDirections.push_back(cameraDirection(c));
@@ -2064,18 +2135,25 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(!oriented)throw std::runtime_error("Could not establish panorama orientation");
             reportStage("OpenCV: panorama leveling: "+orientationMethod+" ("+std::to_string(level.support)+" supports)");
         }else {
-            orientSphere(cameras,included,targetIds,down,oriented);
+            if(captureGraph.accepted){
+                // The measured graph is already in the upright chart. An
+                // arbitrary ring-based world tilt would undo its gravity.
+                down=Vec3d(0,1,0);oriented=true;
+                orientationMethod="calibrated capture graph with measured gravity";
+            }else orientSphere(cameras,included,targetIds,down,oriented);
             // The established renderer remains the baseline. Extra scene
             // observations are tested in its upright chart before plane
             // geometry, so no correction invalidates a previously fitted plane.
             try{
                 sceneCameras=sphere_partial::fromSolved(cameras,included,images);
+                if(captureGraph.accepted)for(int i=0;i<n;++i)
+                    if(!captureGraph.supported[i]&&sceneCameras[i].priority)sceneCameras[i].priority=1;
                 sceneThumbs=sphere_partial::sceneThumbnails(images);
                 for(const auto& edge:groundModel.edges)if(edge.accepted&&edge.lines>=3){
                     protectedSceneFrames[edge.a]=protectedSceneFrames[edge.b]=1;
                 }
                 unified.protectedFrames=int(std::count(protectedSceneFrames.begin(),protectedSceneFrames.end(),uchar(1)));
-                if(std::all_of(sceneCameras.begin(),sceneCameras.end(),[](const auto& c){return c.priority==2;})){
+                if(std::all_of(sceneCameras.begin(),sceneCameras.end(),[](const auto& c){return c.priority>0;})){
                     sceneNatural=sphere_partial::supplementalTracks(sceneThumbs,sceneCameras,expectedOverlap,sceneVerified,unified,reportStage);
                     auto candidate=sceneCameras;
                     sphere_partial::evaluateSolvedScene(originalPaths,sceneThumbs,calibration,sceneVerified,sceneNatural,
@@ -2090,8 +2168,16 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 reportStage("Photo Sphere: optional scene checks unavailable; keeping established camera geometry");
             }
             // If later geometry/compositing fails the solved camera set survives.
-            try{sphere_partial::checkpoint(recoverySeed,cameras,included,images);}
-            catch(const std::exception&){}
+            try{
+                if(captureGraph.accepted){
+                    // Preserve only visually supported cameras as verified
+                    // if later rendering fails. Pose-only frames keep their
+                    // honest status in the partial-recovery path.
+                    std::vector<CameraParams> known;std::vector<int> ids;
+                    for(int i=0;i<n;++i)if(captureGraph.supported[i]){known.push_back(cameras[i]);ids.push_back(i);}
+                    sphere_partial::checkpoint(recoverySeed,known,ids,images);
+                }else sphere_partial::checkpoint(recoverySeed,cameras,included,images);
+            }catch(const std::exception&){}
         }
         reportStage("OpenCV: solving shared ground plane from verified lines and points");
         std::vector<ground::Placement> placements(images.size());

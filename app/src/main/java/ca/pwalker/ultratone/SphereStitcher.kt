@@ -411,13 +411,22 @@ object SphereStitcher {
             val featureData=runCatching{JSONObject(featureReport.readText())}.getOrNull()
             if(featureData!=null)report.put("featureMatching",featureData)
             val frameFeatures=featureData?.optJSONArray("frames")
-            report.put("connectedFrames",selected.size)
+            val captureGraph=native?.optJSONObject("captureGraph")
+            val graphAccepted=captureGraph?.optBoolean("accepted",false)==true
+            val poseOnlyIndices=captureGraph?.optJSONArray("poseOnlyInputIndices")
+            val poseOnly=if(graphAccepted&&poseOnlyIndices!=null)
+                (0 until poseOnlyIndices.length()).map{poseOnlyIndices.getInt(it)}.toSet() else emptySet<Int>()
+            report.put("connectedFrames",if(graphAccepted)captureGraph!!.optInt("initialVisualComponent",selected.size) else selected.size)
+            report.put("renderedFrames",selected.size)
+            if(graphAccepted)report.put("poseOnlyFiles",org.json.JSONArray(files.indices.filter{it in poseOnly}.map{files[it].name}))
             report.put("disconnectedFiles",org.json.JSONArray(files.indices.filter{it !in selected}.map{files[it].name}))
             report.put("perFrame",org.json.JSONArray(files.indices.map{i->
                 val feature=frameFeatures?.optJSONObject(i)
                 val insufficient=feature?.optBoolean("insufficientFeatures",false)==true
                 JSONObject().put("file",files[i].name)
-                    .put("status",if(insufficient)"insufficient features for OpenCV matching" else if(used==null)"not solved" else if(i in selected)"included in OpenCV component" else "excluded by OpenCV")
+                    .put("status",if(graphAccepted&&i in poseOnly)"included by recorded pose in full capture graph"
+                        else if(graphAccepted&&i in selected)"included by verified visual constraints in full capture graph"
+                        else if(insufficient)"insufficient features for OpenCV matching" else if(used==null)"not solved" else if(i in selected)"included in OpenCV component" else "excluded by OpenCV")
                     .apply{if(feature!=null){put("keypoints",feature.optInt("keypoints"));put("descriptors",feature.optInt("descriptors"))}}
             }))
             report.put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
