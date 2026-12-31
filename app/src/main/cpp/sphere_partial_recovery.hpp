@@ -160,13 +160,41 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
             double scale=std::min(1.,640./std::max(img.cols,img.rows));
             if(scale<1.)resize(img,thumbs[i],Size(),scale,scale,INTER_AREA);else thumbs[i]=img;
         }
-        report("Photo Sphere recovery: matching natural skyline contours");
+        auto pairs=loadLocalMatches(root+"/recovery-cameras.txt.tracks",n);
+        writeRecoveryCameras(root+"/recovery-cameras.txt.measured",measured);
         auto refinedCameras=cameras;
+        // The complete successful native renderer and independently solved
+        // component cameras are untouched. This repairs only the failed
+        // component's contradictory measured-pose middle-ring geometry.
+        if(matchedCount==0&&refined>0){
+            report("Photo Sphere recovery: checking shared focal scale and middle-ring alignment");
+            refineRing(paths,thumbs,measured,refinedCameras,pairs,scene);
+            if(scene.ring.accepted)report("Photo Sphere recovery: coherent middle ring verified");
+        }
+        report("Photo Sphere recovery: matching natural skyline contours");
+        if(scene.ring.accepted){
+            // Try the common scale on still-unregistered same-lens upper
+            // views, but publish only independently corroborated contours.
+            auto scaled=refinedCameras;SceneStats extra;
+            for(int i=19;i<=26;++i)if(scaled[i].priority==1&&measured[i].priority&&
+                std::abs(measured[i].focal/measured[9].focal-1.)<.035)scaled[i].focal=measured[i].focal*scene.ring.scale;
+            refineSkylines(thumbs,scaled,extra);
+            auto trial=refinedCameras;
+            for(int i=19;i<=26;++i)if(trial[i].priority==1&&scaled[i].priority==2)trial[i]=scaled[i];
+            if(newCoverageHoles(thumbs,refinedCameras,trial)<=12){
+                refinedCameras.swap(trial);scene.skyFrames+=extra.skyFrames;scene.skyLinks+=extra.skyLinks;
+            }
+            scene.skyTests+=extra.skyTests;
+        }
         refineSkylines(thumbs,refinedCameras,scene);
-        refineWater(thumbs,refinedCameras,scene);
+        // On a coherent ring, independently rotating the middle cameras
+        // would reopen the newly closed seams. Apply horizon refinement
+        // only to the old path; global gravity was retained in the solve.
+        if(!scene.ring.accepted)refineWater(thumbs,refinedCameras,scene);
         cameras=std::move(refinedCameras);
+        writeRecoveryCameras(root+"/recovery-cameras.txt.final",cameras);
         report("Photo Sphere recovery: aligning local ground and vegetation texture");
-        meshes=localMeshes(thumbs,cameras,loadLocalMatches(root+"/recovery-cameras.txt.tracks",n),scene);
+        meshes=localMeshes(thumbs,cameras,pairs,scene);
     }catch(const std::exception&){report("Photo Sphere recovery: optional scene refinement unavailable; retaining working geometry");}
     Photometric photo;bool photometric=false;
     try {
@@ -236,6 +264,18 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         <<",\"seamGraphCuts\":"<<photo.seams.graphCuts
         <<",\"seamChangedCells\":"<<photo.seams.changed<<",\"seamCostBefore\":"<<photo.seams.before
         <<",\"seamCostAfter\":"<<photo.seams.after<<"}";
+    json<<",\"ringCalibration\":{\"accepted\":"<<(scene.ring.accepted?"true":"false")
+        <<",\"sharedFocalScale\":"<<scene.ring.scale<<",\"links\":"<<scene.ring.links<<",\"holdout\":"<<scene.ring.holdout
+        <<",\"conflictingLinks\":"<<scene.ring.badLinks<<",\"meanBeforeDeg\":"<<scene.ring.before
+        <<",\"meanAfterDeg\":"<<scene.ring.after<<",\"worstBeforeDeg\":"<<scene.ring.worstBefore
+        <<",\"worstAfterDeg\":"<<scene.ring.worstAfter<<",\"meanAttitudeChangeDeg\":"<<scene.ring.prior
+        <<",\"maxAttitudeChangeDeg\":"<<scene.ring.priorMax<<",\"focalPriorImprovedLinks\":"<<scene.ring.improvedPriors
+        <<",\"upperFrames\":"<<scene.ringUpper<<",\"newCoverageHoles\":"<<scene.ringCoverageNewHoles
+        <<",\"coverageRejected\":"<<(scene.ringCoverageRejected?"true":"false")<<",\"edgeBeforeDeg\":[";
+    for(size_t j=0;j<scene.ring.edgeBefore.size();++j){if(j)json<<",";json<<scene.ring.edgeBefore[j];}
+    json<<"],\"edgeAfterDeg\":[";
+    for(size_t j=0;j<scene.ring.edgeAfter.size();++j){if(j)json<<",";json<<scene.ring.edgeAfter[j];}
+    json<<"]}";
     std::ifstream geometry(root+"/recovery-cameras.txt.geometry.json");
     if(geometry){std::ostringstream data;data<<geometry.rdbuf();if(!data.str().empty())json<<",\"visualRecovery\":"<<data.str();}
     std::ifstream progressive(root+"/recovery-cameras.txt.progressive.json");

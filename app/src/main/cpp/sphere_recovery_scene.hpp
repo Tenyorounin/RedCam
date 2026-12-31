@@ -2,8 +2,9 @@
 // genuine point matches; retain and reuse them for localized mesh warps.
 // Skyline matching adds a separate observation for sparse natural contours.
 #pragma once
+#include "sphere_ring_calibration.hpp"
 namespace sphere_partial {
-struct SceneStats{int profiles=0,skyTests=0,skyLinks=0,skyFrames=0,waterFinalFrames=0,localLinks=0,meshFrames=0,meshTracks=0,meshHeld=0,localAttempts=0;double meshBefore=0,meshAfter=0;};
+struct SceneStats{sphere_ring::Solve ring;int ringUpper=0,ringCoverageNewHoles=0;bool ringCoverageRejected=false;int profiles=0,skyTests=0,skyLinks=0,skyFrames=0,waterFinalFrames=0,localLinks=0,meshFrames=0,meshTracks=0,meshHeld=0,localAttempts=0;double meshBefore=0,meshAfter=0;};
 struct SourcePair {int a=-1,b=-1;std::vector<std::pair<Point2f,Point2f>> points;};
 inline void saveLocalMatches(const std::string& path,
         const std::vector<cv::detail::ImageFeatures>& fs,const std::vector<cv::detail::MatchesInfo>& ms){
@@ -33,6 +34,132 @@ inline std::vector<SourcePair> loadLocalMatches(const std::string& path,int n){
         if(p.back().points.size()<300)p.back().points.emplace_back(u,v);
     }
     return p;
+}
+inline sphere_ring::View ringView(const Camera& c,const Mat& thumb){
+    return {c.R,c.focal,c.cx,c.cy,thumb.size()};
+}
+inline int newCoverageHoles(const std::vector<Mat>& thumbs,const std::vector<Camera>& before,
+                            const std::vector<Camera>& after){
+    constexpr int w=360,h=180; sphere_render::Rays rays(w,h);
+    std::vector<sphere_render::Frame> a,b;
+    for(int i=0;i<int(thumbs.size());++i)if(!thumbs[i].empty()&&before[i].priority&&after[i].priority){
+        a.push_back(recoveryFrame(thumbs[i],before[i],i));b.push_back(recoveryFrame(thumbs[i],after[i],i));
+    }
+    int missing=0;
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        auto ray=rays.ray(x,y);float u,v,score;bool old=false,now=false;
+        for(auto& f:b)if(sphere_render::project(f,ray,u,v,score)){now=true;break;}
+        if(now)continue;
+        for(auto& f:a)if(sphere_render::project(f,ray,u,v,score)){old=true;break;}
+        missing+=old;
+    }
+    return missing;
+}
+inline void refineRing(const std::vector<std::string>& paths,const std::vector<Mat>& thumbs,
+                       const std::vector<Camera>& measured,std::vector<Camera>& cameras,
+                       const std::vector<SourcePair>& pairs,SceneStats& stats){
+    const int n=int(cameras.size());if(n!=28||paths.size()!=28||measured.size()!=28)return;
+    for(int i=0;i<n;++i)if(recoveryTarget(paths,i)!=i)return;
+    constexpr int first=9,last=18;
+    std::vector<sphere_ring::View> prior,baseline;
+    for(int i=first;i<=last;++i){
+        if(!measured[i].priority||!cameras[i].priority||thumbs[i].empty()||std::abs(measured[i].R(1,2))>.25||
+           std::abs(cameras[i].focal/measured[i].focal-1.)>.005)return;
+        prior.push_back(ringView(measured[i],thumbs[i]));
+        baseline.push_back(ringView(cameras[i],thumbs[i]));
+    }
+    std::vector<sphere_ring::Pair> ringPairs;
+    for(auto& p:pairs)if(p.a>=first&&p.b<=last)ringPairs.push_back({p.a-first,p.b-first,p.points});
+    stats.ring=sphere_ring::solve(prior,baseline,std::move(ringPairs));
+    if(!stats.ring.accepted)return;
+    auto trial=cameras;double scale=stats.ring.scale;
+    for(int i=first;i<=last;++i){
+        trial[i].R=stats.ring.poses[i-first];trial[i].focal=measured[i].focal*scale;trial[i].priority=2;
+        if(!valid(trial[i])){stats.ring.accepted=false;return;}
+    }
+    stats.ringCoverageNewHoles=newCoverageHoles(thumbs,cameras,trial);
+    if(stats.ringCoverageNewHoles>12){stats.ringCoverageRejected=true;stats.ring.accepted=false;return;}
+    const auto ringOnly=trial;
+    // Upper-ring distant features may independently confirm the same scale.
+    // Ground planes and texture-only skies are kept at their existing
+    // projection unless their own visual evidence supports a correction.
+    int upper=0;std::vector<uchar> upperChanged(n,0);
+    for(int i=19;i<=26;++i)if(measured[i].priority&&cameras[i].priority&&!thumbs[i].empty()&&
+        std::abs(measured[i].focal/measured[first].focal-1.)<.035){
+        struct Proposal{int anchor; sphere_ring::Relative edge;Matx33d R;std::vector<std::pair<Point2f,Point2f>> points;};
+        std::vector<Proposal> proposed;
+        for(auto& p:pairs){
+            int j=p.b==i?p.a:(p.a==i?p.b:-1);
+            if(j<first||j>last||p.points.size()<15)continue;
+            sphere_ring::Pair link{j,i,p.points};
+            if(p.a==i)for(auto& t:link.points)std::swap(t.first,t.second);
+            link=sphere_ring::deduplicate(std::move(link));
+            sphere_ring::Relative e;
+            auto a=ringView(trial[j],thumbs[j]),b=ringView(measured[i],thumbs[i]);
+            if(!sphere_ring::fitRelative(a,b,link,1.,scale,e))continue;
+            Matx33d r=trial[j].R*e.Q;
+            if(sphere_ring::rotationDistance(r,measured[i].R)>13.)continue;
+            proposed.push_back({j,std::move(e),r,std::move(link.points)});
+        }
+        if(proposed.empty())continue;
+        bool agree=true;Matx33d sum=Matx33d::zeros();
+        for(auto& p:proposed){
+            if(sphere_ring::rotationDistance(p.R,proposed.front().R)>2.)agree=false;
+            sum+=sphere_ring::weight(p.edge)*p.R;
+        }
+        if(!agree)continue;
+        if(proposed.size()==1&&(proposed[0].edge.support<16||proposed[0].edge.held<6||
+           proposed[0].edge.error>.40||sphere_ring::rotationDistance(proposed[0].R,measured[i].R)>8.))continue;
+        Camera c=trial[i];c.R=sphere_ring::rotation(sum);c.focal=measured[i].focal*scale;c.priority=2;
+        if(!valid(c))continue;
+        bool good=true;
+        for(auto& p:proposed){
+            std::vector<double> oldErr,newErr;
+            auto va=ringView(cameras[p.anchor],thumbs[p.anchor]),vb=ringView(cameras[i],thumbs[i]);
+            auto na=ringView(trial[p.anchor],thumbs[p.anchor]),nb=ringView(c,thumbs[i]);
+            for(size_t k=0;k<p.points.size();++k)if(k%4==1){
+                auto t=p.points[k];oldErr.push_back(sphere_ring::angle(va.R*sphere_ring::ray(va,t.first,1.),vb.R*sphere_ring::ray(vb,t.second,1.)));
+                newErr.push_back(sphere_ring::angle(na.R*sphere_ring::ray(na,t.first,1.),nb.R*sphere_ring::ray(nb,t.second,1.)));
+            }
+            double before=sphere_ring::quantile(oldErr,.5),after=sphere_ring::quantile(newErr,.5);
+            if(after>std::max(.65,before+.12)||after>1.2)good=false;
+        }
+        if(good){trial[i]=c;++upper;upperChanged[i]=1;}
+    }
+    // One gravity correction for the entire coherent ring, rather than
+    // independent per-frame leveling that would reopen its real matches.
+    // Use two or more actual sea horizons and accept only a better level.
+    int levelFrames=0;std::vector<std::pair<int,Vec3d>> horizons;
+    for(int i=first;i<=last;++i){Vec3d d;if(waterHorizon(thumbs[i],trial[i],d)&&norm(d)<4.*CV_PI/180.)horizons.emplace_back(i,d);}
+    if(horizons.size()>=2){
+        Vec3d avg(0,0,0);for(auto h:horizons)avg+=h.second;avg*=1./horizons.size();
+        int agree=0;for(auto h:horizons)agree+=norm(h.second-avg)<1.6*CV_PI/180.;
+        if(agree>=2&&agree*2>=int(horizons.size())&&norm(avg)>.08*CV_PI/180.){
+            auto level=trial;auto Q=poseRotation(avg);double before=0,after=0;int tested=0;
+            for(int i=first;i<=last;++i)level[i].R=Q*trial[i].R;
+            for(int i=19;i<=26;++i)if(upperChanged[i])level[i].R=Q*trial[i].R;
+            for(auto h:horizons){Vec3d d;if(waterHorizon(thumbs[h.first],level[h.first],d)){before+=norm(h.second);after+=norm(d);++tested;}}
+            if(tested>=2&&after<before*.85){trial.swap(level);levelFrames=tested;}
+        }
+    }
+    // Do not exchange a clean, complete sphere for holes at the ring joins.
+    // This coarse check is deliberately independent of seam/color selection.
+    int optionalHoles=newCoverageHoles(thumbs,cameras,trial);
+    if(optionalHoles>12){
+        // Keep the validated ring if an optional upper/leveling refinement
+        // would remove coverage at a pole or band boundary.
+        trial=ringOnly;upper=0;levelFrames=0;
+    }else stats.ringCoverageNewHoles=optionalHoles;
+    cameras.swap(trial);stats.ringUpper=upper;stats.waterFinalFrames+=levelFrames;
+}
+inline void writeRecoveryCameras(const std::string& path,const std::vector<Camera>& cameras){
+    std::ofstream f(path+".tmp");f.precision(12);
+    for(size_t i=0;i<cameras.size();++i)if(cameras[i].priority&&valid(cameras[i])){
+        auto& c=cameras[i];f<<i<<" "<<c.focal<<" "<<c.cx<<" "<<c.cy;
+        for(double v:c.R.val)f<<" "<<v;
+        f<<" "<<c.priority<<"\n";
+    }
+    f.close();if(f)std::rename((path+".tmp").c_str(),path.c_str());
 }
 inline std::vector<float> sourceSkyline(const Mat& thumb,const Camera& c){
     using namespace sphere_scene;
