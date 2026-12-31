@@ -790,7 +790,7 @@ static RegionalPlan lateRegions(const std::vector<Frame>& frames,const std::vect
             (frame.naturalProtected&&frame.target>=19))continue;
         std::vector<sphere_region::Observation> pooled;
         auto add=[&](const std::vector<sphere_region::Observation>& obs,int anchor){
-            if(obs.size()<10)return;
+            if(obs.size()<7)return;
             ++out.tested;auto regions=sphere_region::groups(obs,true);
             if(!first)details<<",";first=false;
             details<<"{\"frame\":"<<frame.target<<",\"anchor\":"<<anchor<<",\"tracks\":"<<obs.size()<<",\"accepted\":"<<regions.size();
@@ -805,7 +805,7 @@ static RegionalPlan lateRegions(const std::vector<Frame>& frames,const std::vect
         };
         for(auto& e:links){
             int j=e.a==int(i)?e.b:e.b==int(i)?e.a:-1;
-            if(j<0||j>=int(frames.size())||frames[j].registrationPriority!=2||e.points.size()<10)continue;
+            if(j<0||j>=int(frames.size())||frames[j].registrationPriority!=2||e.points.size()<7)continue;
             auto& anchor=frames[j];std::vector<sphere_region::Observation> obs;
             for(auto t:e.points){
                 auto actual=e.a==int(i)?t.first:t.second,ref=e.a==int(i)?t.second:t.first;

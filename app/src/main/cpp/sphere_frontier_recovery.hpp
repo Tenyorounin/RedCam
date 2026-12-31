@@ -85,7 +85,7 @@ inline std::vector<SourcePair> piecewiseTracks(int a,int b,const std::vector<mat
         Point2f q;if(r.map(observations[k].at,q)&&norm(q-observations[k].actual)<.013) local.inliers[indices[k]]=1;
     }
     auto edge=frontierSource(a,b,tracks,local,thumbs);
-    return edge.points.size()>=8?std::vector<SourcePair>{std::move(edge)}:std::vector<SourcePair>{};
+    return edge.points.size()>=7?std::vector<SourcePair>{std::move(edge)}:std::vector<SourcePair>{};
 }
 inline FrontierTracks frontierPair(int a,int b,const std::vector<Mat>& thumbs,
         const std::vector<match_recovery::Frame>& frames,UnifiedStats& stats){

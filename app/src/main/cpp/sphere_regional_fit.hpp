@@ -58,7 +58,39 @@ inline Fit fit(const std::vector<Observation>& input,bool requireImprovement=tru
            ||o.at.x<-.25f||o.at.x>1.25f||o.at.y<-.25f||o.at.y>1.25f||norm(o.actual-o.at)>.34f)continue;
         if(std::none_of(p.begin(),p.end(),[&](auto q){return norm(o.at-q.at)<.008f||norm(o.actual-q.actual)<.008f;}))p.push_back(o);
     }
-    if(p.size()<10)return {};
+    if(p.size()<7)return {};
+    // A few highly distinctive real source features can support a rigid
+    // local surface even when duplicate removal leaves fewer than ten.
+    // Require near-unit similarity and leave-one-out validation at EVERY
+    // independent feature; no minimum-inlier reduction for global pose.
+    if(p.size()<10){
+        std::vector<int> all;for(int k=0;k<int(p.size());++k)all.push_back(k);
+        Model m;if(!refine(p,all,m))return {};
+        float scale=std::hypot(m.a,m.b);
+        if(scale<.85f||scale>1.15f||std::abs(std::atan2(m.b,m.a))>.18f)return {};
+        Fit out;out.model=m;out.held=int(p.size());std::vector<float> before,after;std::vector<Point2f> supported;
+        for(int k=0;k<int(p.size());++k){
+            auto train=all;train.erase(train.begin()+k);Model held;
+            if(!refine(p,train,held))return {};
+            float error=norm(held.map(p[k].at)-p[k].actual),base=norm(p[k].baseline-p[k].actual);
+            before.push_back(base);after.push_back(error);
+            if(error<.009f&&(!requireImprovement||error<=base+.002f)){
+                ++out.good;supported.push_back(p[k].at);
+            }
+            if(error>.021f||norm(m.map(p[k].at)-p[k].actual)>.009f)return {};
+        }
+        out.before=quantile(before,.5f);out.after=quantile(after,.5f);out.p80=quantile(after,.8f);
+        if(out.good<int(p.size())-1||out.p80>.009f||
+           (requireImprovement&&(out.before<.045f||out.after>out.before*.20f)))return {};
+        convexHull(supported,out.hull);
+        if(out.hull.size()<3||std::abs(contourArea(out.hull))<.003f)return {};
+        float x0=2,y0=2,x1=-2,y1=-2;
+        for(auto q:out.hull){x0=std::min(x0,q.x);x1=std::max(x1,q.x);y0=std::min(y0,q.y);y1=std::max(y1,q.y);}
+        out.box=Rect2f(x0,y0,x1-x0,y1-y0);
+        if(out.box.width<.06f||out.box.height<.06f)return {};
+        for(int i=0;i<int(input.size());++i){Point2f q;if(out.map(input[i].at,q)&&norm(q-input[i].actual)<.009f)out.inliers.push_back(i);}
+        return out;
+    }
     std::sort(p.begin(),p.end(),[](auto a,auto b){return a.at.y==b.at.y?a.at.x<b.at.x:a.at.y<b.at.y;});
     std::vector<int> train,held;for(int i=0;i<int(p.size());++i)(i%3==1?held:train).push_back(i);
     if(train.size()<6||held.size()<3)return {};
@@ -108,7 +140,7 @@ inline std::vector<Fit> groups(const std::vector<Observation>& points,bool requi
     for(float span:{.30f,.50f})for(float y=-.05f;y<=1.05f;y+=span*.65f)for(float x=-.05f;x<=1.05f;x+=span*.65f){
         std::vector<Observation> p;
         for(auto v:points)if(std::abs(v.at.x-x)<span*.5f&&std::abs(v.at.y-y)<span*.5f)p.push_back(v);
-        if(p.size()>=10)add(p);
+        if(p.size()>=7)add(p);
     }
     std::sort(result.begin(),result.end(),[](auto& a,auto& b){return a.good*a.box.area()>b.good*b.box.area();});
     if(result.size()>10)result.resize(10);return result;

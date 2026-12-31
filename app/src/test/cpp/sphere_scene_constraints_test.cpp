@@ -19,6 +19,28 @@ int main(){
     Point2f correctedPoint;assert(patch.map(Point2f(.24f,.28f),correctedPoint));
     assert(norm(correctedPoint-Point2f(1.12f*.24f+.048f,1.12f*.28f-.045f))<.004f);
     assert(!patch.map(Point2f(.75f,.75f),correctedPoint));
+    // Regression from the 329 diagnostic: original accepted target 2/3
+    // correspondences in the solved source chart. Pose-only frame 2 had a
+    // 21% horizontal residual; the old 14% mesh guard rejected all of them.
+    const std::vector<sphere_region::Observation> museum{
+        {{0.44134913f,0.77184551f},{0.65674078f,0.77286029f},{0.44134913f,0.77184551f}},
+        {{0.44134913f,0.77184551f},{0.65674078f,0.77286029f},{0.44134913f,0.77184551f}},
+        {{0.44635299f,0.81694295f},{0.65999019f,0.81682533f},{0.44635299f,0.81694295f}},
+        {{0.44635299f,0.81694295f},{0.65999019f,0.81682533f},{0.44635299f,0.81694295f}},
+        {{0.44876220f,0.82233963f},{0.66157794f,0.82237500f},{0.44876220f,0.82233963f}},
+        {{0.45180045f,0.80794407f},{0.66584224f,0.80726224f},{0.45180045f,0.80794407f}},
+        {{0.46405768f,0.80601140f},{0.67633945f,0.80603361f},{0.46405768f,0.80601140f}},
+        {{0.46933635f,0.80763868f},{0.68185860f,0.80687892f},{0.46933635f,0.80763868f}},
+        {{0.49730046f,0.77187655f},{0.70660359f,0.77064931f},{0.49730046f,0.77187655f}},
+        {{0.50243121f,0.76544258f},{0.71133822f,0.76479834f},{0.50243121f,0.76544258f}},
+        {{0.57309016f,0.69456101f},{0.77447492f,0.69122976f},{0.57309016f,0.69456101f}},
+        {{0.57201876f,0.69933244f},{0.77471316f,0.69643700f},{0.57201876f,0.69933244f}},
+        {{0.74563660f,0.46861497f},{0.93360835f,0.45244780f},{0.74563660f,0.46861497f}},
+    };
+    auto recovered=sphere_region::fit(museum);
+    assert(recovered.valid()&&recovered.held==7&&recovered.good>=6);
+    assert(recovered.before>.19f&&recovered.after<.009f);
+    assert(!recovered.map(Point2f(.2f,.2f),correctedPoint));
     // Random/contradictory control points must not promote a region.
     auto bad=regional;for(size_t j=0;j<bad.size();++j)bad[j].actual+=Point2f(.10f*sin(j*3.7),.12f*cos(j*6.2));
     assert(!sphere_region::fit(bad).valid());
