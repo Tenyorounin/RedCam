@@ -289,7 +289,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
     json<<"{\"included\":[";
     for(size_t i=0;i<included.size();++i){if(i)json<<",";json<<included[i];}
     json<<"],\"verifiedFrames\":"<<verified<<",\"poseFrames\":"<<pose<<",\"singleFrameFallback\":"<<(single?"true":"false")
-        <<",\"poseRefinedFrames\":"<<refined<<",\"photometricApplied\":"<<(photometric?"true":"false")
+        <<",\"poseRefinedFrames\":"<<refined<<",\"photometricApplied\":"<<(photometric?"true":"false")<<",\"finalColour\":"<<photo.diagnostics
         <<",\"featheredCells\":"<<photo.feathered<<",\"skyFeatherCells\":"<<photo.skyCells
         <<",\"missingPixels\":"<<(width*height-covered)<<",\"outputWidth\":"<<width<<",\"outputHeight\":"<<height;
     json<<",\"sceneRecovery\":{\"skylineProfiles\":"<<scene.profiles<<",\"skylineTests\":"<<scene.skyTests

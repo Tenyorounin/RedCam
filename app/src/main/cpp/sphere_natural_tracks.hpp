@@ -3,6 +3,7 @@
 // brightness changes. No pixel comes from a generated or stitched image.
 #pragma once
 #include "sphere_progressive_policy.hpp"
+#include "sphere_registration_views.hpp"
 namespace match_recovery {
 using namespace cv;
 static Mat naturalChannels(const Mat& gray){
@@ -52,7 +53,7 @@ static Mat extractPatch(const Mat& image,Point2f p,int side){
     // getRectSubPix supports 1 or 3 channels; our signed descriptor is CV_32FC3.
     Mat patch;getRectSubPix(image,Size(side,side),p,patch);return patch;
 }
-static std::vector<Candidate> naturalTracks(const Frame& a,const Frame& b){
+static std::vector<Candidate> naturalTracks(const Frame& a,const Frame& b,bool structural=false){
     const auto h=b.K*b.R.t()*a.R*a.K.inv();
     Mat warped,valid,white(b.gray.size(),CV_8U,Scalar(255));
     warpPerspective(b.gray,warped,Mat(h),a.gray.size(),INTER_LINEAR|WARP_INVERSE_MAP);
@@ -81,6 +82,10 @@ static std::vector<Candidate> naturalTracks(const Frame& a,const Frame& b){
     // Spread evidence across the overlap, rather than allowing dense foliage
     // or a single rock to dominate all the correspondences.
     std::vector<Point2f> points;int cellCount[8][8]={};
+    if(structural)for(auto p:sphere_registration::junctions(sa,searchMask)){
+        int cx=std::clamp(int(p.x*8/sa.cols),0,7),cy=std::clamp(int(p.y*8/sa.rows),0,7);
+        if(cellCount[cy][cx]<2){points.push_back(p);++cellCount[cy][cx];}
+    }
     for(size_t k=0;k<std::max(corners.size(),bends.size());++k){
         for(int kind=0;kind<2;++kind){
             const auto& src=kind?bends:corners;if(k>=src.size())continue;auto p=src[k];

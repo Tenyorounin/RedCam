@@ -5,7 +5,7 @@ namespace sphere_assembly {
 using namespace cv;
 struct Attachment {int promoted=0,tested=0;};
 inline Attachment attach(std::vector<sphere_ring::View>& views,std::vector<int>& priority,
-                         const std::vector<sphere_ring::Pair>& input){
+                         const std::vector<sphere_ring::Pair>& input,int only=-1){
     using namespace sphere_ring;
     Attachment stats;std::vector<Pair> pairs;
     for(auto p:input)if(p.a>=0&&p.b>=0&&p.a<int(views.size())&&p.b<int(views.size())&&p.a!=p.b)
@@ -16,7 +16,7 @@ inline Attachment attach(std::vector<sphere_ring::View>& views,std::vector<int>&
     for(size_t step=0;step<views.size();++step){
         struct Proposal {int anchor;Matx33d R;Relative edge;};
         int pick=-1,bestCount=0;double bestQuality=0;Matx33d bestR;
-        for(int i=0;i<int(views.size());++i)if(priority[i]==1){
+        for(int i=0;i<int(views.size());++i)if(priority[i]==1&&(only<0||i==only)){
             std::vector<Proposal> proposals;
             for(auto p:pairs){
                 int j=p.a==i?p.b:p.b==i?p.a:-1;

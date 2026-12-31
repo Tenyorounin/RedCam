@@ -8,6 +8,8 @@ struct UnifiedStats {
     SceneStats scene;
     int testedPairs=0,naturalPairs=0,naturalPoints=0,protectedFrames=0;
     int cameraCandidates=0,cameraAccepted=0,meshCandidates=0,meshAccepted=0;
+    int frontierPromoted=0,frontierNormalized=0,frontierLocalPairs=0,frontierRegional=0,frontierRegionalChecks=0;
+    std::vector<int> frontierOrder,frontierChecks;
     int horizonObservations=0; bool globalLevel=false,ringTested=false,ringRejected=false;
     double before=0,after=0;
 };
@@ -252,15 +254,16 @@ inline void publishSolved(const std::vector<Camera>& candidate,const std::vector
 // independent; subsequent native local flow measures the remaining error.
 inline void evaluateSolvedMeshes(const std::vector<Mat>& thumbs,const std::vector<Camera>& cameras,
         const std::vector<SourcePair>& verified,const std::vector<SourcePair>& natural,
-        const std::vector<int>& included,std::vector<sphere_render::Frame>& frames,UnifiedStats& stats){
+        const std::vector<int>& included,std::vector<sphere_render::Frame>& frames,UnifiedStats& stats,bool verifiedOnly=false){
     auto pairs=mergeSourcePairs(verified,natural);
     std::vector<int> index(cameras.size(),-1);for(size_t i=0;i<included.size();++i)index[included[i]]=int(i);
     std::vector<Mat> meshes(cameras.size());std::vector<uchar> changed(cameras.size(),0);
     for(int i:included){
+        if(verifiedOnly&&cameras[i].priority!=2)continue;
         auto& f=frames[index[i]];
         std::vector<sphere_scene::Constraint> constraints;int links=0;
         for(auto& p:pairs){
-            int j=p.a==i?p.b:p.b==i?p.a:-1;if(j<0||p.points.size()<16||index[j]<0)continue;
+            int j=p.a==i?p.b:p.b==i?p.a:-1;if(j<0||p.points.size()<16||index[j]<0||(verifiedOnly&&cameras[j].priority!=2))continue;
             const auto& anchor=frames[index[j]];
             // No use of a different plane model as a rotation reference.
             if(anchor.ground||anchor.jointGround||changed[j])continue;
@@ -280,7 +283,7 @@ inline void evaluateSolvedMeshes(const std::vector<Mat>& thumbs,const std::vecto
         // neighbors not used to fit the mesh. Don't worsen a clean join.
         bool safe=true;int improved=0;
         for(auto& p:verified){
-            int j=p.a==i?p.b:p.b==i?p.a:-1;if(j<0||p.points.size()<16||index[j]<0)continue;
+            int j=p.a==i?p.b:p.b==i?p.a:-1;if(j<0||p.points.size()<16||index[j]<0||(verifiedOnly&&cameras[j].priority!=2))continue;
             if(frames[index[j]].ground||frames[index[j]].jointGround){safe=false;break;}
             std::vector<float> before,after;
             for(size_t k=0;k<p.points.size();++k)if(k%4==1){
@@ -308,6 +311,12 @@ inline std::string unifiedDiagnostics(const UnifiedStats& s){
       <<",\"cameraCandidates\":"<<s.cameraCandidates<<",\"cameraAccepted\":"<<s.cameraAccepted
       <<",\"cameraErrorBefore\":"<<s.before<<",\"cameraErrorAfter\":"<<s.after
       <<",\"meshCandidates\":"<<s.meshCandidates<<",\"meshAccepted\":"<<s.meshAccepted
-      <<",\"meshHeldOut\":"<<s.scene.meshHeld<<",\"ringClosure\":"<<closureDiagnostics(s.scene)<<"}";return f.str();
+      <<",\"meshHeldOut\":"<<s.scene.meshHeld<<",\"ringClosure\":"<<closureDiagnostics(s.scene)
+      <<",\"frontierPromoted\":"<<s.frontierPromoted<<",\"frontierNormalized\":"<<s.frontierNormalized
+      <<",\"frontierLocalPairs\":"<<s.frontierLocalPairs<<",\"frontierRegional\":"<<s.frontierRegional
+      <<",\"frontierRegionalChecks\":"<<s.frontierRegionalChecks<<",\"frontierOrder\":[";
+    for(size_t i=0;i<s.frontierOrder.size();++i){if(i)f<<",";f<<s.frontierOrder[i];}
+    f<<"],\"frontierChecksByFrame\":[";for(size_t i=0;i<s.frontierChecks.size();++i){if(i)f<<",";f<<s.frontierChecks[i];}
+    f<<"]}";return f.str();
 }
 }

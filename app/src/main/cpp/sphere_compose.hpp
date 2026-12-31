@@ -4,6 +4,7 @@
 #pragma once
 #include "sphere_panorama_resolution.hpp"
 #include "sphere_scene_constraints.hpp"
+#include "sphere_photometric_graph.hpp"
 namespace sphere_render {
 using namespace cv;
 struct Frame {
@@ -212,6 +213,26 @@ static std::vector<Vec3f> exposure(const std::vector<Frame>& frames){
         for(int c=0;c<3;++c)gains[i][c]=std::max(.65f,std::min(1.55f,std::exp(mean+std::max(-.12f,std::min(.12f,logs[i][c]-mean)))));
     }
     return gains;
+}
+// Sample the final source mappings at real overlapping rays. The caller
+// chooses the exact geometry, including fallback, local and plane corrections.
+template<class Projector>
+static sphere_color::Result finalExposure(const std::vector<Frame>& frames,Projector projector,
+                                           const std::vector<Vec3f>& provisional={}){
+    const int n=int(frames.size()),w=512,h=256;Rays rays(w,h);
+    sphere_color::Graph graph(n);std::vector<Vec3f> values(n);std::vector<int> valid;valid.reserve(n);
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        auto ray=rays.ray(x,y);valid.clear();
+        for(int i=0;i<n;++i){
+            Sample p;if(!projector(i,ray,(x+.5f)/w,(y+.5f)/h,p))continue;
+            auto& f=frames[i];
+            if(std::min({p.x*f.invW,1.f-p.x*f.invW,p.y*f.invH,1.f-p.y*f.invH})<.035f)continue;
+            values[i]=color(f,p);valid.push_back(i);
+        }
+        for(size_t a=0;a<valid.size();++a)for(size_t b=a+1;b<valid.size();++b)
+            graph.add(valid[a],valid[b],values[valid[a]],values[valid[b]]);
+    }
+    return graph.finish(provisional);
 }
 inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
     Frame small=f;small.image=&low;
@@ -493,6 +514,10 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
     return brighter*(limited/p);
 }
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
+inline Vec3f finalHighlight(const Vec3f& raw,const Vec3f& adjusted,bool independent){
+    return independent&&peak(raw)>=254.5f?sphere_color::clippedCorrection(raw,adjusted):protectHighlights(raw,adjusted);
+}
+inline Vec3f finalColor(const Vec3f& raw,const Vec3f& gain,bool independent=true){return finalHighlight(raw,raw.mul(gain),independent);}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
 struct Result {
     // Keep mapped output storage alive until the native encoder finishes.
@@ -500,7 +525,7 @@ struct Result {
     int chartWidth=0,chartHeight=0;
     panorama_crop::Crop viewport;
     std::vector<cv::Size> nativeSourceSizes;
-    Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0,naturalGraphCuts=0,naturalSeamChanged=0;double groundCostBefore=0,groundCostAfter=0;};
+    Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}",photometricDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0,naturalGraphCuts=0,naturalSeamChanged=0;double groundCostBefore=0,groundCostAfter=0;};
 // Measure the actual selected pixels, after all geometry and subject
 // ownership decisions. The correction is only a tiny, common-coordinate
 // patch inside a previously accepted narrow-overlap ground repair.
@@ -661,7 +686,7 @@ static sphere_scene::Seams naturalSeamPass(const std::vector<Frame>& frames,cons
 static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* originals=nullptr,bool horizontalCrop=false,Vec3f chartGravity=Vec3f(0,0,0)){
     int height=width/2;const int n=static_cast<int>(frames.size());Result result;
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
-    report("OpenCV: matching brightness and colour across overlapping original photographs");
+    report("OpenCV: estimating provisional source gains for seam and structure tests");
     // Keep the validated Build 230 middle/ceiling registration and exposure.
     // New joint floor geometry must not seed a second independent floor warp.
     const bool joint=std::any_of(frames.begin(),frames.end(),[](const Frame& f){return f.jointGround;});
@@ -802,6 +827,24 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         int y=std::max(0,std::min(m.rows-1,cvRound(p.y*f.invH*(m.rows-1))));
         return m.at<uchar>(y,x)!=0;
     };
+    if(!horizontalCrop){
+        report("Photo Sphere: final colour matching across all aligned and fallback photographs");
+        try{
+            auto final=finalExposure(frames,[&](int i,const Vec3f& ray,float nx,float ny,Sample& p){
+                float u=nx*localW-.5f,v=ny*localH-.5f,x,y,score;
+                if(!projectLocal(frames[i],i,result.local,ray,u,v,x,y,score)){
+                    if(!frames[i].ground||frames[i].target==0||!project(frames[i],ray,x,y,score,true))return false;
+                    p={i,x,y,score};return !contaminated(p);
+                }
+                p={i,x,y,score};
+                if(!result.overhead.corrections.empty())ceiling::refine(result.overhead,frames,result.local,u,v,p);
+                if(result.sharedUpper.accepted&&ray[1]<-.30f)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
+                if(result.sharedLower.accepted&&ray[1]>.30f)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,p);
+                return !contaminated(p);
+            },result.gains);
+            result.photometricDiagnostics=final.diagnostics();result.gains=std::move(final.gain);
+        }catch(const std::exception&){result.photometricDiagnostics="{\"status\":\"provisional_retained_after_exception\"}";}
+    }
     // Registration, colour matching and seam planning stay at their validated
     // working resolution. Final output samples the original JPEGs directly.
     // Landscape computes a crop and angular scale; a Photo Sphere keeps the
@@ -978,7 +1021,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     }
                     const Vec3f gain=result.gains[a.index];
                     const Vec3f raw=sourceColor(a),unprotected=raw.mul(gain);
-                    Vec3f c=protectHighlights(raw,unprotected);
+                    Vec3f c=finalHighlight(raw,unprotected,!horizontalCrop);
                     auto& h=highlightRows[oy];
                     const bool sourceClipped=peak(raw)>=254.5f;
                     if(sourceClipped)++h.sourceClipped;
@@ -998,7 +1041,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     const bool blocked=contaminated(a);
                     if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[oy];
                     if(!subjectOwned&&!blocked&&b.index>=0&&!contaminated(b)&&std::abs(a.score-b.score)<band){
-                        Vec3f other=adjustColor(sourceColor(b),result.gains[b.index]);
+                        Vec3f other=finalColor(sourceColor(b),result.gains[b.index],!horizontalCrop);
                         const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
                         const float alpha=.5f*clamp01(1.f-std::abs(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
                         if(alpha>.01f){c=c*(1.f-alpha)+other*alpha;++selected[b.index];}
@@ -1008,7 +1051,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // Strong edges and paver detail remain on the chosen source.
                     if(!subjectOwned&&blocked&&candidates.size()>1)++excludedRows[oy];
                     if(!subjectOwned&&!blocked&&candidates.size()>1){
-                        Vec3f base=adjustColor(sampleLow(frames[a.index],low[a.index],a),gain);
+                        Vec3f base=finalColor(sampleLow(frames[a.index],low[a.index],a),gain,!horizontalCrop);
                         auto clearBlue=[](const Vec3f& v){return v[0]>v[2]+15.f&&v[0]>v[1]+4.f&&v[1]>v[2]+4.f;};
                         const bool skyCheck=!horizontalCrop&&ray[1]<-.045f&&!frames[a.index].naturalProtected&&
                             clearBlue(base)&&norm(c-base)<28.f;
@@ -1019,7 +1062,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                             if(contaminated(p)){++excludedRows[oy];continue;}
                             float w=smooth(1.f-(a.score-p.score)/.19f);
                             if(w<.002f&&!skyCheck)continue;
-                            Vec3f other=adjustColor(sampleLow(frames[p.index],low[p.index],p),result.gains[p.index]);
+                            Vec3f other=finalColor(sampleLow(frames[p.index],low[p.index],p),result.gains[p.index],!horizontalCrop);
                             const bool realSky=skyCheck&&!frames[p.index].naturalProtected&&clearBlue(other);
                             if(skyCheck&&!realSky)continue; // don't feather a roof/tree into blue sky
                             if(realSky){w=smooth(1.f-(a.score-p.score)/.30f);skyFeather=true;}
@@ -1035,7 +1078,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                         Vec3f correction=sum*(1.f/total)-base;
                         const float limit=skyFeather?48.f:35.f;
                         Vec3f adjusted=c;for(int k=0;k<3;++k)adjusted[k]+=std::max(-limit,std::min(limit,correction[k]));
-                        c=protectHighlights(c,adjusted);
+                        c=finalHighlight(c,adjusted,!horizontalCrop);
                     }
                     // A clipped secondary source may contribute to a previously
                     // unclipped primary; constrain the final pre-JPEG value too.

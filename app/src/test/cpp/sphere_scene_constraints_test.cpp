@@ -1,10 +1,19 @@
 #include <cassert>
 #include <iostream>
 #include "../../main/cpp/sphere_scene_constraints.hpp"
+#include "../../main/cpp/sphere_registration_views.hpp"
 using namespace cv;
 using namespace sphere_scene;
 int main(){
     std::cout<<std::unitbuf;
+    // A red-lit room can have almost no recoverable red or blue detail.
+    // Matching still has a real shared green-channel structure.
+    std::vector<Mat> ca{Mat(160,200,CV_8U,Scalar(2)),Mat(160,200,CV_8U,Scalar(45)),Mat(160,200,CV_8U,Scalar(255))};
+    std::vector<Mat> cb{Mat(160,200,CV_8U,Scalar(3)),Mat(160,200,CV_8U,Scalar(80)),Mat(160,200,CV_8U,Scalar(255))};
+    rectangle(ca[1],Rect(30,30,130,90),Scalar(130),3);rectangle(cb[1],Rect(30,30,130,90),Scalar(230),3);
+    assert(sphere_registration::commonChannel(ca,cb)==1);
+    auto normal=sphere_registration::normalized(ca[1]);Mat lineMask(normal.size(),CV_8U,Scalar(255));
+    assert(!sphere_registration::junctions(normal,lineMask).empty());
     // An actual sky/land color boundary, including a gap in source coverage.
     Mat scene(110,skyWidth,CV_8UC3,Scalar(205,145,85)),valid(scene.size(),CV_8U,Scalar(0));
     for(int x=40;x<480;++x){

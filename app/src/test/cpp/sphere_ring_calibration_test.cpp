@@ -3,6 +3,8 @@
 #include "../../main/cpp/sphere_ring_calibration.hpp"
 #include "../../main/cpp/sphere_capture_graph.hpp"
 #include "../../main/cpp/sphere_capture_assembly.hpp"
+#include "../../main/cpp/sphere_frontier_policy.hpp"
+#include "../../main/cpp/sphere_photometric_graph.hpp"
 using namespace cv;
 using namespace sphere_ring;
 static Matx33d yawR(double y){double a=y*deg;return Matx33d(cos(a),0,sin(a),0,1,0,-sin(a),0,cos(a));}
@@ -87,7 +89,29 @@ static void testProgressiveAssembly(){
     assert(cv::norm(Mat(views[4].R-before[4].R))==0&&views[5].focal==0.);
     std::cout<<"Progressive chart: "<<r.promoted<<" attached, original core unchanged\n";
 }
+static void testFinalColourAndFrontier(){
+    sphere_color::Graph g(3);
+    for(int i=0;i<180;++i)g.add(0,1,Vec3f(2,60+(i%5),255),Vec3f(3,100+(i%5),255));
+    auto corrected=g.finish();
+    assert(corrected.links[0]==Vec3i(0,1,0)&&corrected.brightnessLinks[1]==1);
+    assert(corrected.gain[2]==Vec3f(1,1,1));
+    auto a=sphere_color::clippedCorrection(Vec3f(2,62,255),Vec3f(2,62,255).mul(corrected.gain[0]));
+    auto b=sphere_color::clippedCorrection(Vec3f(3,102,255),Vec3f(3,102,255).mul(corrected.gain[1]));
+    assert(std::abs(a[1]-b[1])<5&&a[2]==255&&b[2]==255&&a[0]<4&&b[0]<4);
+    // Two initial anchors; 2 has two overlapping anchors, 3 can only be
+    // recovered after 2; 4 has no eligible match and is still attempted.
+    std::vector<int> state{2,2,1,1,1,1};
+    auto score=[](int i,int j){return (i==2&&(j==0||j==1))||(i==3&&j==2)||(i==5&&(j==0||j==3))?.2:0.;};
+    auto r=sphere_frontier::grow(state,score,[&](int i,const std::vector<int>& neighbors){
+        if(i==2){assert(neighbors.size()==2);return true;}
+        if(i==3){assert(neighbors.size()==1&&neighbors[0]==2);return true;}
+        if(i==5)return std::find(neighbors.begin(),neighbors.end(),3)!=neighbors.end();
+        assert(i==4&&neighbors.empty());return false;
+    });
+    assert(r.order[0]==2&&r.promoted==3&&r.checks[5]==2&&state[4]==1);
+}
 int main(){
+    testFinalColourAndFrontier();
     testProgressiveAssembly();
     std::cout<<std::unitbuf;
     std::vector<View> actual,prior,baseline;

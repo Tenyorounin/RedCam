@@ -160,6 +160,7 @@ struct GeometricLink {
 #include "sphere_unified_scene.hpp"
 #include "sphere_capture_graph.hpp"
 #include "sphere_capture_assembly.hpp"
+#include "sphere_frontier_recovery.hpp"
 #include "sphere_repair.hpp"
 #include "coach_native.hpp"
 struct VerifiedMatchCache {
@@ -2101,6 +2102,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         }
         verifiedCache.recoveryFeatures.clear();verifiedCache.recoveryPairs.clear();
         sphere_partial::UnifiedStats unified;
+        sphere_partial::FrontierTracks frontier;
         std::vector<sphere_partial::Camera> sceneCameras;
         std::vector<Mat> sceneThumbs;
         std::vector<uchar> protectedSceneFrames(n,0);
@@ -2180,23 +2182,21 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 if(partialAssembly||captureGraph.accepted){
                     // Search the actual solved chart, not a second independent
                     // pose-only chart. Its known cameras are fixed anchors.
-                    sceneNatural=sphere_partial::supplementalTracks(sceneThumbs,sceneCameras,expectedOverlap,sceneVerified,unified,reportStage,true);
-                    std::vector<sphere_ring::View> views;std::vector<int> priority;
-                    for(int i=0;i<n;++i){views.push_back(sphere_partial::ringView(sceneCameras[i],sceneThumbs[i]));priority.push_back(sceneCameras[i].priority);}
-                    auto merged=sphere_partial::mergeSourcePairs(sceneVerified,sceneNatural);std::vector<sphere_ring::Pair> tracks;
-                    for(auto& p:merged)tracks.push_back({p.a,p.b,p.points});
-                    auto result=sphere_assembly::attach(views,priority,tracks);assemblyPromoted=result.promoted;
-                    for(int i=0;i<n;++i){sceneCameras[i].R=views[i].R;sceneCameras[i].priority=priority[i];}
+                    frontier=sphere_partial::frontierRecover(sceneThumbs,sceneCameras,expectedOverlap,sceneVerified,unified,reportStage);
+                    sceneNatural=frontier.global;assemblyPromoted=unified.frontierPromoted;
+                    auto accepted=sceneNatural;
+                    accepted.erase(std::remove_if(accepted.begin(),accepted.end(),[&](const auto& p){return sceneCameras[p.a].priority!=2||sceneCameras[p.b].priority!=2;}),accepted.end());
+                    auto merged=sphere_partial::mergeSourcePairs(sceneVerified,accepted);
                     sphere_partial::publishSolved(sceneCameras,included,images,cameras);
                     // Transfer verified original point tracks to the existing
                     // structural plane tools, even when matching threw early.
-                    verifiedCache.geometry.clear();
-                    for(auto& p:merged)for(auto t:p.points){
+                    if(partialAssembly||!accepted.empty())verifiedCache.geometry.clear();
+                    if(partialAssembly||!accepted.empty())for(auto& p:merged)for(auto t:p.points){
                         auto a=images[p.a].size(),b=images[p.b].size();
                         verifiedCache.geometry.push_back({p.a,p.b,Point2f(t.first.x*(a.width-1),t.first.y*(a.height-1)),
                             Point2f(t.second.x*(b.width-1),t.second.y*(b.height-1)),1.f});
                     }
-                    if(partialAssembly&&groundModel.ready)groundModel.addVerified(verifiedCache.geometry);
+                    if((partialAssembly||!accepted.empty())&&groundModel.ready)groundModel.addVerified(verifiedCache.geometry);
                 }else sceneNatural=sphere_partial::supplementalTracks(sceneThumbs,sceneCameras,expectedOverlap,sceneVerified,unified,reportStage);
                 auto candidate=sceneCameras;
                 sphere_partial::evaluateSolvedScene(originalPaths,sceneThumbs,calibration,sceneVerified,sceneNatural,
@@ -2341,7 +2341,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             reportStage("Photo Sphere: checking local natural-feature mesh residuals");
             if(!sceneCameras.empty()&&!sceneThumbs.empty())try{
                 auto candidateFrames=renderFrames;
-                sphere_partial::evaluateSolvedMeshes(sceneThumbs,sceneCameras,sceneVerified,sceneNatural,included,candidateFrames,unified);
+                sphere_partial::evaluateSolvedMeshes(sceneThumbs,sceneCameras,sceneVerified,sceneNatural,included,candidateFrames,unified,partialAssembly||captureGraph.accepted);
+                if(partialAssembly||captureGraph.accepted)sphere_partial::frontierMeshes(sceneThumbs,sceneCameras,expectedOverlap,sceneVerified,frontier,included,candidateFrames,unified,reportStage);
                 if(unified.meshAccepted)renderFrames.swap(candidateFrames);
             }catch(const std::exception&){}
             std::ofstream sceneReport(diagnosticRoot+"/unified-scene.json");
@@ -2366,7 +2367,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Vec3f> gains(cameras.size(),Vec3f(1,1,1));
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
-        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}";long long upperRendered=0,lowerRendered=0;int naturalGraphCuts=0,naturalSeamChanged=0;
+        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}",photometricDiagnostics="{}";long long upperRendered=0,lowerRendered=0;int naturalGraphCuts=0,naturalSeamChanged=0;
         int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
         std::string nadirDiagnostics="{\"status\":\"not_requested\"}";
         auto saveProjection=[&](const std::string& stage){
@@ -2460,7 +2461,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<"],\"extentB\":["<<m.leftB<<","<<m.rightB<<"],\"supports\":"<<m.supports
                  <<",\"heldOutBandImprovement\":"<<m.improvement<<",\"validatedBands\":"<<m.validatedBands<<"}";
             }
-            f<<"],\"sharedUpperProposal\":"<<upperProposal.diagnostics<<",\"sharedUpperValidation\":"<<upperValidation<<",\"sharedUpperRenderedPixels\":"<<upperRendered<<",\"sharedLowerValidation\":"<<lowerValidation<<",\"sharedLowerRenderedPixels\":"<<lowerRendered<<",\"highlightProtection\":"<<highlightDiagnostics<<",\"ceilingStructure\":"<<ceilingDiagnostics.diagnostics<<",\"ceilingRenderedPixels\":"<<ceilingDiagnostics.rendered
+            f<<"],\"sharedUpperProposal\":"<<upperProposal.diagnostics<<",\"sharedUpperValidation\":"<<upperValidation<<",\"sharedUpperRenderedPixels\":"<<upperRendered<<",\"sharedLowerValidation\":"<<lowerValidation<<",\"sharedLowerRenderedPixels\":"<<lowerRendered<<",\"finalColour\":"<<photometricDiagnostics<<",\"highlightProtection\":"<<highlightDiagnostics<<",\"ceilingStructure\":"<<ceilingDiagnostics.diagnostics<<",\"ceilingRenderedPixels\":"<<ceilingDiagnostics.rendered
              <<",\"ceilingFallbackPixels\":"<<ceilingDiagnostics.fallback<<",\"subjectBlendExcludedContributions\":"<<subjectBlendExcluded
              <<",\"subjectSelection\":{\"status\":\"" <<subjectDiagnostics.status<<"\",\"geometryUntouched\":true,\"framesInferred\":"<<subjectDiagnostics.inferred
              <<",\"inferencePasses\":"<<subjectDiagnostics.passes<<",\"candidateRegions\":"<<subjectDiagnostics.regions
@@ -2542,7 +2543,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(!composed.sceneRepair.empty())cv::imwrite(diagnosticRoot+"/scene-repair-mask.png",composed.sceneRepair);
         }
         composed.ownership.release();
-        upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;
+        upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;photometricDiagnostics=composed.photometricDiagnostics;
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
         if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}
         if(!ceilingDiagnostics.labels.empty()){Mat ownership;ceilingDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/ceiling-ownership.png",ownership);ceilingDiagnostics.labels.release();}
