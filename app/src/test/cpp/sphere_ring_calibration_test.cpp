@@ -98,6 +98,21 @@ static void testFinalColourAndFrontier(){
     auto a=sphere_color::clippedCorrection(Vec3f(2,62,255),Vec3f(2,62,255).mul(corrected.gain[0]));
     auto b=sphere_color::clippedCorrection(Vec3f(3,102,255),Vec3f(3,102,255).mul(corrected.gain[1]));
     assert(std::abs(a[1]-b[1])<5&&a[2]==255&&b[2]==255&&a[0]<4&&b[0]<4);
+    // Near-saturated red pixels must not switch green exposure at the
+    // last 8-bit code value; the old exact 255 branch created false bands.
+    auto near=sphere_color::clippedCorrection(Vec3f(2,62,254),Vec3f(2,62,254).mul(corrected.gain[0]));
+    assert(std::abs(near[1]-a[1])<1.0f&&std::abs(near[2]-a[2])<1.5f);
+    // Real feature matches outweigh spurious coincident rays from a
+    // pose-only frame whose different depth looks falsely brighter.
+    sphere_color::Graph match(2);
+    for(int i=0;i<300;++i)match.add(0,1,Vec3f(2,120,255),Vec3f(2,75,255));
+    for(int i=0;i<30;++i)match.add(0,1,Vec3f(2,65,255),Vec3f(2,100,255),true);
+    auto matchResult=match.finish({}, {1,2});assert(matchResult.matchedEdges==1&&matchResult.gain[0][1]>matchResult.gain[1][1]);
+    std::vector<sphere_color::LocalObservation> local;
+    for(int y=0;y<6;++y)for(int x=0;x<6;++x)local.push_back({Point2f(.22f+.055f*x,.22f+.055f*y),.20f});
+    auto residual=sphere_color::fitLocal(local);assert(!residual.gain.empty()&&residual.after<residual.before*.78f);
+    assert(sphere_color::localSample(residual.gain,Point2f(.35f,.35f))>1.1f);
+    assert(std::abs(sphere_color::localSample(residual.gain,Point2f(.95f,.95f))-1.f)<.005f);
     // Two initial anchors; 2 has two overlapping anchors, 3 can only be
     // recovered after 2; 4 has no eligible match and is still attempted.
     std::vector<int> state{2,2,1,1,1,1};

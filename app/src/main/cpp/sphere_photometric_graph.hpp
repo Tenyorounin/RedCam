@@ -15,11 +15,53 @@ using namespace cv;
 inline Vec3f clippedCorrection(const Vec3f& raw,const Vec3f& adjusted){
     Vec3f out=adjusted;
     for(int c=0;c<3;++c){
-        if(raw[c]>=254.5f){out[c]=raw[c];continue;}
+        // Smoothly protect the clipped endpoint when darkening instead of
+        // switching discontinuously between 254 and 255. A clipped pixel
+        // contains no additional highlight detail to reconstruct.
+        if(adjusted[c]<raw[c]&&raw[c]>220.f){
+            float w=std::clamp((raw[c]-220.f)/35.f,0.f,1.f);w=w*w*(3-2*w);
+            out[c]=adjusted[c]*(1-w)+raw[c]*w;continue;
+        }
         if(adjusted[c]<=raw[c]||adjusted[c]<=220.f)continue;
         float knee=std::max(220.f,raw[c]),headroom=std::max(0.f,254.49f-knee),extra=adjusted[c]-knee;
         out[c]=knee+(headroom>0.f?headroom*extra/(headroom+extra):0.f);
     }
+    return out;
+}
+// Smooth bounded residual correction on a real source image. Samples are
+// matched physical features, not arbitrary adjacent world-ray colours.
+struct LocalObservation {Point2f at;float logRatio;};
+inline float localSample(const Mat& grid,Point2f p){
+    if(grid.empty())return 1.f;
+    float x=std::clamp(p.x,0.f,1.f)*(grid.cols-1),y=std::clamp(p.y,0.f,1.f)*(grid.rows-1);
+    int i=std::min(int(x),grid.cols-2),j=std::min(int(y),grid.rows-2);float u=x-i,v=y-j;
+    return (grid.at<float>(j,i)*(1-u)+grid.at<float>(j,i+1)*u)*(1-v)
+          +(grid.at<float>(j+1,i)*(1-u)+grid.at<float>(j+1,i+1)*u)*v;
+}
+struct LocalFit {Mat gain;int held=0;float before=0,after=0;};
+inline LocalFit fitLocal(std::vector<LocalObservation> points){
+    LocalFit out;if(points.size()<15)return out;
+    std::sort(points.begin(),points.end(),[](auto a,auto b){return a.at.y==b.at.y?a.at.x<b.at.x:a.at.y<b.at.y;});
+    std::vector<LocalObservation> train,test;
+    for(size_t i=0;i<points.size();++i)(i%3==1?test:train).push_back(points[i]);
+    if(test.size()<5)return out;
+    auto med=[](std::vector<float> v){if(v.empty())return 0.f;auto p=v.begin()+v.size()/2;std::nth_element(v.begin(),p,v.end());return *p;};
+    Mat grid(11,11,CV_32F,Scalar(1));
+    for(int y=0;y<grid.rows;++y)for(int x=0;x<grid.cols;++x){
+        Point2f p(float(x)/(grid.cols-1),float(y)/(grid.rows-1));
+        std::vector<float> values;float weight=0;std::vector<std::pair<float,float>> deltas;
+        for(auto o:train){float dist=norm(o.at-p);if(dist>.30f)continue;float w=std::exp(-dist*dist/.018f);
+            values.push_back(o.logRatio);deltas.push_back({o.logRatio,w});weight+=w;}
+        if(values.size()<4||weight<.25f)continue;
+        float m=med(values);std::vector<float> dev;for(float v:values)dev.push_back(std::abs(v-m));
+        if(med(dev)>.14f)continue;
+        float sum=0,total=0;for(auto d:deltas){float w=d.second*std::min(1.f,.08f/std::max(.001f,std::abs(d.first-m)));sum+=w*d.first;total+=w;}
+        if(total>.15f)grid.at<float>(y,x)=std::exp(std::clamp(sum/total,-.32f,.32f)*std::clamp(weight/1.1f,0.f,1.f));
+    }
+    std::vector<float> before,after;int better=0;
+    for(auto t:test){float b=std::abs(t.logRatio),a=std::abs(t.logRatio-std::log(localSample(grid,t.at)));before.push_back(b);after.push_back(a);better+=a<=b+.012f;}
+    out.held=int(test.size());out.before=med(before);out.after=med(after);
+    if(out.before>.035f&&out.after<out.before*.78f&&better>=.8f*test.size())out.gain=grid;
     return out;
 }
 struct Edge {int a,b;double delta,weight;};
@@ -31,10 +73,10 @@ struct Result {
     std::vector<Vec3f> gain;
     std::vector<Vec3i> links;
     std::vector<int> brightnessLinks;
-    int pairs=0,independentChannelEdges=0;
+    int pairs=0,independentChannelEdges=0,matchedEdges=0,matchedSamples=0;
     std::string diagnostics()const{
         std::ostringstream out;out<<"{\"method\":\"final_overlap_independent_channels\",\"pairs\":"<<pairs
-            <<",\"independentChannelEdges\":"<<independentChannelEdges<<",\"frames\":[";
+            <<",\"independentChannelEdges\":"<<independentChannelEdges<<",\"matchedSurfaceEdges\":"<<matchedEdges<<",\"matchedSurfaceSamples\":"<<matchedSamples<<",\"frames\":[";
         for(size_t i=0;i<gain.size();++i){
             if(i)out<<",";
             out<<"{\"index\":"<<i<<",\"brightnessLinks\":"<<brightnessLinks[i]
@@ -46,7 +88,8 @@ struct Result {
 };
 class Graph {
     int n;
-    struct Pair {std::vector<float> channel[3];};
+    struct Pair {std::vector<float> channel[3],matched[3];};
+    int matchedSamples=0;
     std::vector<Pair> pairs;
     static std::vector<double> solve(int n,const std::vector<Edge>& edges,const std::vector<double>& prior,double regularization){
         auto logs=prior;
@@ -65,30 +108,38 @@ class Graph {
     }
 public:
     explicit Graph(int count):n(count),pairs(size_t(count)*count){}
-    void add(int i,int j,const Vec3f& a,const Vec3f& b){
+    void add(int i,int j,const Vec3f& a,const Vec3f& b,bool matched=false){
         if(i<0||j<0||i>=n||j>=n||i>=j)return;
+        if(matched)++matchedSamples;
         // Independently reject clipped, nearly black and extreme samples.
         // Never recover missing colour by inventing a channel.
         for(int c=0;c<3;++c){
             float x=a[c],y=b[c];
             if(!std::isfinite(x)||!std::isfinite(y)||x<14||y<14||x>247||y>247)continue;
             float d=std::log(y/x);
-            if(std::abs(d)<=.85f)pairs[i*n+j].channel[c].push_back(d);
+            if(std::abs(d)<=.85f)(matched?pairs[i*n+j].matched[c]:pairs[i*n+j].channel[c]).push_back(d);
         }
     }
-    Result finish(const std::vector<Vec3f>& provisional={})const{
+    Result finish(const std::vector<Vec3f>& provisional={},const std::vector<int>& priority={})const{
         Result r;r.gain.assign(n,Vec3f(1,1,1));r.links.assign(n,Vec3i(0,0,0));r.brightnessLinks.assign(n,0);
-        if(n==0)return r;
+        r.matchedSamples=matchedSamples;if(n==0)return r;
         std::vector<Edge> all,channels[3];
         for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
             std::vector<float> common;double weights=0.;
             for(int c=0;c<3;++c){
-                const auto& v=pairs[i*n+j].channel[c];if(v.size()<30)continue;
-                double m=median(v);std::vector<float> dev;dev.reserve(v.size());for(float x:v)dev.push_back(std::abs(x-m));
-                double mad=median(dev);
+                const auto& pair=pairs[i*n+j];const auto& actual=pair.matched[c];
+                auto dispersion=[](const std::vector<float>& v){double m=median(v);std::vector<float> dev;dev.reserve(v.size());for(float x:v)dev.push_back(std::abs(x-m));return std::make_pair(m,median(dev));};
+                bool proven=actual.size()>=8&&dispersion(actual).second<=.20;
+                const auto& v=proven?actual:pair.channel[c];
+                if(v.size()<(proven?8:30))continue;
+                auto fit=dispersion(v);double m=fit.first,mad=fit.second;
                 // Different objects or bad geometry give inconsistent ratios.
-                if(mad>.19)continue;
-                double weight=std::min(5.,v.size()/120.)/(1.+18.*mad);
+                if(mad>(proven?.20:.19))continue;
+                double weight=proven?std::min(8.,1.5+v.size()/12.)/(1.+8.*mad):std::min(5.,v.size()/120.)/(1.+18.*mad);
+                // Rely less on rays from pose-only pictures: they can
+                // intersect different physical surfaces despite overlap.
+                if(!proven&&priority.size()==size_t(n)&&(priority[i]<2||priority[j]<2))weight*=.28;
+                if(proven)++r.matchedEdges;
                 channels[c].push_back({i,j,m,weight});++r.links[i][c];++r.links[j][c];++r.independentChannelEdges;
                 common.push_back(float(m));weights+=weight;
             }
@@ -111,7 +162,7 @@ public:
                 // An unobserved channel inherits exposure, not a white balance
                 // guessed from a clipped or dark pixel. Keep the authentic cast.
                 double value=r.links[i][c]?channel[i]:common[i];
-                double g=common[i]+std::clamp(value-common[i],-.12,.12);
+                double g=common[i]+std::clamp(value-common[i],r.matchedEdges?-.22:-.12,r.matchedEdges?.22:.12);
                 r.gain[i][c]=float(std::clamp(std::exp(g),.65,1.55));
                 if(!r.brightnessLinks[i]&&provisional.size()==size_t(n))r.gain[i][c]=provisional[i][c];
             }

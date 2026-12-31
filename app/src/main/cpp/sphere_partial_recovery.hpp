@@ -237,7 +237,9 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
     }catch(const std::exception&){report("Photo Sphere recovery: optional scene refinement unavailable; retaining working geometry");}
     Photometric photo;bool photometric=false;
     try {
-        photo=preparePhotometric(paths,cameras,meshes,report);
+        std::vector<sphere_render::AlignmentLink> photoLinks;
+        for(auto& p:loadLocalMatches(root+"/recovery-cameras.txt.tracks",n))photoLinks.push_back({p.a,p.b,std::move(p.points)});
+        photo=preparePhotometric(paths,cameras,meshes,report,photoLinks);
         photometric=!photo.target.empty();
         if(photometric)report("Photo Sphere recovery: feathering exposure and sky transitions");
     }catch(const std::exception&){report("Photo Sphere recovery: exposure matching unavailable; preserving source pixels");}

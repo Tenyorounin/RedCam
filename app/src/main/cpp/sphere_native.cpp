@@ -2103,6 +2103,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         verifiedCache.recoveryFeatures.clear();verifiedCache.recoveryPairs.clear();
         sphere_partial::UnifiedStats unified;
         sphere_partial::FrontierTracks frontier;
+        std::vector<sphere_render::AlignmentLink> finalAlignmentLinks;
         std::vector<sphere_partial::Camera> sceneCameras;
         std::vector<Mat> sceneThumbs;
         std::vector<uchar> protectedSceneFrames(n,0);
@@ -2347,6 +2348,16 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }catch(const std::exception&){}
             std::ofstream sceneReport(diagnosticRoot+"/unified-scene.json");
             sceneReport<<sphere_partial::unifiedDiagnostics(unified);
+            // Preserve real, normalized source correspondences through the
+            // final geometry/colour stage; indexes must match renderFrames.
+            if(partialAssembly||captureGraph.accepted){
+                auto links=sphere_partial::mergeSourcePairs(sphere_partial::mergeSourcePairs(sceneVerified,frontier.global),frontier.local);
+                std::vector<int> index(n,-1);for(size_t k=0;k<included.size();++k)index[included[k]]=int(k);
+                for(auto& p:links)if(p.a>=0&&p.b>=0&&p.a<n&&p.b<n&&index[p.a]>=0&&index[p.b]>=0){
+                    int a=index[p.a],b=index[p.b];if(a>b){std::swap(a,b);for(auto& t:p.points)std::swap(t.first,t.second);}
+                    finalAlignmentLinks.push_back({a,b,std::move(p.points)});
+                }
+            }
             sceneThumbs.clear();sceneCameras.clear();sceneVerified.clear();sceneNatural.clear();
         }
         groundModel.save(groundReport,placements);
@@ -2367,7 +2378,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Vec3f> gains(cameras.size(),Vec3f(1,1,1));
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
-        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}",photometricDiagnostics="{}";long long upperRendered=0,lowerRendered=0;int naturalGraphCuts=0,naturalSeamChanged=0;
+        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}",photometricDiagnostics="{}",regionDiagnostics="{}",localColourDiagnostics="{}";long long regionalSelected=0;long long upperRendered=0,lowerRendered=0;int naturalGraphCuts=0,naturalSeamChanged=0;
         int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
         std::string nadirDiagnostics="{\"status\":\"not_requested\"}";
         auto saveProjection=[&](const std::string& stage){
@@ -2461,7 +2472,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                  <<"],\"extentB\":["<<m.leftB<<","<<m.rightB<<"],\"supports\":"<<m.supports
                  <<",\"heldOutBandImprovement\":"<<m.improvement<<",\"validatedBands\":"<<m.validatedBands<<"}";
             }
-            f<<"],\"sharedUpperProposal\":"<<upperProposal.diagnostics<<",\"sharedUpperValidation\":"<<upperValidation<<",\"sharedUpperRenderedPixels\":"<<upperRendered<<",\"sharedLowerValidation\":"<<lowerValidation<<",\"sharedLowerRenderedPixels\":"<<lowerRendered<<",\"finalColour\":"<<photometricDiagnostics<<",\"highlightProtection\":"<<highlightDiagnostics<<",\"ceilingStructure\":"<<ceilingDiagnostics.diagnostics<<",\"ceilingRenderedPixels\":"<<ceilingDiagnostics.rendered
+            f<<"],\"sharedUpperProposal\":"<<upperProposal.diagnostics<<",\"sharedUpperValidation\":"<<upperValidation<<",\"sharedUpperRenderedPixels\":"<<upperRendered<<",\"sharedLowerValidation\":"<<lowerValidation<<",\"sharedLowerRenderedPixels\":"<<lowerRendered<<",\"lateRegionalGeometry\":"<<regionDiagnostics<<",\"regionalSelectedPixels\":"<<regionalSelected<<",\"localColourResidual\":"<<localColourDiagnostics<<",\"finalColour\":"<<photometricDiagnostics<<",\"highlightProtection\":"<<highlightDiagnostics<<",\"ceilingStructure\":"<<ceilingDiagnostics.diagnostics<<",\"ceilingRenderedPixels\":"<<ceilingDiagnostics.rendered
              <<",\"ceilingFallbackPixels\":"<<ceilingDiagnostics.fallback<<",\"subjectBlendExcludedContributions\":"<<subjectBlendExcluded
              <<",\"subjectSelection\":{\"status\":\"" <<subjectDiagnostics.status<<"\",\"geometryUntouched\":true,\"framesInferred\":"<<subjectDiagnostics.inferred
              <<",\"inferencePasses\":"<<subjectDiagnostics.passes<<",\"candidateRegions\":"<<subjectDiagnostics.regions
@@ -2509,7 +2520,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 panorama.latitude.push_back(std::asin(std::clamp(d[1],-1.,1.)));
             }
         }
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama,Vec3f(float(chartGravity[0]),float(chartGravity[1]),float(chartGravity[2])));
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama,Vec3f(float(chartGravity[0]),float(chartGravity[1]),float(chartGravity[2])),finalAlignmentLinks);
         if(horizontalPanorama)width=composed.chartWidth;
         else {
             std::ofstream resolution(diagnosticRoot+"/sphere-resolution.json");
@@ -2543,7 +2554,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             if(!composed.sceneRepair.empty())cv::imwrite(diagnosticRoot+"/scene-repair-mask.png",composed.sceneRepair);
         }
         composed.ownership.release();
-        upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;photometricDiagnostics=composed.photometricDiagnostics;
+        upperValidation=composed.sharedUpper.diagnostics;upperRendered=composed.sharedUpper.rendered;lowerValidation=composed.sharedLower.diagnostics;lowerRendered=composed.sharedLower.rendered;highlightDiagnostics=composed.highlightDiagnostics;photometricDiagnostics=composed.photometricDiagnostics;regionDiagnostics=composed.regionDiagnostics;localColourDiagnostics=composed.localColourDiagnostics;regionalSelected=composed.regionalSelected;
         frameCoverage=composed.supported;frameSelected=composed.selected;gains=composed.gains;fallback=composed.fallback;localDiagnostics=std::move(composed.local);subjectDiagnostics=std::move(composed.subjects);ceilingDiagnostics=std::move(composed.overhead);subjectBlendExcluded=composed.subjectBlendExcluded;
         if(!subjectDiagnostics.labels.empty()){Mat ownership;subjectDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/subject-ownership.png",ownership);subjectDiagnostics.labels.release();}
         if(!ceilingDiagnostics.labels.empty()){Mat ownership;ceilingDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/ceiling-ownership.png",ownership);ceilingDiagnostics.labels.release();}

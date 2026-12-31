@@ -3,7 +3,7 @@
 #include "sphere_ring_calibration.hpp"
 namespace sphere_assembly {
 using namespace cv;
-struct Attachment {int promoted=0,tested=0;};
+struct Attachment {int promoted=0,tested=0,relativeRejected=0,poseRejected=0,proposals=0,disagreement=0,singleWeak=0,holdoutRejected=0;};
 inline Attachment attach(std::vector<sphere_ring::View>& views,std::vector<int>& priority,
                          const std::vector<sphere_ring::Pair>& input,int only=-1){
     using namespace sphere_ring;
@@ -23,20 +23,20 @@ inline Attachment attach(std::vector<sphere_ring::View>& views,std::vector<int>&
                 if(j<0||priority[j]!=2)continue;
                 if(p.a==i){std::swap(p.a,p.b);for(auto& t:p.points)std::swap(t.first,t.second);}
                 Relative e;++stats.tested;
-                if(!fitRelative(views[j],views[i],p,1.,1.,e))continue;
+                if(!fitRelative(views[j],views[i],p,1.,1.,e)){++stats.relativeRejected;continue;}
                 auto R=views[j].R*e.Q;
-                if(rotationDistance(R,views[i].R)>12.)continue;
-                proposals.push_back({j,R,std::move(e)});
+                if(rotationDistance(R,views[i].R)>12.){++stats.poseRejected;continue;}
+                proposals.push_back({j,R,std::move(e)});++stats.proposals;
             }
             for(auto& p:proposals){
                 int count=0;double quality=0;Matx33d sum=Matx33d::zeros();
                 for(auto& q:proposals)if(rotationDistance(p.R,q.R)<1.3){
                     ++count;double w=weight(q.edge);sum+=w*q.R;quality+=w;
                 }
-                if(count*2<=int(proposals.size())||!count)continue;
+                if(count*2<=int(proposals.size())||!count){++stats.disagreement;continue;}
                 // One exceptionally strong overlap is sufficient; weaker
                 // matches require independent agreement from two neighbors.
-                if(count==1&&(p.edge.support<30||p.edge.held<9||p.edge.error>.45))continue;
+                if(count==1&&(p.edge.support<30||p.edge.held<9||p.edge.error>.45)){++stats.singleWeak;continue;}
                 auto R=rotation(sum);bool safe=true;int improved=0;
                 for(auto& q:proposals){
                     std::vector<double> before,after;
@@ -49,7 +49,7 @@ inline Attachment attach(std::vector<sphere_ring::View>& views,std::vector<int>&
                     if(a>.9||a>b+.12||quantile(after,.8)>quantile(before,.8)+.22){safe=false;break;}
                     if(a<b*.85||a<.35)++improved;
                 }
-                if(!safe||!improved)continue;
+                if(!safe||!improved){++stats.holdoutRejected;continue;}
                 if(count>bestCount||(count==bestCount&&quality>bestQuality)){
                     pick=i;bestCount=count;bestQuality=quality;bestR=R;
                 }

@@ -6,7 +6,7 @@ namespace sphere_partial {
 struct Photometric {
     std::vector<Mat> thumbnails,low;
     std::vector<sphere_render::Frame> frames;
-    std::vector<Vec3f> gains;
+    std::vector<Vec3f> gains; sphere_render::LocalColour local;
     Mat target; // RGB/BGR low-frequency blend in spherical coordinates
     Mat sky;    // blue-sky or adjacent sun/sky overlap
     Mat overlap;
@@ -31,7 +31,7 @@ inline int recoveryTarget(const std::vector<std::string>& paths,int i){
 inline sphere_render::Frame recoveryFrame(const Mat& source,const Camera& c,int target=-1) {
     const double f=c.focal*std::max(source.cols,source.rows);
     const Matx33d k(f,0,c.cx*source.cols,0,f,c.cy*source.rows,0,0,1);
-    sphere_render::Frame frame;frame.image=&source;frame.target=target;
+    sphere_render::Frame frame;frame.image=&source;frame.target=target;frame.registrationPriority=c.priority;
     frame.invW=1.f/std::max(1,source.cols-1);frame.invH=1.f/std::max(1,source.rows-1);
     const auto p=k*c.R.t();
     for(int j=0;j<9;++j)frame.projection.val[j]=float(p.val[j]);
@@ -42,7 +42,7 @@ inline Vec3f lowAt(const Photometric& p,int i,float x,float y){
     return sphere_render::sampleLow(frame,p.low[i],{i,x,y,0});
 }
 inline Photometric preparePhotometric(const std::vector<std::string>& paths,
-        const std::vector<Camera>& cameras,const std::vector<Mat>& meshes,const StageReporter& report) {
+        const std::vector<Camera>& cameras,const std::vector<Mat>& meshes,const StageReporter& report,const std::vector<sphere_render::AlignmentLink>& links={}) {
     const int n=int(paths.size());Photometric p;
     p.thumbnails.resize(n);p.low.resize(n);p.frames.resize(n);p.gains.assign(n,Vec3f(1,1,1));
     for(int i=0;i<n;++i)if(cameras[i].priority){
@@ -63,12 +63,18 @@ inline Photometric preparePhotometric(const std::vector<std::string>& paths,
     if(present.size()<2)return p;
     report("Photo Sphere recovery: matching exposure and colour in source overlaps");
     auto provisional=sphere_render::exposure(present);
+    std::vector<int> remap(n,-1);for(size_t j=0;j<ids.size();++j)remap[ids[j]]=int(j);
+    std::vector<sphere_render::AlignmentLink> mapped,realLinks;
+    for(auto e:links)if(e.a>=0&&e.b>e.a&&e.b<n&&remap[e.a]>=0&&remap[e.b]>=0){
+        realLinks.push_back(e);e.a=remap[e.a];e.b=remap[e.b];mapped.push_back(std::move(e));
+    }
     auto final=sphere_render::finalExposure(present,[&](int i,const Vec3f& ray,float,float,sphere_render::Sample& p){
         float x,y,score;if(!sphere_render::project(present[i],ray,x,y,score))return false;
         p={i,x,y,score};return true;
-    },provisional);
+    },provisional,mapped);
     p.diagnostics=final.diagnostics();
     for(size_t j=0;j<ids.size();++j)p.gains[ids[j]]=final.gain[j];
+    p.local=sphere_render::localColour(p.frames,p.gains,realLinks);
     const int w=768,h=384;
     p.target=Mat(h,w,CV_32FC3,Scalar::all(0));
     p.sky=Mat(h,w,CV_8U,Scalar::all(0));p.overlap=Mat(h,w,CV_8U,Scalar::all(0));
@@ -88,7 +94,7 @@ inline Photometric preparePhotometric(const std::vector<std::string>& paths,
             for(int y=0;y<h;++y)for(int x=0;x<w;++x){
                 float sx,sy,score;
                 if(!sphere_render::project(p.frames[i],rays.ray(x,y),sx,sy,score))continue;
-                auto v=sphere_render::finalColor(sphere_render::color(p.frames[i],{i,sx,sy,score}),p.gains[i]);
+                auto v=sphere_render::finalColor(sphere_render::color(p.frames[i],{i,sx,sy,score}),sphere_render::localGain(p.local,p.frames,p.gains,{i,sx,sy,score}));
                 l.color.at<Vec3b>(y,x)=Vec3b(saturate_cast<uchar>(v[0]),saturate_cast<uchar>(v[1]),saturate_cast<uchar>(v[2]));
                 l.rank.at<uchar>(y,x)=uchar(sphere_recovery_policy::rank(cameras[i].priority,score));
                 l.edge.at<uchar>(y,x)=saturate_cast<uchar>(mag.at<float>(std::clamp(cvRound(sy),0,mag.rows-1),std::clamp(cvRound(sx),0,mag.cols-1))*3.f);
@@ -127,8 +133,8 @@ inline Photometric preparePhotometric(const std::vector<std::string>& paths,
             bool sky=likelySky(rgb,low,ray);
             if(sky&&blueSky(low))skyEvidence=true;
             int r=sphere_recovery_policy::rank(cameras[i].priority,score);
-            candidates.push_back({i,r,score,sphere_render::finalColor(rgb,p.gains[i]),
-                sphere_render::finalColor(low,p.gains[i]),sky});
+            candidates.push_back({i,r,score,sphere_render::finalColor(rgb,sphere_render::localGain(p.local,p.frames,p.gains,{i,sx,sy,score})),
+                sphere_render::finalColor(low,sphere_render::localGain(p.local,p.frames,p.gains,{i,sx,sy,score})),sky});
             if(r>rank){rank=r;best=int(candidates.size())-1;}
         }
         if(best<0)continue;
@@ -169,13 +175,14 @@ inline Vec3f featherColor(const Photometric* photo,int source,float sx,float sy,
     Vec3f c(raw[0],raw[1],raw[2]);
     if(!photo||source<0||source>=int(photo->frames.size())||photo->low[source].empty())return c;
     const auto& p=*photo;
-    c=sphere_render::finalColor(c,p.gains[source]);
-    if(p.target.empty())return c;
     const auto& frame=p.frames[source];
     const float u=sx/std::max(1,original.cols-1)*(frame.image->cols-1);
     const float v=sy/std::max(1,original.rows-1)*(frame.image->rows-1);
+    auto gain=sphere_render::localGain(p.local,p.frames,p.gains,{source,u,v,0});
+    c=sphere_render::finalColor(c,gain);
+    if(p.target.empty())return c;
     const Vec3f blur=lowAt(p,source,u,v);
-    const Vec3f base=sphere_render::finalColor(blur,p.gains[source]);
+    const Vec3f base=sphere_render::finalColor(blur,gain);
     float fx=(x+.5f)*p.target.cols/width-.5f,fy=(y+.5f)*p.target.rows/height-.5f;
     int x0=int(std::floor(fx)),y0=int(std::floor(fy));float dx=fx-x0,dy=fy-y0;
     int x1=(x0+1+p.target.cols)%p.target.cols;x0=(x0+p.target.cols)%p.target.cols;

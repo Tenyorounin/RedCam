@@ -5,6 +5,8 @@
 #include "sphere_panorama_resolution.hpp"
 #include "sphere_scene_constraints.hpp"
 #include "sphere_photometric_graph.hpp"
+#include "sphere_regional_fit.hpp"
+#include <array>
 namespace sphere_render {
 using namespace cv;
 struct Frame {
@@ -56,7 +58,8 @@ struct Rays {
     }
     Vec3f ray(int x,int y)const{return Vec3f(sinX[x]*sinY[y],cosY[y],cosX[x]*sinY[y]);}
 };
-struct Sample {int index=-1;float x=0,y=0,score=-2;};
+struct Sample {int index=-1;float x=0,y=0,score=-2;bool regional=false;};
+struct AlignmentLink {int a=-1,b=-1;std::vector<std::pair<Point2f,Point2f>> points;};
 inline float clamp01(float a){return std::max(0.f,std::min(1.f,a));}
 inline float smooth(float a){a=clamp01(a);return a*a*(3.f-2.f*a);}
 constexpr int jointSupportSize=128;
@@ -216,9 +219,18 @@ static std::vector<Vec3f> exposure(const std::vector<Frame>& frames){
 }
 // Sample the final source mappings at real overlapping rays. The caller
 // chooses the exact geometry, including fallback, local and plane corrections.
+inline Vec3f matchedPatch(const Frame& f,Point2f q){
+    Vec3f c(0,0,0);int count=0;
+    for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
+        Point2f p=q+Point2f(x*.0025f,y*.0025f);
+        if(p.x<0||p.y<0||p.x>1||p.y>1)continue;
+        c+=color(f,{0,p.x/f.invW,p.y/f.invH,0});++count;
+    }
+    return c*(1.f/std::max(1,count));
+}
 template<class Projector>
 static sphere_color::Result finalExposure(const std::vector<Frame>& frames,Projector projector,
-                                           const std::vector<Vec3f>& provisional={}){
+                                           const std::vector<Vec3f>& provisional={},const std::vector<AlignmentLink>& links={}){
     const int n=int(frames.size()),w=512,h=256;Rays rays(w,h);
     sphere_color::Graph graph(n);std::vector<Vec3f> values(n);std::vector<int> valid;valid.reserve(n);
     for(int y=0;y<h;++y)for(int x=0;x<w;++x){
@@ -232,7 +244,12 @@ static sphere_color::Result finalExposure(const std::vector<Frame>& frames,Proje
         for(size_t a=0;a<valid.size();++a)for(size_t b=a+1;b<valid.size();++b)
             graph.add(valid[a],valid[b],values[valid[a]],values[valid[b]]);
     }
-    return graph.finish(provisional);
+    std::vector<int> priorities;for(auto& f:frames)priorities.push_back(f.registrationPriority);
+    // True local feature correspondences provide evidence even if the
+    // same nominal ray intersects different depths in the two photographs.
+    for(auto& e:links)if(e.a>=0&&e.b>e.a&&e.b<n&&e.points.size()>=8)
+        for(auto t:e.points)graph.add(e.a,e.b,matchedPatch(frames[e.a],t.first),matchedPatch(frames[e.b],t.second),true);
+    return graph.finish(provisional,priorities);
 }
 inline Vec3f sampleLow(const Frame& f,const Mat& low,const Sample& p){
     Frame small=f;small.image=&low;
@@ -515,9 +532,48 @@ inline Vec3f protectHighlights(const Vec3f& base,const Vec3f& brighter){
 }
 inline Vec3f adjustColor(const Vec3f& raw,const Vec3f& gain){return protectHighlights(raw,raw.mul(gain));}
 inline Vec3f finalHighlight(const Vec3f& raw,const Vec3f& adjusted,bool independent){
-    return independent&&peak(raw)>=254.5f?sphere_color::clippedCorrection(raw,adjusted):protectHighlights(raw,adjusted);
+    auto baseline=protectHighlights(raw,adjusted);
+    if(!independent)return baseline;
+    // An exact 8-bit clipping threshold created false contours in red
+    // illumination: nearly identical 254/255 pixels got different math.
+    // Transition smoothly to independent channel headroom for bright,
+    // chromatic pixels. Neutral highlights retain the original shoulder.
+    float range=peak(raw)-std::min({raw[0],raw[1],raw[2]});
+    float w=smooth((peak(raw)-210.f)/37.f)*smooth((range-45.f)/90.f);
+    return baseline*(1.f-w)+sphere_color::clippedCorrection(raw,adjusted)*w;
 }
 inline Vec3f finalColor(const Vec3f& raw,const Vec3f& gain,bool independent=true){return finalHighlight(raw,raw.mul(gain),independent);}
+struct LocalColour {std::vector<std::array<Mat,3>> fields;std::string diagnostics="{}";};
+inline Vec3f localGain(const LocalColour& plan,const std::vector<Frame>& frames,const std::vector<Vec3f>& gains,const Sample& p){
+    auto g=gains[p.index];if(plan.fields.empty())return g;
+    auto& f=frames[p.index];Point2f q(p.x*f.invW,p.y*f.invH);
+    for(int c=0;c<3;++c)if(!plan.fields[p.index][c].empty())g[c]*=sphere_color::localSample(plan.fields[p.index][c],q);
+    return g;
+}
+inline LocalColour localColour(const std::vector<Frame>& frames,const std::vector<Vec3f>& gains,const std::vector<AlignmentLink>& links){
+    LocalColour out;out.fields.resize(frames.size());std::ostringstream d;d<<"[";bool first=true;
+    for(int i=0;i<int(frames.size());++i){
+        if(frames[i].registrationPriority!=1)continue;
+        std::vector<sphere_color::LocalObservation> obs[3];
+        for(auto& p:links){
+            int j=p.a==i?p.b:p.b==i?p.a:-1;if(j<0||frames[j].registrationPriority!=2||p.points.size()<8)continue;
+            for(auto t:p.points){
+                Point2f at=p.a==i?t.first:t.second,ref=p.a==i?t.second:t.first;
+                auto a=finalColor(matchedPatch(frames[i],at),gains[i]),b=finalColor(matchedPatch(frames[j],ref),gains[j]);
+                for(int c=0;c<3;++c)if(a[c]>=14&&a[c]<=247&&b[c]>=14&&b[c]<=247){
+                    float r=std::log(b[c]/a[c]);if(std::abs(r)<.65f)obs[c].push_back({at,r});
+                }
+            }
+        }
+        if(!first)d<<",";first=false;d<<"{\"frame\":"<<frames[i].target<<",\"channelsBGR\":[";
+        for(int c=0;c<3;++c){
+            auto f=sphere_color::fitLocal(obs[c]);out.fields[i][c]=f.gain;
+            if(c)d<<",";d<<"{\"observations\":"<<obs[c].size()<<",\"held\":"<<f.held<<",\"before\":"<<f.before<<",\"after\":"<<f.after<<",\"accepted\":"<<(!f.gain.empty()?"true":"false")<<"}";
+        }
+        d<<"]}";
+    }
+    d<<"]";out.diagnostics=d.str();return out;
+}
 struct HighlightStats {long long sourceClipped=0,predictedClipped=0,newlyClipped=0,protectedPixels=0;};
 struct Result {
     // Keep mapped output storage alive until the native encoder finishes.
@@ -525,7 +581,7 @@ struct Result {
     int chartWidth=0,chartHeight=0;
     panorama_crop::Crop viewport;
     std::vector<cv::Size> nativeSourceSizes;
-    Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}",photometricDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0,naturalGraphCuts=0,naturalSeamChanged=0;double groundCostBefore=0,groundCostAfter=0;};
+    Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}",photometricDiagnostics="{}",regionDiagnostics="{}",localColourDiagnostics="{}"; long long subjectBlendExcluded=0,regionalSelected=0;int seamMoved=0,groundPathMoved=0,groundPaths=0,naturalGraphCuts=0,naturalSeamChanged=0;double groundCostBefore=0,groundCostAfter=0;};
 // Measure the actual selected pixels, after all geometry and subject
 // ownership decisions. The correction is only a tiny, common-coordinate
 // patch inside a previously accepted narrow-overlap ground repair.
@@ -683,7 +739,100 @@ static sphere_scene::Seams naturalSeamPass(const std::vector<Frame>& frames,cons
     return sphere_scene::refineSeededSeams(layers,labels,eligible);
 }
 
-static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* originals=nullptr,bool horizontalCrop=false,Vec3f chartGravity=Vec3f(0,0,0)){
+// Late regional registration operates against the actual composed geometry
+// (including REW and ceiling/floor corrections), never the initial pose.
+struct RegionalPlan {
+    std::vector<std::vector<sphere_region::Fit>> regions;
+    int tested=0,accepted=0,sourceCount=0;std::string diagnostics="{}";
+};
+inline bool regionalSample(const Frame& f,const std::vector<sphere_region::Fit>& regions,const Vec3f& ray,Sample& p){
+    if(regions.empty())return false;
+    auto h=f.original*ray;if(h[2]<=1e-7f)return false;
+    Point2f nominal(h[0]/h[2]*f.invW,h[1]/h[2]*f.invH),best;bool found=false;float trust=0;
+    for(auto& r:regions){Point2f q;if(!r.map(nominal,q))continue;
+        if(found&&norm(q-best)>.025f)return false; // incompatible depths
+        const float quality=r.good/(.003f+r.after);
+        if(!found||quality>trust){best=q;trust=quality;found=true;}
+    }
+    if(!found)return false;
+    p.x=best.x/f.invW;p.y=best.y/f.invH;p.score=std::min({best.x,best.y,1-best.x,1-best.y})-.035f;p.regional=true;
+    return true;
+}
+template<class Projector>
+static bool anchorRay(const Frame& f,int id,Point2f ref,Projector projectFinal,Vec3f& ray){
+    Matx33d P;for(int k=0;k<9;++k)P.val[k]=f.projection.val[k];
+    if(std::abs(determinant(Mat(P)))<1e-9)return false;
+    auto r=P.inv()*Vec3d(ref.x/f.invW,ref.y/f.invH,1.);
+    if(norm(r)<1e-8)return false;r*=1./norm(r);
+    float u=float((std::atan2(r[0],r[2])+CV_PI)*localW/(2.*CV_PI)-.5);
+    float v=float(std::acos(std::clamp(-r[1],-1.,1.))*localH/CV_PI-.5);
+    auto evaluate=[&](float x,float y,Point2f& q){
+        Sample p{id};if(!projectFinal(id,localRay(x,y),x,y,p))return false;
+        q={p.x*f.invW,p.y*f.invH};return true;
+    };
+    for(int k=0;k<8;++k){
+        Point2f q,dx,dy;if(!evaluate(u,v,q))return false;
+        auto e=ref-q;if(norm(e)<.002f){ray=localRay(u,v);return true;}
+        if(!evaluate(u+1,v,dx)||!evaluate(u,v+1,dy))return false;
+        dx-=q;dy-=q;float det=dx.cross(dy);if(std::abs(det)<1e-9f)return false;
+        u+=std::clamp(float(e.cross(dy)/det),-32.f,32.f);v+=std::clamp(float(dx.cross(e)/det),-32.f,32.f);
+        if(v<0||v>=localH)return false;
+        while(u<0)u+=localW;while(u>=localW)u-=localW;
+    }
+    Point2f q;if(!evaluate(u,v,q)||norm(ref-q)>.0035f)return false;ray=localRay(u,v);return true;
+}
+template<class Projector>
+static RegionalPlan lateRegions(const std::vector<Frame>& frames,const std::vector<AlignmentLink>& links,
+        Projector projector){
+    RegionalPlan out;out.regions.resize(frames.size());std::ostringstream details;details<<"[";bool first=true;
+    for(size_t i=0;i<frames.size();++i){
+        auto& frame=frames[i];if(frame.registrationPriority!=1||frame.ground||frame.jointGround||frame.target==0||frame.target==27||
+            (frame.naturalProtected&&frame.target>=19))continue;
+        std::vector<sphere_region::Observation> pooled;
+        auto add=[&](const std::vector<sphere_region::Observation>& obs,int anchor){
+            if(obs.size()<10)return;
+            ++out.tested;auto regions=sphere_region::groups(obs,true);
+            if(!first)details<<",";first=false;
+            details<<"{\"frame\":"<<frame.target<<",\"anchor\":"<<anchor<<",\"tracks\":"<<obs.size()<<",\"accepted\":"<<regions.size();
+            details<<",\"fits\":[";bool a=true;
+            for(auto& r:regions){
+                if(!a)details<<",";a=false;details<<"{\"held\":"<<r.held<<",\"good\":"<<r.good<<",\"before\":"<<r.before<<",\"after\":"<<r.after<<"}";
+                // Group-specific model remains local; never change the
+                // camera, verified source, pole or unsupported ray.
+                out.regions[i].push_back(std::move(r));++out.accepted;
+            }
+            details<<"]}";
+        };
+        for(auto& e:links){
+            int j=e.a==int(i)?e.b:e.b==int(i)?e.a:-1;
+            if(j<0||j>=int(frames.size())||frames[j].registrationPriority!=2||e.points.size()<10)continue;
+            auto& anchor=frames[j];std::vector<sphere_region::Observation> obs;
+            for(auto t:e.points){
+                auto actual=e.a==int(i)?t.first:t.second,ref=e.a==int(i)?t.second:t.first;
+                Vec3f ray;if(!anchorRay(anchor,j,ref,projector,ray))continue;
+                auto h=frame.original*ray;if(h[2]<=1e-7f)continue;
+                Point2f nominal(h[0]/h[2]*frame.invW,h[1]/h[2]*frame.invH),baseline=nominal;
+                float u=float((std::atan2(ray[0],ray[2])+CV_PI)*localW/(2.*CV_PI)-.5);
+                float v=float(std::acos(std::clamp(-double(ray[1]),-1.,1.))*localH/CV_PI-.5);
+                Sample p{int(i)};if(projector(int(i),ray,u,v,p))baseline={p.x*frame.invW,p.y*frame.invH};
+                obs.push_back({nominal,actual,baseline});
+            }
+            add(obs,frames[j].target);
+            pooled.insert(pooled.end(),obs.begin(),obs.end());
+        }
+        // Multiple neighbours can corroborate a single physical patch when
+        // each contributes too few features to solve it independently.
+        if(!pooled.empty())add(pooled,-1);
+        if(!out.regions[i].empty()){
+            ++out.sourceCount;
+            auto& r=out.regions[i];std::sort(r.begin(),r.end(),[](auto& a,auto& b){return a.good*a.box.area()>b.good*b.box.area();});
+            if(r.size()>16)r.resize(16);
+        }
+    }
+    details<<"]";std::ostringstream d;d<<"{\"testedGroups\":"<<out.tested<<",\"acceptedModels\":"<<out.accepted<<",\"sourceCount\":"<<out.sourceCount<<",\"groups\":"<<details.str()<<"}";out.diagnostics=d.str();return out;
+}
+
+static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* originals=nullptr,bool horizontalCrop=false,Vec3f chartGravity=Vec3f(0,0,0),const std::vector<AlignmentLink>& alignmentLinks={}){
     int height=width/2;const int n=static_cast<int>(frames.size());Result result;
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
     report("OpenCV: estimating provisional source gains for seam and structure tests");
@@ -827,24 +976,40 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         int y=std::max(0,std::min(m.rows-1,cvRound(p.y*f.invH*(m.rows-1))));
         return m.at<uchar>(y,x)!=0;
     };
+    auto finalBase=[&](int i,const Vec3f& ray,float u,float v,Sample& p){
+        float x,y,score;
+        if(!projectLocal(frames[i],i,result.local,ray,u,v,x,y,score)){
+            if(!frames[i].ground||frames[i].target==0||!project(frames[i],ray,x,y,score,true))return false;
+            p={i,x,y,score};return !contaminated(p);
+        }
+        p={i,x,y,score};
+        if(!result.overhead.corrections.empty())ceiling::refine(result.overhead,frames,result.local,u,v,p);
+        if(result.sharedUpper.accepted&&ray[1]<-.30f)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
+        if(result.sharedLower.accepted&&ray[1]>.30f)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,p);
+        return !contaminated(p);
+    };
+    RegionalPlan regional;regional.regions.resize(n);
+    if(!horizontalCrop&&!alignmentLinks.empty())try{
+        report("Photo Sphere: validating independent local surface alignment against final geometry");
+        regional=lateRegions(frames,alignmentLinks,finalBase);result.regionDiagnostics=regional.diagnostics;
+        report("Photo Sphere: validated "+std::to_string(regional.accepted)+" regional models in "+std::to_string(regional.sourceCount)+" sources");
+    }catch(const std::exception&){result.regionDiagnostics="{\"status\":\"failed_preserved_baseline\"}";}
+    auto priority=[&](const Sample& p){return p.regional?2:frames[p.index].registrationPriority;};
     if(!horizontalCrop){
         report("Photo Sphere: final colour matching across all aligned and fallback photographs");
         try{
             auto final=finalExposure(frames,[&](int i,const Vec3f& ray,float nx,float ny,Sample& p){
-                float u=nx*localW-.5f,v=ny*localH-.5f,x,y,score;
-                if(!projectLocal(frames[i],i,result.local,ray,u,v,x,y,score)){
-                    if(!frames[i].ground||frames[i].target==0||!project(frames[i],ray,x,y,score,true))return false;
-                    p={i,x,y,score};return !contaminated(p);
-                }
-                p={i,x,y,score};
-                if(!result.overhead.corrections.empty())ceiling::refine(result.overhead,frames,result.local,u,v,p);
-                if(result.sharedUpper.accepted&&ray[1]<-.30f)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
-                if(result.sharedLower.accepted&&ray[1]>.30f)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,p);
-                return !contaminated(p);
-            },result.gains);
+                p.index=i;
+                if(regionalSample(frames[i],regional.regions[i],ray,p)&&!contaminated(p))return true;
+                return finalBase(i,ray,nx*localW-.5f,ny*localH-.5f,p);
+            },result.gains,alignmentLinks);
             result.photometricDiagnostics=final.diagnostics();result.gains=std::move(final.gain);
         }catch(const std::exception&){result.photometricDiagnostics="{\"status\":\"provisional_retained_after_exception\"}";}
     }
+    LocalColour localPhoto;
+    if(!horizontalCrop&&!alignmentLinks.empty())try{
+        localPhoto=localColour(frames,result.gains,alignmentLinks);result.localColourDiagnostics=localPhoto.diagnostics;
+    }catch(const std::exception&){}
     // Registration, colour matching and seam planning stay at their validated
     // working resolution. Final output samples the original JPEGs directly.
     // Landscape computes a crop and angular scale; a Photo Sphere keeps the
@@ -932,7 +1097,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
     constexpr int strip=64;
     std::vector<std::vector<int>> supportRows(outH,std::vector<int>(n,0)),selectedRows(outH,std::vector<int>(n,0)),fallbackRows(outH,std::vector<int>(n,0));
     std::vector<int> subjectFallbackRows(outH,0),ceilingRows(outH,0),ceilingFallbackRows(outH,0);
-    std::vector<long long> excludedRows(outH,0),upperRows(outH,0),lowerRows(outH,0);
+    std::vector<long long> excludedRows(outH,0),upperRows(outH,0),lowerRows(outH,0),regionalRows(outH,0);
     std::vector<HighlightStats> highlightRows(outH);
     for(int start=0;start<outH;start+=strip){
         const int stop=std::min(outH,start+strip);
@@ -947,19 +1112,23 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     const int x=(ox+viewport.x)%width;
                     const Vec3f ray=rays.ray(x,y);Sample a,b;candidates.clear();
                     for(int i=0;i<n;++i){
-                        float sx,sy,score;if(!projectLocal(frames[i],i,result.local,ray,(x+.5f)*localW/width-.5f,(y+.5f)*localH/height-.5f,sx,sy,score))continue;
-                        ++supported[i];Sample p{i,sx,sy,score};candidates.push_back(p);
-                        if(score>a.score){b=a;a=p;}else if(score>b.score)b=p;
+                        Sample p{i};
+                        if(!regionalSample(frames[i],regional.regions[i],ray,p)||contaminated(p)){
+                            float sx,sy,score;if(!projectLocal(frames[i],i,result.local,ray,(x+.5f)*localW/width-.5f,(y+.5f)*localH/height-.5f,sx,sy,score))continue;
+                            p={i,sx,sy,score};
+                        }
+                        ++supported[i];candidates.push_back(p);
+                        if(p.score>a.score){b=a;a=p;}else if(p.score>b.score)b=p;
                     }
                     // A sensor-only photo supplies coverage, but cannot
                     // replace or blur a region with verified visual geometry.
                     // Re-rank only when priorities differ; successful full
                     // OpenCV compositions retain exactly their old selection.
                     if(mixedPriority&&a.index>=0){
-                        int high=0;for(const auto& p:candidates)high=std::max(high,frames[p.index].registrationPriority);
-                        if(std::any_of(candidates.begin(),candidates.end(),[&](const Sample& p){return frames[p.index].registrationPriority<high;})){
+                        int high=0;for(const auto& p:candidates)high=std::max(high,priority(p));
+                        if(std::any_of(candidates.begin(),candidates.end(),[&](const Sample& p){return priority(p)<high;})){
                             candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const Sample& p){
-                                return frames[p.index].registrationPriority<high;
+                                return priority(p)<high;
                             }),candidates.end());
                             a=Sample();b=Sample();for(const auto& p:candidates){
                                 if(p.score>a.score){b=a;a=p;}else if(p.score>b.score)b=p;
@@ -969,7 +1138,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // Use the content-aware label if it is still supported at
                     // full resolution; otherwise retain the valid best source.
                     int preferred=seams.labels.at<short>(std::min(seams.labels.rows-1,y*seams.labels.rows/height),std::min(seams.labels.cols-1,x*seams.labels.cols/width));
-                    if(preferred>=0&&a.index>=0&&preferred!=a.index){
+                    if(preferred>=0&&a.index>=0&&preferred!=a.index&&!a.regional){
                         // The planner has already evaluated source-centre
                         // loss and structural agreement. Do not silently
                         // substitute a new seam just for a score fluctuation.
@@ -1003,23 +1172,23 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     // is replaced. Do not move protected detected subjects.
                     if(!subjectOwned&&!result.overhead.corrections.empty()){
                         float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
-                        if(ceiling::refine(result.overhead,frames,result.local,u,v,a))++ceilingRows[oy];
-                        if(b.index>=0)ceiling::refine(result.overhead,frames,result.local,u,v,b);
-                        for(auto& p:candidates)ceiling::refine(result.overhead,frames,result.local,u,v,p);
+                        if(!a.regional&&ceiling::refine(result.overhead,frames,result.local,u,v,a))++ceilingRows[oy];
+                        if(b.index>=0&&!b.regional)ceiling::refine(result.overhead,frames,result.local,u,v,b);
+                        for(auto& p:candidates)if(!p.regional)ceiling::refine(result.overhead,frames,result.local,u,v,p);
                     }
                     if(!subjectOwned&&result.sharedUpper.accepted&&ray[1]<-.30f){
                         float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
-                        if(upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,a))++upperRows[oy];
-                        if(b.index>=0)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,b);
-                        for(auto& p:candidates)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
+                        if(!a.regional&&upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,a))++upperRows[oy];
+                        if(b.index>=0&&!b.regional)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,b);
+                        for(auto& p:candidates)if(!p.regional)upper::refine(result.sharedUpper,frames,result.local,result.overhead,ray,u,v,p);
                     }
                     if(!subjectOwned&&result.sharedLower.accepted&&ray[1]>.30f&& !candidates.empty()){
                         float u=(x+.5f)*localW/width-.5f,v=(y+.5f)*localH/height-.5f;
-                        if(upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,a))++lowerRows[oy];
-                        if(b.index>=0)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,b);
-                        for(auto& p:candidates)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,p);
+                        if(!a.regional&&upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,a))++lowerRows[oy];
+                        if(b.index>=0&&!b.regional)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,b);
+                        for(auto& p:candidates)if(!p.regional)upper::refine(result.sharedLower,frames,result.local,result.overhead,ray,u,v,p);
                     }
-                    const Vec3f gain=result.gains[a.index];
+                    const Vec3f gain=localGain(localPhoto,frames,result.gains,a);
                     const Vec3f raw=sourceColor(a),unprotected=raw.mul(gain);
                     Vec3f c=finalHighlight(raw,unprotected,!horizontalCrop);
                     auto& h=highlightRows[oy];
@@ -1027,7 +1196,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     if(sourceClipped)++h.sourceClipped;
                     if(!sourceClipped&&peak(unprotected)>=254.5f)++h.predictedClipped;
                     if(peak(c)<peak(unprotected)-.05f)++h.protectedPixels;
-                    ++selected[a.index];mask[ox]=255;
+                    ++selected[a.index];mask[ox]=255;if(a.regional)++regionalRows[oy];
                     result.ownership.ptr<ushort>(oy)[ox]=ushort(a.index+1);
                     if(a.index==nadirIndex&&!result.nadirRepair.empty()&&y>=3*height/4&&
                        nadir_cleanup::contains(result.nadir.mask,frames[a.index],a))
@@ -1041,7 +1210,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     const bool blocked=contaminated(a);
                     if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[oy];
                     if(!subjectOwned&&!blocked&&b.index>=0&&!contaminated(b)&&std::abs(a.score-b.score)<band){
-                        Vec3f other=finalColor(sourceColor(b),result.gains[b.index],!horizontalCrop);
+                        Vec3f other=finalColor(sourceColor(b),localGain(localPhoto,frames,result.gains,b),!horizontalCrop);
                         const float disagreement=std::max(std::abs(c[0]-other[0]),std::max(std::abs(c[1]-other[1]),std::abs(c[2]-other[2])));
                         const float alpha=.5f*clamp01(1.f-std::abs(a.score-b.score)/band)*clamp01(1.f-disagreement/32.f);
                         if(alpha>.01f){c=c*(1.f-alpha)+other*alpha;++selected[b.index];}
@@ -1062,7 +1231,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                             if(contaminated(p)){++excludedRows[oy];continue;}
                             float w=smooth(1.f-(a.score-p.score)/.19f);
                             if(w<.002f&&!skyCheck)continue;
-                            Vec3f other=finalColor(sampleLow(frames[p.index],low[p.index],p),result.gains[p.index],!horizontalCrop);
+                            Vec3f other=finalColor(sampleLow(frames[p.index],low[p.index],p),localGain(localPhoto,frames,result.gains,p),!horizontalCrop);
                             const bool realSky=skyCheck&&!frames[p.index].naturalProtected&&clearBlue(other);
                             if(skyCheck&&!realSky)continue; // don't feather a roof/tree into blue sky
                             if(realSky){w=smooth(1.f-(a.score-p.score)/.30f);skyFeather=true;}
@@ -1093,7 +1262,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         result.supported[i]+=supportRows[oy][i];result.selected[i]+=selectedRows[oy][i];result.fallback[i]+=fallbackRows[oy][i];
     }
     for(int oy=0;oy<outH;++oy){
-        result.subjects.fallback+=subjectFallbackRows[oy];result.overhead.rendered+=ceilingRows[oy];
+        result.regionalSelected+=regionalRows[oy];result.subjects.fallback+=subjectFallbackRows[oy];result.overhead.rendered+=ceilingRows[oy];
         result.overhead.fallback+=ceilingFallbackRows[oy];result.subjectBlendExcluded+=excludedRows[oy];
     }
     HighlightStats top,bottom;

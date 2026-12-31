@@ -2,10 +2,26 @@
 #include <iostream>
 #include "../../main/cpp/sphere_scene_constraints.hpp"
 #include "../../main/cpp/sphere_registration_views.hpp"
+#include "../../main/cpp/sphere_regional_fit.hpp"
 using namespace cv;
 using namespace sphere_scene;
 int main(){
     std::cout<<std::unitbuf;
+    // Two different depths disagree with one global transform. A local
+    // solution must improve independent held-out tracks and not extrapolate.
+    std::vector<sphere_region::Observation> regional;
+    for(int y=0;y<5;++y)for(int x=0;x<5;++x){
+        Point2f q(.18f+.032f*x,.22f+.034f*y);
+        regional.push_back({q,Point2f(1.12f*q.x+.048f,1.12f*q.y-.045f),q});
+    }
+    auto patch=sphere_region::fit(regional);
+    assert(patch.valid()&&patch.good>=5&&patch.after<.003f);
+    Point2f correctedPoint;assert(patch.map(Point2f(.24f,.28f),correctedPoint));
+    assert(norm(correctedPoint-Point2f(1.12f*.24f+.048f,1.12f*.28f-.045f))<.004f);
+    assert(!patch.map(Point2f(.75f,.75f),correctedPoint));
+    // Random/contradictory control points must not promote a region.
+    auto bad=regional;for(size_t j=0;j<bad.size();++j)bad[j].actual+=Point2f(.10f*sin(j*3.7),.12f*cos(j*6.2));
+    assert(!sphere_region::fit(bad).valid());
     // A red-lit room can have almost no recoverable red or blue detail.
     // Matching still has a real shared green-channel structure.
     std::vector<Mat> ca{Mat(160,200,CV_8U,Scalar(2)),Mat(160,200,CV_8U,Scalar(45)),Mat(160,200,CV_8U,Scalar(255))};

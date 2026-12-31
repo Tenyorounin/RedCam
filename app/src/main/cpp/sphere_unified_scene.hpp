@@ -10,6 +10,7 @@ struct UnifiedStats {
     int cameraCandidates=0,cameraAccepted=0,meshCandidates=0,meshAccepted=0;
     int frontierPromoted=0,frontierNormalized=0,frontierLocalPairs=0,frontierRegional=0,frontierRegionalChecks=0;
     std::vector<int> frontierOrder,frontierChecks;
+    std::vector<std::string> frontierPairReports,frontierAttachReports;
     int horizonObservations=0; bool globalLevel=false,ringTested=false,ringRejected=false;
     double before=0,after=0;
 };
@@ -317,6 +318,10 @@ inline std::string unifiedDiagnostics(const UnifiedStats& s){
       <<",\"frontierRegionalChecks\":"<<s.frontierRegionalChecks<<",\"frontierOrder\":[";
     for(size_t i=0;i<s.frontierOrder.size();++i){if(i)f<<",";f<<s.frontierOrder[i];}
     f<<"],\"frontierChecksByFrame\":[";for(size_t i=0;i<s.frontierChecks.size();++i){if(i)f<<",";f<<s.frontierChecks[i];}
+    f<<"],\"frontierPairReports\":[";
+    for(size_t i=0;i<s.frontierPairReports.size();++i){if(i)f<<",";f<<s.frontierPairReports[i];}
+    f<<"],\"frontierAttachmentReports\":[";
+    for(size_t i=0;i<s.frontierAttachReports.size();++i){if(i)f<<",";f<<s.frontierAttachReports[i];}
     f<<"]}";return f.str();
 }
 }
