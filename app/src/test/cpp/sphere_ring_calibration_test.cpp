@@ -47,5 +47,28 @@ int main(){
     auto good=solve(actual,actual,pairs);assert(!good.accepted&&good.badLinks==0);
     // A good OpenCV solve may have a substantially different focal from EXIF.
     auto calibrated=solve(prior,actual,pairs);assert(!calibrated.accepted&&calibrated.badLinks==0);
+    // Nine real joins may all be strong while an otherwise good sphere
+    // still has a large tilt step at the only unmatched water boundary.
+    auto drift=actual;std::vector<Horizon> horizons;
+    const double mid=90.*deg;
+    Vec3d axis(cos(mid),0,-sin(mid));
+    for(int k=0;k<10;++k){
+        int i=(3+k)%10;drift[i].R=expRotation(axis*((4.-k*8./9.)*deg))*actual[i].R;
+    }
+    for(int i:{1,2,3}){
+        double center=yaw(actual[i].R);
+        auto sample=[&](double a){a*=deg;return pixel(actual[i],Vec3d(sin(a),0,cos(a)));};
+        horizons.push_back({i,sample(center-15.),sample(center+15.)});
+    }
+    auto closed=closeHorizon(drift,prior,pairs,horizons);
+    std::cout<<"Water loop closure accepted "<<closed.accepted<<", horizon step "<<closed.stepBefore<<" -> "<<closed.stepAfter
+             <<", real-track error "<<closed.meanBefore<<" -> "<<closed.meanAfter<<"\n";
+    assert(closed.accepted&&closed.missingA==2&&closed.missingB==3);
+    assert(closed.stepBefore>5.&&closed.stepAfter<1.25&&closed.meanAfter<.55);
+    assert(!closeHorizon(drift,prior,pairs,{}).accepted); // architecture, no water
+    assert(!closeHorizon(actual,prior,pairs,horizons).accepted); // already aligned
+    auto incomplete=horizons;incomplete.pop_back();
+    assert(!closeHorizon(drift,prior,pairs,incomplete).accepted); // no evidence at missing end
     pairs.pop_back();assert(!solve(prior,baseline,pairs).accepted);
+    assert(!closeHorizon(drift,prior,pairs,horizons).accepted);
 }

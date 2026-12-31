@@ -120,7 +120,8 @@ inline Point2f inverseOffset(const Mat& grid,Point2f actual){
     return p;
 }
 struct MeshFit {Mat field;float before=0,after=0;int support=0,holdout=0;};
-inline MeshFit fitMesh(const std::vector<Constraint>& points,float bound=.09f){
+inline MeshFit fitMesh(const std::vector<Constraint>& points,float bound=.09f,
+                      std::pair<Point2f,Point2f> horizon={}){
     MeshFit out;
     std::vector<Constraint> train,test;
     bool cells[6][6]={};int used=0;
@@ -155,6 +156,16 @@ inline MeshFit fitMesh(const std::vector<Constraint>& points,float bound=.09f){
         // Nonzero at near-edge controls, with smooth taper outside measured
         // coverage. The final projector independently checks valid pixels.
         v*=std::clamp(total/1.6f,0.f,1.f)*std::clamp((edge+.025f)/.085f,0.f,1.f);
+        // Keep the measured sky/water boundary fixed. Every grid
+        // corner of a cell crossing it is zero; taper out gradually.
+        const auto line=horizon.second-horizon.first;
+        const double length=norm(line);
+        if(length>.3){
+            auto d=p-horizon.first;
+            double distance=std::abs(d.x*line.y-d.y*line.x)/length;
+            double cell=std::sqrt(2.)/(meshSize-1);
+            v*=float(std::clamp((distance-cell)/cell,0.,1.));
+        }
         grid.at<Vec2f>(y,x)=Vec2f(v.x,v.y);
     }
     // Bound the displacement Jacobian (in normalized image coordinates).

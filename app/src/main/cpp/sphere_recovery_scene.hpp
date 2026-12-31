@@ -4,7 +4,24 @@
 #pragma once
 #include "sphere_ring_calibration.hpp"
 namespace sphere_partial {
-struct SceneStats{sphere_ring::Solve ring;int ringUpper=0,ringCoverageNewHoles=0;bool ringCoverageRejected=false;int profiles=0,skyTests=0,skyLinks=0,skyFrames=0,waterFinalFrames=0,localLinks=0,meshFrames=0,meshTracks=0,meshHeld=0,localAttempts=0;double meshBefore=0,meshAfter=0;};
+struct SceneStats{sphere_ring::Solve ring;sphere_ring::Closure closure;int ringUpper=0,ringCoverageNewHoles=0;bool ringCoverageRejected=false;int profiles=0,skyTests=0,skyLinks=0,skyFrames=0,waterFinalFrames=0,localLinks=0,meshFrames=0,meshTracks=0,meshHeld=0,localAttempts=0;double meshBefore=0,meshAfter=0;};
+inline bool ringActive(const SceneStats& s){return s.ring.accepted||s.closure.accepted;}
+inline std::string closureDiagnostics(const SceneStats& s){
+    const auto& c=s.closure;
+    std::ostringstream f;f<<"{\"accepted\":"<<(c.accepted?"true":"false")
+        <<",\"observations\":"<<c.observations<<",\"links\":"<<c.links
+        <<",\"missingTargetA\":"<<(c.missingA<0?-1:c.missingA+9)
+        <<",\"missingTargetB\":"<<(c.missingB<0?-1:c.missingB+9)
+        <<",\"horizonStepBeforeDeg\":"<<c.stepBefore<<",\"horizonStepAfterDeg\":"<<(c.accepted?c.stepAfter:c.stepBefore)
+        <<",\"meanLevelBeforeDeg\":"<<c.levelBefore<<",\"meanLevelAfterDeg\":"<<(c.accepted?c.levelAfter:c.levelBefore)
+        <<",\"meanTrackBeforeDeg\":"<<c.meanBefore<<",\"meanTrackAfterDeg\":"<<(c.accepted?c.meanAfter:c.meanBefore)
+        <<",\"worstTrackAfterDeg\":"<<c.worstAfter<<"}";return f.str();
+}
+inline std::pair<Point2f,Point2f> protectedHorizon(const SceneStats& stats,int frame){
+    if(stats.closure.accepted)for(auto h:stats.closure.horizons)
+        if(h.frame+9==frame)return {h.a,h.b};
+    return {};
+}
 struct SourcePair {int a=-1,b=-1;std::vector<std::pair<Point2f,Point2f>> points;};
 inline void saveLocalMatches(const std::string& path,
         const std::vector<cv::detail::ImageFeatures>& fs,const std::vector<cv::detail::MatchesInfo>& ms){
@@ -70,15 +87,37 @@ inline void refineRing(const std::vector<std::string>& paths,const std::vector<M
     }
     std::vector<sphere_ring::Pair> ringPairs;
     for(auto& p:pairs)if(p.a>=first&&p.b<=last)ringPairs.push_back({p.a-first,p.b-first,p.points});
-    stats.ring=sphere_ring::solve(prior,baseline,std::move(ringPairs));
-    if(!stats.ring.accepted)return;
+    stats.ring=sphere_ring::solve(prior,baseline,ringPairs);
     auto trial=cameras;double scale=stats.ring.scale;
-    for(int i=first;i<=last;++i){
+    if(stats.ring.accepted)for(int i=first;i<=last;++i){
         trial[i].R=stats.ring.poses[i-first];trial[i].focal=measured[i].focal*scale;trial[i].cx=measured[i].cx;trial[i].cy=measured[i].cy;trial[i].priority=2;
         if(!valid(trial[i])){stats.ring.accepted=false;return;}
     }
     stats.ringCoverageNewHoles=newCoverageHoles(thumbs,cameras,trial);
     if(stats.ringCoverageNewHoles>12){stats.ringCoverageRejected=true;stats.ring.accepted=false;return;}
+    // Detect once against the recorded attitude; a misleveled fitted
+    // camera must not prevent its strongest independent horizon evidence
+    // from participating. Reproject the same pixels at the fitted focal.
+    std::vector<sphere_ring::View> calibrated;std::vector<sphere_ring::Horizon> water;
+    for(int i=first;i<=last;++i){
+        calibrated.push_back(ringView(trial[i],thumbs[i]));
+        Vec3d d;std::pair<Point2f,Point2f> line;
+        if(waterHorizon(thumbs[i],measured[i],d,&line))water.push_back({i-first,line.first,line.second});
+    }
+    stats.closure=sphere_ring::closeHorizon(calibrated,prior,ringPairs,water);
+    if(stats.closure.accepted){
+        auto closed=trial;for(int i=first;i<=last;++i)closed[i].R=stats.closure.poses[i-first];
+        int holes=newCoverageHoles(thumbs,cameras,closed);
+        if(holes<=12&&newCoverageHoles(thumbs,trial,closed)<=12){
+            trial.swap(closed);stats.ringCoverageNewHoles=holes;stats.waterFinalFrames+=stats.closure.observations;
+        }else stats.closure.accepted=false;
+    }
+    if(!ringActive(stats))return;
+    if(!stats.ring.accepted){
+        // A successful native solve can still have a missing ocean join:
+        // keep its intrinsics and existing non-ring cameras unchanged.
+        cameras.swap(trial);return;
+    }
     const auto ringOnly=trial;
     // Upper-ring distant features may independently confirm the same scale.
     // Ground planes and texture-only skies are kept at their existing
@@ -131,7 +170,7 @@ inline void refineRing(const std::vector<std::string>& paths,const std::vector<M
     // Use two or more actual sea horizons and accept only a better level.
     int levelFrames=0;std::vector<std::pair<int,Vec3d>> horizons;
     for(int i=first;i<=last;++i){Vec3d d;if(waterHorizon(thumbs[i],trial[i],d)&&norm(d)<4.*CV_PI/180.)horizons.emplace_back(i,d);}
-    if(horizons.size()>=2){
+    if(!stats.closure.accepted&&horizons.size()>=2){
         Vec3d avg(0,0,0);for(auto h:horizons)avg+=h.second;avg*=1./horizons.size();
         int agree=0;for(auto h:horizons)agree+=norm(h.second-avg)<1.6*CV_PI/180.;
         if(agree>=2&&agree*2>=int(horizons.size())&&norm(avg)>.08*CV_PI/180.){
@@ -330,7 +369,7 @@ inline std::vector<Mat> localMeshes(const std::vector<Mat>& thumbs,const std::ve
             }
         }
         const float bound=cameras[pick].R(1,2)>.3?.14f:.09f;
-        auto fit=fitMesh(constraints,bound);
+        auto fit=fitMesh(constraints,bound,protectedHorizon(stats,pick));
         if(!fit.field.empty()){
             meshes[pick]=fit.field;established[pick]=1;++stats.meshFrames;stats.localLinks+=links;stats.meshTracks+=fit.support;stats.meshHeld+=fit.holdout;
             stats.meshBefore+=fit.before;stats.meshAfter+=fit.after;

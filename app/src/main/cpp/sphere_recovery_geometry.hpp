@@ -79,7 +79,8 @@ inline bool fitRecoveryEdge(int i,int j,const Camera& a,const Camera& b,
 // waves and a featureless sky provide no reliable keypoint correspondences.
 // Require a long, nearly horizontal blue-over-darker-blue boundary, close
 // to the recorded horizon. Indoor edges and ground lines are not accepted.
-inline bool waterHorizon(const Mat& img,const Camera& camera,Vec3d& correction) {
+inline bool waterHorizon(const Mat& img,const Camera& camera,Vec3d& correction,
+                         std::pair<Point2f,Point2f>* observation=nullptr) {
     if(img.empty()||camera.R(1,2)>.30||camera.R(1,2)<-.30)return false;
     Mat small,gray,edge;
     double scale=std::min(1.,640./std::max(img.cols,img.rows));
@@ -111,6 +112,8 @@ inline bool waterHorizon(const Mat& img,const Camera& camera,Vec3d& correction) 
         if(checks<8||hits<8)continue;
         double score=dx*hits*(1.+std::min(40.,contrast/hits)/40.);
         if(score<=best)continue;best=score;
+        if(observation)*observation={Point2f(float(l[0])/(small.cols-1),float(l[1])/(small.rows-1)),
+                                     Point2f(float(l[2])/(small.cols-1),float(l[3])/(small.rows-1))};
         Vec3d axis=normal.cross(vertical);
         correction=norm(axis)>1e-8?axis*(tilt/norm(axis)):Vec3d(0,0,0);
     }

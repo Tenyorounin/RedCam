@@ -195,4 +195,149 @@ inline Solve solve(const std::vector<View>& prior,const std::vector<View>& basel
     }
     return best;
 }
+// Source-pixel horizon observations are independent of the fitted camera
+// attitude. Reproject them with the actual calibrated focal length.
+struct Horizon {int frame=-1;Point2f a,b;};
+struct Closure {
+    bool accepted=false;int observations=0,missingA=-1,missingB=-1,links=0;
+    double stepBefore=0,stepAfter=0,levelBefore=0,levelAfter=0,meanBefore=0,meanAfter=0,worstAfter=0;
+    std::vector<Matx33d> poses;
+    std::vector<Horizon> horizons;
+};
+inline Vec3d horizonNormal(const View& v,const Horizon& h){
+    auto n=ray(v,h.a,1.).cross(ray(v,h.b,1.));
+    if(n[1]<0)n=-n;
+    return n/std::max(1e-12,norm(n));
+}
+inline double horizonStep(const std::vector<Matx33d>& r,const std::vector<Vec3d>& normals,int a,int b,double meridian){
+    const Vec3d d(sin(meridian),0,cos(meridian));
+    const auto u=r[a]*normals[a],v=r[b]*normals[b];
+    return std::abs(std::atan2(u.dot(d),u[1])-std::atan2(v.dot(d),v[1]))/deg;
+}
+inline Matx33d crossJacobian(const Vec3d& v){
+    // d x v, with derivative taken with respect to d.
+    return Matx33d(0,v[2],-v[1],-v[2],0,v[0],v[1],-v[0],0);
+}
+inline Matx33d expRotation(const Vec3d& v){
+    Matx33d R;Rodrigues(v,R);return R;
+}
+// Fill the missing physical horizon constraint on a nearly closed ring.
+// A featureless ocean gives gravity, not a longitude match. Only real point
+// tracks constrain relative heading. Optimize the existing ring as one
+// graph, with per-link held-out validation and a conservative pose bound.
+inline Closure closeHorizon(const std::vector<View>& views,const std::vector<View>& prior,
+                            const std::vector<Pair>& pairs,const std::vector<Horizon>& horizons){
+    Closure out;const int n=int(views.size());out.observations=int(horizons.size());
+    if(n!=10||prior.size()!=views.size()||horizons.size()<2)return out;
+    std::vector<Matx33d> base;for(const auto& v:views){if(!finiteView(v))return out;base.push_back(v.R);}
+    std::vector<Vec3d> normals(n,Vec3d(0,0,0));std::vector<uchar> seen(n,0);
+    for(auto h:horizons)if(h.frame>=0&&h.frame<n){
+        auto q=horizonNormal(views[h.frame],h);
+        if(norm(q)>.99){normals[h.frame]=q;seen[h.frame]=1;}
+    }
+    struct Edge {int a,b;std::vector<std::pair<Vec3d,Vec3d>> train,test;double med=0,tail=0;};
+    std::vector<Edge> edges;bool graph[10][10]={};
+    auto errors=[](const Edge& e,const std::vector<Matx33d>& r){
+        std::vector<double> errs;for(auto t:e.test)errs.push_back(angle(r[e.a]*t.first,r[e.b]*t.second));
+        return std::make_pair(quantile(errs,.5),quantile(errs,.8));
+    };
+    for(auto p:pairs){
+        if(p.a<0||p.b>=n||p.a>=p.b||!(p.b==p.a+1||(p.a==0&&p.b==n-1))||graph[p.a][p.b])continue;
+        p=deduplicate(std::move(p));Relative e;
+        // Same real-track quality test as the shared-focal solution.
+        if(!fitRelative(views[p.a],views[p.b],p,1.,1.,e))continue;
+        Edge edge{p.a,p.b,{},{}};
+        for(size_t k=0;k<p.points.size();++k){
+            auto t=p.points[k];auto a=ray(views[p.a],t.first,1.),b=ray(views[p.b],t.second,1.);
+            if(k%4==1)edge.test.emplace_back(a,b);else edge.train.emplace_back(a,b);
+        }
+        auto e0=errors(edge,base);edge.med=e0.first;edge.tail=e0.second;
+        if(edge.med>1.6||edge.tail>2.5)continue;
+        graph[p.a][p.b]=graph[p.b][p.a]=true;edges.push_back(std::move(edge));
+    }
+    out.links=int(edges.size());if(edges.size()!=9)return out;
+    int a=-1,b=-1;
+    for(int i=0;i<n;++i)if(!graph[i][(i+1)%n]){if(a>=0)return out;a=i;b=(i+1)%n;}
+    if(a<0||!seen[a]||!seen[b])return out;
+    out.missingA=a;out.missingB=b;
+    const double meridian=(yaw(base[a])+.5*wrap(yaw(base[b])-yaw(base[a])))*deg;
+    auto level=[&](const std::vector<Matx33d>& r){
+        double e=0;int count=0;
+        for(int i=0;i<n;++i)if(seen[i]){e+=angle(r[i]*normals[i],Vec3d(0,1,0));++count;}
+        return e/std::max(1,count);
+    };
+    out.stepBefore=out.stepAfter=horizonStep(base,normals,a,b,meridian);
+    out.levelBefore=out.levelAfter=level(base);
+    if(out.stepBefore<1.0)return out;
+    for(auto& e:edges)out.meanBefore+=e.med;out.meanBefore/=edges.size();out.meanAfter=out.meanBefore;
+    double score=1e9;
+    for(double hw:{.125,.25,.5,1.,2.,4.,8.,16.}){
+        auto r=base;
+        // Joint robust Gauss-Newton over camera rotation increments in the
+        // world frame. Normal equations are only 30x30.
+        for(int it=0;it<20;++it){
+            Mat A=Mat::eye(3*n,3*n,CV_64F)*.012,B=Mat::zeros(3*n,1,CV_64F);
+            auto add=[&](int i,int j,const Matx33d& J,const Matx33d& K,const Vec3d& residual,double w){
+                auto ji=J.t();auto jj=ji*J;auto g=ji*residual;
+                for(int x=0;x<3;++x){
+                    B.at<double>(3*i+x)-=w*g[x];
+                    for(int y=0;y<3;++y)A.at<double>(3*i+x,3*i+y)+=w*jj(x,y);
+                }
+                if(j<0)return;
+                auto kt=K.t(),kk=kt*K,jk=ji*K;auto v=kt*residual;
+                for(int x=0;x<3;++x){
+                    B.at<double>(3*j+x)-=w*v[x];
+                    for(int y=0;y<3;++y){
+                        A.at<double>(3*j+x,3*j+y)+=w*kk(x,y);
+                        A.at<double>(3*i+x,3*j+y)+=w*jk(x,y);
+                        A.at<double>(3*j+y,3*i+x)+=w*jk(x,y);
+                    }
+                }
+            };
+            for(auto& e:edges)for(auto t:e.train){
+                auto u=r[e.a]*t.first,v=r[e.b]*t.second,d=u-v;
+                double w=std::min(1.,.014/std::max(1e-8,norm(d)))/e.train.size();
+                add(e.a,e.b,crossJacobian(u),-crossJacobian(v),d,w);
+            }
+            for(int i=0;i<n;++i){
+                Mat rv;Rodrigues(Mat(r[i]*base[i].t()),rv);
+                for(int k=0;k<3;++k)B.at<double>(3*i+k)-=.012*rv.at<double>(k);
+                if(seen[i]){
+                    auto u=r[i]*normals[i];
+                    add(i,-1,crossJacobian(u),Matx33d::zeros(),u-Vec3d(0,1,0),hw);
+                }
+            }
+            Mat delta;if(!cv::solve(A,B,delta,DECOMP_CHOLESKY))break;
+            double maxChange=0;
+            for(int i=0;i<n;++i){
+                Vec3d d(delta.at<double>(3*i),delta.at<double>(3*i+1),delta.at<double>(3*i+2));
+                double s=norm(d);if(s>.08)d*=.08/s;
+                r[i]=expRotation(d)*r[i];maxChange=std::max(maxChange,norm(d));
+            }
+            if(maxChange<1e-5)break;
+        }
+        bool safe=true;double mean=0,worst=0;
+        for(auto& e:edges){
+            auto err=errors(e,r);mean+=err.first;worst=std::max(worst,err.first);
+            if(err.first>std::max(.8,e.med+.4)||err.second>std::max(1.,e.tail+.55))safe=false;
+        }
+        mean/=edges.size();
+        double step=horizonStep(r,normals,a,b,meridian),lev=level(r);
+        double direction=wrap(yaw(prior[1].R)-yaw(prior[0].R))>=0?1.:-1.;
+        for(int i=0;i<n;++i){
+            double gap=direction*wrap(yaw(r[(i+1)%n])-yaw(r[i]));
+            if(gap<18||gap>55||rotationDistance(r[i],base[i])>10.||
+               rotationDistance(r[i],prior[i].R)>16.)safe=false;
+            // No individual observed horizon may deteriorate substantially.
+            if(seen[i]&&angle(r[i]*normals[i],Vec3d(0,1,0))>angle(base[i]*normals[i],Vec3d(0,1,0))+.2)safe=false;
+        }
+        if(!safe||mean>std::max(.55,out.meanBefore+.12)||worst>1.5||
+           step>std::min(1.25,out.stepBefore*.45)||lev>out.levelBefore*.6)continue;
+        double value=step+lev*.4+mean*.45;
+        if(value>=score)continue;score=value;
+        out.accepted=true;out.stepAfter=step;out.levelAfter=lev;out.meanAfter=mean;out.worstAfter=worst;
+        out.poses=std::move(r);out.horizons=horizons;
+    }
+    return out;
+}
 }

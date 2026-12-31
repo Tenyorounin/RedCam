@@ -47,7 +47,7 @@ inline bool changedCamera(const Camera& a,const Camera& b){
 inline bool acceptCameraCandidate(const std::vector<Mat>& thumbs,const std::vector<Camera>& before,
         const std::vector<Camera>& after,const std::vector<SourcePair>& verified,
         const std::vector<SourcePair>& natural,const std::vector<uchar>& protectedFrames,
-        UnifiedStats& stats){
+        UnifiedStats& stats,bool horizonClosure=false){
     double old=0,now=0;int links=0,improved=0;
     for(size_t i=0;i<before.size();++i)if(changedCamera(before[i],after[i])){
         if(protectedFrames[i]||!valid(after[i]))return false;
@@ -64,7 +64,8 @@ inline bool acceptCameraCandidate(const std::vector<Mat>& thumbs,const std::vect
         }
         return true;
     };
-    if(!inspect(verified,true)||!inspect(natural,false)||links<2||improved<2||now>old*.86)return false;
+    if(!inspect(verified,true)||!inspect(natural,false)||links<2)return false;
+    if(horizonClosure?now>old+links*.06:(improved<2||now>old*.86))return false;
     if(newCoverageHoles(thumbs,before,after)>4)return false;
     stats.before+=old/links;stats.after+=now/links;return true;
 }
@@ -126,7 +127,7 @@ inline std::vector<SourcePair> mergeSourcePairs(const std::vector<SourcePair>& o
 }
 inline void evaluateSolvedScene(const std::vector<std::string>& paths,const std::vector<Mat>& thumbs,
         const std::vector<float>& calibration,const std::vector<SourcePair>& verified,const std::vector<SourcePair>& natural,
-        const std::vector<uchar>& protectedFrames,std::vector<Camera>& cameras,UnifiedStats& stats,const StageReporter& report){
+        std::vector<uchar>& protectedFrames,std::vector<Camera>& cameras,UnifiedStats& stats,const StageReporter& report){
     const int n=int(cameras.size());
     // Match the measured yaw gauge to the already upright solved chart.
     // Never move the native camera solution simply because the phone differs.
@@ -145,18 +146,18 @@ inline void evaluateSolvedScene(const std::vector<std::string>& paths,const std:
         for(auto& c:measured)if(c.priority)c.R=gauge*c.R;
         auto candidate=cameras;auto pairs=mergeSourcePairs(verified,natural);
         refineRing(paths,thumbs,measured,candidate,pairs,stats.scene,true);
-        if(stats.scene.ring.accepted){
+        if(ringActive(stats.scene)){
             ++stats.cameraCandidates;
-            if(acceptCameraCandidate(thumbs,cameras,candidate,verified,natural,protectedFrames,stats)){
+            if(acceptCameraCandidate(thumbs,cameras,candidate,verified,natural,protectedFrames,stats,stats.scene.closure.accepted)){
                 cameras.swap(candidate);++stats.cameraAccepted;
-            }else{stats.ringRejected=true;stats.scene.ring.accepted=false;}
+            }else{stats.ringRejected=true;stats.scene.ring.accepted=false;stats.scene.closure.accepted=false;}
         }
     }
     // Distinctive gradient/texture tracks also propose a bounded camera
     // correction when several known neighbors agree. Not limited to trees,
     // sky or the equator. An accepted coherent middle ring is never reopened.
     for(int i=0;i<n;++i){
-        if(protectedFrames[i]||(stats.scene.ring.accepted&&i>=9&&i<=18))continue;
+        if(protectedFrames[i]||(ringActive(stats.scene)&&i>=9&&i<=18))continue;
         std::vector<std::pair<Matx33d,double>> proposals;
         for(auto p:natural){
             int j=p.a==i?p.b:p.b==i?p.a:-1;if(j<0)continue;
@@ -199,7 +200,7 @@ inline void evaluateSolvedScene(const std::vector<std::string>& paths,const std:
             if(sphere_scene::matchSkyline(profiles[j],profiles[i],m)&&skylineRotation(profiles[j],profiles[i],m,d))
                 proposals.push_back(d);
         }
-        if(proposals.empty()||protectedFrames[i]||(stats.scene.ring.accepted&&i>=9&&i<=18))continue;
+        if(proposals.empty()||protectedFrames[i]||(ringActive(stats.scene)&&i>=9&&i<=18))continue;
         Vec3d best(0,0,0);int agree=0;
         for(auto p:proposals){Vec3d sum(0,0,0);int count=0;for(auto q:proposals)if(norm(p-q)<1.5*sphere_ring::deg){sum+=q;++count;}
             if(count>agree){agree=count;best=sum*(1./count);}}
@@ -216,7 +217,7 @@ inline void evaluateSolvedScene(const std::vector<std::string>& paths,const std:
     std::vector<std::pair<int,Vec3d>> horizons;
     for(int i=0;i<n;++i){Vec3d d;if(waterHorizon(thumbs[i],cameras[i],d)&&norm(d)<3.*sphere_ring::deg)horizons.emplace_back(i,d);}
     stats.horizonObservations=int(horizons.size());
-    if(horizons.size()>=2){
+    if(!stats.scene.closure.accepted&&horizons.size()>=2){
         Vec3d average(0,0,0);for(auto h:horizons)average+=h.second;average*=1./horizons.size();
         int agree=0;for(auto h:horizons)agree+=norm(h.second-average)<.8*sphere_ring::deg;
         if(agree>=2&&agree*2>=int(horizons.size())&&norm(average)>.12*sphere_ring::deg){
@@ -234,6 +235,9 @@ inline void evaluateSolvedScene(const std::vector<std::string>& paths,const std:
             }
         }
     }
+    // Avoid moving the horizon again in later native dense registration.
+    // The previously established architectural protections remain intact.
+    if(stats.scene.closure.accepted)for(auto h:stats.scene.closure.horizons)protectedFrames[h.frame+9]=1;
 }
 inline void publishSolved(const std::vector<Camera>& candidate,const std::vector<int>& included,
         const std::vector<Mat>& images,std::vector<detail::CameraParams>& cameras){
@@ -269,7 +273,7 @@ inline void evaluateSolvedMeshes(const std::vector<Mat>& thumbs,const std::vecto
             links+=constraints.size()>=start+12;
         }
         if(links<2)continue;
-        ++stats.meshCandidates;auto fit=sphere_scene::fitMesh(constraints,.055f);
+        ++stats.meshCandidates;auto fit=sphere_scene::fitMesh(constraints,.055f,protectedHorizon(stats.scene,i));
         if(fit.field.empty()||fit.before<.008f||fit.after>fit.before*.70f||fit.holdout<8||
            f.ground||f.jointGround||f.naturalProtected||f.target==0||f.target==27)continue;
         // Separate validation on every original incident link, including
@@ -304,6 +308,6 @@ inline std::string unifiedDiagnostics(const UnifiedStats& s){
       <<",\"cameraCandidates\":"<<s.cameraCandidates<<",\"cameraAccepted\":"<<s.cameraAccepted
       <<",\"cameraErrorBefore\":"<<s.before<<",\"cameraErrorAfter\":"<<s.after
       <<",\"meshCandidates\":"<<s.meshCandidates<<",\"meshAccepted\":"<<s.meshAccepted
-      <<",\"meshHeldOut\":"<<s.scene.meshHeld<<"}";return f.str();
+      <<",\"meshHeldOut\":"<<s.scene.meshHeld<<",\"ringClosure\":"<<closureDiagnostics(s.scene)<<"}";return f.str();
 }
 }

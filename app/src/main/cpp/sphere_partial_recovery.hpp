@@ -169,7 +169,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         if(matchedCount==0&&refined>0){
             report("Photo Sphere recovery: checking shared focal scale and middle-ring alignment");
             refineRing(paths,thumbs,measured,refinedCameras,pairs,scene);
-            if(scene.ring.accepted)report("Photo Sphere recovery: coherent middle ring verified");
+            if(ringActive(scene))report("Photo Sphere recovery: coherent middle ring verified");
         }
         else if(matchedCount>0){
             // A solved component is not an exemption from evaluating ring
@@ -177,7 +177,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
             report("Photo Sphere recovery: checking shared ring against verified component");
             auto candidate=refinedCameras;
             refineRing(paths,thumbs,measured,candidate,pairs,scene,true);
-            if(scene.ring.accepted){
+            if(ringActive(scene)){
                 bool safe=true;
                 for(const auto& p:pairs)if(p.points.size()>=16&&matched[p.a].priority==2&&matched[p.b].priority==2){
                     auto a=ringView(refinedCameras[p.a],thumbs[p.a]),b=ringView(refinedCameras[p.b],thumbs[p.b]);
@@ -190,7 +190,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
                     if(sphere_ring::quantile(after,.5)>sphere_ring::quantile(before,.5)+.12||
                        sphere_ring::quantile(after,.8)>sphere_ring::quantile(before,.8)+.22){safe=false;break;}
                 }
-                if(safe)refinedCameras.swap(candidate);else scene.ring.accepted=false;
+                if(safe)refinedCameras.swap(candidate);else{scene.ring.accepted=false;scene.closure.accepted=false;}
             }
         }
         report("Photo Sphere recovery: matching natural skyline contours");
@@ -212,7 +212,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
         // On a coherent ring, independently rotating the middle cameras
         // would reopen the newly closed seams. Apply horizon refinement
         // only to the old path; global gravity was retained in the solve.
-        if(!scene.ring.accepted)refineWater(thumbs,refinedCameras,scene);
+        if(!ringActive(scene))refineWater(thumbs,refinedCameras,scene);
         cameras=std::move(refinedCameras);
         writeRecoveryCameras(root+"/recovery-cameras.txt.final",cameras);
         report("Photo Sphere recovery: aligning local ground and vegetation texture");
@@ -298,6 +298,7 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
     json<<"],\"edgeAfterDeg\":[";
     for(size_t j=0;j<scene.ring.edgeAfter.size();++j){if(j)json<<",";json<<scene.ring.edgeAfter[j];}
     json<<"]}";
+    json<<",\"ringClosure\":"<<closureDiagnostics(scene);
     std::ifstream geometry(root+"/recovery-cameras.txt.geometry.json");
     if(geometry){std::ostringstream data;data<<geometry.rdbuf();if(!data.str().empty())json<<",\"visualRecovery\":"<<data.str();}
     std::ifstream progressive(root+"/recovery-cameras.txt.progressive.json");
