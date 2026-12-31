@@ -38,7 +38,7 @@ internal object SphereInpainting {
         BitmapFactory.Options().apply{inPreferredConfig=Bitmap.Config.RGB_565})
 
     fun repair(context:Context,baseline:File,coverage:File,sceneRepair:File?,nadirRepair:File?,candidate:File,
-               report:JSONObject,progress:(String)->Unit,recoveryOnly:Boolean=false,jpegQuality:Int=95):Boolean {
+               report:JSONObject,progress:(String)->Unit,recoveryOnly:Boolean=false,jpegQuality:Int=95,boundedHoleMask:File?=null):Boolean {
         val started=android.os.SystemClock.elapsedRealtime()
         val image=BitmapFactory.decodeFile(baseline.absolutePath,BitmapFactory.Options().apply{inMutable=true})
             ?:error("Invalid lossless sphere input")
@@ -103,28 +103,50 @@ internal object SphereInpainting {
             // Deliberately mask only small, explicitly detected fragments.
             // Never reinterpret structural pixels/black areas as scene holes.
             val sceneAllowed=sceneCount>0&&sceneCount.toDouble()/(w*h)<=.007
-            val poleAllowed=!recoveryOnly&&missing>0&&missing.toDouble()/(w*h)<=MAX_MISSING_FRACTION
+            // A best-effort primary render may contain large genuine gaps.
+            // Only the native connected-component safe mask may be filled;
+            // the separate foreground cleanup remains available.
+            val safeGaps=BitSet(w*h)
+            if(boundedHoleMask?.isFile==true){
+                val sm=decodeMask(boundedHoleMask)
+                if(sm!=null)try{
+                    check(sm.width==w&&sm.height==h){"Recovery mask dimensions differ"}
+                    val row=IntArray(w)
+                    for(y in 0 until h){
+                        sm.getPixels(row,0,w,0,y,w,1)
+                        for(x in 0 until w)if((row[x] and 255)>127&&holes[y*w+x])safeGaps[y*w+x]=true
+                    }
+                }finally{sm.recycle()}
+            }
+            val safeAllowed=safeGaps.cardinality()>0&&safeGaps.cardinality().toDouble()/(w*h)<=.0065
+            val poleAllowed=boundedHoleMask==null&&!recoveryOnly&&missing>0&&missing.toDouble()/(w*h)<=MAX_MISSING_FRACTION
             report.put("sceneRepairRequestedPixels",sceneCount).put("sceneRepairAllowed",sceneAllowed)
-            if((!poleAllowed||poleCounts.sum()==0)&&!nadirAllowed&&!sceneAllowed){report.put("status","no_safe_repair_mask");return false}
+            if((!poleAllowed||poleCounts.sum()==0)&&!nadirAllowed&&!sceneAllowed&&!safeAllowed){report.put("status","no_safe_repair_mask");return false}
             val pixels=PixelAccess(image)
             val environment=OrtEnvironment.getEnvironment()
             val model=context.assets.open(MODEL).use{it.readBytes()}
             var filled=0
             var sceneFilled=0
             var nadirFilled=0
+            var safeFilled=0
             val options=OrtSession.SessionOptions().apply{setIntraOpNumThreads(3)}
             try {
                 environment.createSession(model,options).use{session->
                     check(session.inputNames.containsAll(listOf("image","mask"))){"Unexpected MI-GAN inputs"}
                     for(pole in 0..1){
                         val north=pole==0
-                        val foreground=if(north)null else nadir
+                        val foreground=if(north||(boundedHoleMask!=null&&poleCounts[pole]>0))null else nadir
                         if((!poleAllowed||poleCounts[pole]==0)&&foreground==null)continue
                         progress(if(north)"Local AI: repairing upper pole gaps" else "Local AI: repairing ground pole")
                         val repaired=repairPole(environment,session,pixels,holes,foreground,w,h,north,report)
                         report.put(if(north)"northSynthesized" else "southSynthesized",repaired.native)
                         filled+=repaired.native
                         nadirFilled+=repaired.foreground
+                    }
+                    if(safeAllowed){
+                        progress("Local AI: repairing isolated recovery holes")
+                        try{safeFilled=repairScene(environment,session,pixels,holes,safeGaps,w,h,report)}
+                        catch(e:Exception){report.put("boundedHoleRepairError",e.message?:e.javaClass.simpleName)}
                     }
                     if(sceneAllowed){
                         progress(if(recoveryOnly)"Local AI: repairing isolated recovery holes" else "Local AI: repairing masked cropped foreground")
@@ -136,11 +158,11 @@ internal object SphereInpainting {
                     }
                 }
             }finally{options.close()}
-            report.put("synthesizedPixels",filled+sceneFilled+nadirFilled).put("nativeSynthesizedPixels",filled+(if(recoveryOnly)sceneFilled else 0))
+            report.put("synthesizedPixels",filled+sceneFilled+nadirFilled+safeFilled).put("nativeSynthesizedPixels",filled+safeFilled+(if(recoveryOnly)sceneFilled else 0))
                 .put("sceneSynthesizedPixels",sceneFilled).put("nadirSynthesizedPixels",nadirFilled)
-                .put("remainingNativeHoles",missing-filled-(if(recoveryOnly)sceneFilled else 0)).put("remainingNadirForeground",nadirCount-nadirFilled)
+                .put("remainingNativeHoles",missing-filled-safeFilled-(if(recoveryOnly)sceneFilled else 0)).put("remainingNadirForeground",nadirCount-nadirFilled)
                 .put("elapsedMs",android.os.SystemClock.elapsedRealtime()-started)
-            if(filled+sceneFilled+nadirFilled==0){report.put("status","no_safe_repair");return false}
+            if(filled+sceneFilled+nadirFilled+safeFilled==0){report.put("status","no_safe_repair");return false}
             // Encode once. Outside the explicit repair masks, retain the
             // lossless native baseline exactly.
             candidate.outputStream().use{check(image.compress(Bitmap.CompressFormat.JPEG,jpegQuality.coerceIn(90,100),it)){"AI JPEG encode failed"}}
@@ -453,4 +475,5 @@ internal object SphereInpainting {
         return 0xff000000.toInt() or (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
     }
 }
+
 

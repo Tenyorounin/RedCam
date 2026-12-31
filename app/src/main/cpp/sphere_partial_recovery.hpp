@@ -49,25 +49,43 @@ inline std::vector<Camera> load(const std::string& path,int n){
 // Align the complete verified component with the measured chart by a
 // proper rigid rotation, never a per-frame warp. Reject disagreeing poses
 // rather than introducing a second, incompatible world coordinate system.
-inline std::vector<Camera> combine(std::vector<Camera> matched,const std::vector<Camera>& measured){
-    Matx33d covariance=Matx33d::zeros();int common=0;
-    for(size_t i=0;i<matched.size();++i)if(matched[i].priority==2&&measured[i].priority==1){
-        covariance+=measured[i].R*matched[i].R.t();++common;
-    }
+inline std::vector<Camera> combine(std::vector<Camera> matched,const std::vector<Camera>& measured,
+                                   bool* upright=nullptr){
+    if(upright)*upright=false;
+    std::vector<Matx33d> gauges;
+    for(size_t i=0;i<matched.size();++i)if(matched[i].priority==2&&measured[i].priority==1)
+        gauges.push_back(measured[i].R*matched[i].R.t());
     const bool any=std::any_of(matched.begin(),matched.end(),[](const Camera& c){return c.priority==2;});
-    if(!any)return measured;
-    if(!common)return matched;
-    Mat w,u,vt;SVD::compute(Mat(covariance),w,u,vt,SVD::FULL_UV);
-    Mat q=u*vt;
-    if(determinant(q)<0){u.col(2)*=-1;q=u*vt;}
-    auto Q=ground::mat33(q);
-    int agree=0;
-    for(size_t i=0;i<matched.size();++i)if(matched[i].priority==2&&measured[i].priority==1){
-        const auto delta=measured[i].R.t()*Q*matched[i].R;
-        if((delta(0,0)+delta(1,1)+delta(2,2)-1.)*.5>=std::cos(20.*CV_PI/180.))++agree;
+    if(!any){if(upright)*upright=true;return measured;}
+    if(gauges.empty())return matched;
+    // Robust single rotation. A bad attitude cannot tilt the entire solved core.
+    auto distance=[](const Matx33d& a,const Matx33d& b){
+        auto d=a.t()*b;return std::acos(std::clamp((d(0,0)+d(1,1)+d(2,2)-1.)*.5,-1.,1.))*180./CV_PI;
+    };
+    int best=0;Matx33d sum=Matx33d::zeros();
+    for(auto& q:gauges){
+        int count=0;Matx33d trial=Matx33d::zeros();
+        for(auto& r:gauges)if(distance(q,r)<=12.){++count;trial+=r;}
+        if(count>best){best=count;sum=trial;}
     }
+    if(!best)return matched;
+    auto Q=properRotation(sum);
+    // Even a single recorded attitude provides an orientation for the core,
+    // but only corroborated alignment licenses inserting additional frames.
+    if(best*3<int(gauges.size())*2)return matched;
     for(auto& c:matched)if(c.priority==2)c.R=Q*c.R;
-    if(agree*2>=common)for(size_t i=0;i<matched.size();++i)if(!matched[i].priority)matched[i]=measured[i];
+    if(upright)*upright=true;
+    if(best<2)return matched;
+    std::vector<double> scales;
+    for(size_t i=0;i<matched.size();++i)if(matched[i].priority==2&&measured[i].priority==1&&
+        distance(matched[i].R,measured[i].R)<=15.)scales.push_back(matched[i].focal/measured[i].focal);
+    double scale=1.;
+    if(scales.size()>=2){std::sort(scales.begin(),scales.end());double med=scales[scales.size()/2];
+        if(med>=.7&&med<=1.4&&scales.back()-scales.front()<.12)scale=med;}
+    for(size_t i=0;i<matched.size();++i)if(!matched[i].priority&&measured[i].priority){
+        matched[i]=measured[i];matched[i].focal*=scale;
+        if(!valid(matched[i]))matched[i]=Camera{};
+    }
     return matched;
 }
 inline Vec3b sample(const Mat& image,float x,float y){
@@ -144,12 +162,11 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
     for(int i=0;i<n;++i)if(poseRefined[i].priority==2&&measured[i].priority==1)++refined;
     const int matchedCount=int(std::count_if(matched.begin(),matched.end(),[](const Camera& c){return c.priority==2;}));
     auto cameras=combine(matched,measured);
-    if(refined && refined>=matchedCount){
-        // The constrained solution is already in the measured world chart.
-        // Keep valid geometry and use intact sensor orientations for sky/poles.
-        cameras=measured;
+    // Never replace a verified component merely because more sensor-guided
+    // cameras exist. The constrained chart is useful when no core survived.
+    if(matchedCount==0&&refined){
         for(int i=0;i<n;++i)if(poseRefined[i].priority==2&&measured[i].priority==1)cameras[i]=poseRefined[i];
-    }else refined=0; // diagnostics describe cameras actually used
+    }else refined=0;
     // Preserve the baseline camera solution. Additional corrections are
     // independent, bounded, and optional if recovery resources are limited.
     SceneStats scene;std::vector<Mat> meshes(n);

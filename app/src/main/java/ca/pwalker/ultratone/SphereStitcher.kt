@@ -39,8 +39,7 @@ object SphereStitcher {
         if(mode==Dataset.IMPORTED)require(files.size in 2..5){"Select 2 to 5 photos"}
         val width=renderWidth(mode.isPanorama,options.fastPreview)
         try {
-            stitchOpenCv(files,dir,out,width,width/2,options,context,mode,progress)
-            return Outcome(false,files.size,files.size)
+            return stitchOpenCv(files,dir,out,width,width/2,options,context,mode,progress)
         } catch(e:Exception) {
             if(mode.isPanorama||e is java.util.concurrent.CancellationException)throw e
             return recoverSphere(files,dir,out,width,options,context,e,progress)
@@ -260,7 +259,7 @@ object SphereStitcher {
         report.put("surfaceAiInferredFrames",inferred).put("surfaceAiInferenceMs",android.os.SystemClock.elapsedRealtime()-start)
         return if(inferred>0)result else FloatArray(0)
     }
-    private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,context:android.content.Context?,mode:Dataset,progress:(String)->Unit){
+    private fun stitchOpenCv(files:List<File>,dir:File,out:File,width:Int,height:Int,options:Options,context:android.content.Context?,mode:Dataset,progress:(String)->Unit):Outcome {
         val horizontalPanorama=mode.isPanorama
         val diagnostics=File(dir,"sphere-diagnostics").apply{deleteRecursively();mkdirs()}
         val nativeReport=File(diagnostics,"opencv-native.json")
@@ -285,7 +284,8 @@ object SphereStitcher {
             val targetLabels=if(horizontalPanorama)IntArray(0) else completeTargetIds(files)
             val measuredDirections=if(targetLabels.isNotEmpty())recordedDirections(files) else FloatArray(0)
             val panoramaGravity=if(horizontalPanorama&&mode!=Dataset.IMPORTED)recordedPanoramaGravity(files) else FloatArray(0)
-            val groundCalibration=if(targetLabels.isNotEmpty())recordedGroundCalibration(files) else FloatArray(0)
+            val groundCalibration=if(horizontalPanorama)FloatArray(0) else
+                recordedGroundCalibration(files).takeIf{it.isNotEmpty()}?:recoveryPoses(files)
             report.put("postSolveLocalRefinementRequested",false).put("groundLineAlignmentRequested",true)
                 .put("groundCalibrationAvailable",groundCalibration.isNotEmpty()).put("recordedDirectionsAvailable",measuredDirections.isNotEmpty())
             val grouped=options.groupedOpenCv&&!horizontalPanorama
@@ -329,7 +329,11 @@ object SphereStitcher {
             SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,grouped,measuredDirections,groundCalibration,maxIterations,subjectModel,jointSurface,depthMaps,visualRequested&&context!=null,horizontalPanorama,mode.nativeAxis,panoramaGravity,SphereNative.StageReporter{message->progress(message)})
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
-            check(used.length()==files.size){"OpenCV did not connect all captured images"}
+            check(used.length()>0&&(!horizontalPanorama||used.length()==files.size)){"OpenCV did not produce usable camera geometry"}
+            val assembly=native.optJSONObject("assembly")
+            val assembled=assembly?.optBoolean("active",false)==true
+            var remainingHoles=assembly?.optInt("missingPixels",0)?:0
+            val safeHoleMask=File(diagnostics,"ai-recovery-mask.png")
             report.put("aiVisualCleanupRequested",visualRequested)
             val baseline=File(diagnostics,"ai-baseline.png")
             val coverage=File(diagnostics,"ai-coverage-full.png")
@@ -354,7 +358,8 @@ object SphereStitcher {
                         val temp=File.createTempFile("sphere-ai-",".jpg",out.parentFile)
                         candidate=temp
                         aiReport.put("installationMethod","verified_same_directory_atomic_rename")
-                        if(SphereInpainting.repair(context,baseline,coverage,sceneRepair,nadirRepair,temp,aiReport,progress)){
+                        if(SphereInpainting.repair(context,baseline,coverage,sceneRepair,nadirRepair,temp,aiReport,progress,
+                            boundedHoleMask=if(assembled)safeHoleMask else null)){
                             val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
                             BitmapFactory.decodeFile(temp.absolutePath,bounds)
                             check(bounds.outWidth==width&&bounds.outHeight==height){"AI candidate has unexpected dimensions"}
@@ -364,6 +369,7 @@ object SphereStitcher {
                             // POSIX replacement is atomic on the same mount.
                             // A failed generation/rename leaves the valid original.
                             android.system.Os.rename(temp.absolutePath,out.absolutePath)
+                            remainingHoles=aiReport.optInt("remainingNativeHoles",remainingHoles).coerceAtLeast(0)
                             aiReport.put("installedBytes",out.length())
                                 .put("installedSynthesizedPixels",aiReport.optInt("synthesizedPixels"))
                                 .put("status","applied")
@@ -375,7 +381,7 @@ object SphereStitcher {
                 }catch(e:OutOfMemoryError){
                     aiReport.put("status","fallback_original").put("installedSynthesizedPixels",0)
                         .put("error","Insufficient memory for local AI")
-                }finally{baseline.delete();coverage.delete();sceneRepair.delete();candidate?.delete()}
+                }finally{baseline.delete();coverage.delete();sceneRepair.delete();safeHoleMask.delete();candidate?.delete()}
             }
             if(horizontalPanorama){
                 writeGalleryExif(out)
@@ -394,8 +400,11 @@ object SphereStitcher {
                 writeSphereMetadata(out,width,height,used.length())
             }
             if(options.diagnostics)out.copyTo(File(diagnostics,"result.jpg"),overwrite=true)
-            report.put("status","success")
+            val partial=!horizontalPanorama&&(used.length()!=files.size||remainingHoles>0)
+            report.put("status",if(partial)"partial_saved" else "success").put("renderer","primary")
+                .put("remainingNativeHoles",remainingHoles)
             progress("REW used ${used.length()}/${files.size} frames")
+            return Outcome(partial,used.length(),files.size)
         }catch(t:Throwable){
             report.put("status","failed").put("error",t.message ?: t.javaClass.simpleName)
             throw IllegalStateException("OpenCV stitch failed: "+(t.message ?: t.javaClass.simpleName),t)
@@ -413,19 +422,20 @@ object SphereStitcher {
             val frameFeatures=featureData?.optJSONArray("frames")
             val captureGraph=native?.optJSONObject("captureGraph")
             val graphAccepted=captureGraph?.optBoolean("accepted",false)==true
-            val poseOnlyIndices=captureGraph?.optJSONArray("poseOnlyInputIndices")
-            val poseOnly=if(graphAccepted&&poseOnlyIndices!=null)
-                (0 until poseOnlyIndices.length()).map{poseOnlyIndices.getInt(it)}.toSet() else emptySet<Int>()
-            report.put("connectedFrames",if(graphAccepted)captureGraph!!.optInt("initialVisualComponent",selected.size) else selected.size)
+            val assembly=native?.optJSONObject("assembly")
+            val assembled=assembly?.optBoolean("active",false)==true
+            val priorities=assembly?.optJSONArray("priorities")
+            val poseOnly=if(assembled&&priorities!=null)files.indices.filter{priorities.optInt(it)==1}.toSet() else emptySet<Int>()
+            report.put("connectedFrames",if(assembled)files.indices.count{priorities?.optInt(it)==2} else if(graphAccepted)captureGraph!!.optInt("initialVisualComponent",selected.size) else selected.size)
             report.put("renderedFrames",selected.size)
-            if(graphAccepted)report.put("poseOnlyFiles",org.json.JSONArray(files.indices.filter{it in poseOnly}.map{files[it].name}))
+            if(assembled)report.put("poseOnlyFiles",org.json.JSONArray(files.indices.filter{it in poseOnly}.map{files[it].name}))
             report.put("disconnectedFiles",org.json.JSONArray(files.indices.filter{it !in selected}.map{files[it].name}))
             report.put("perFrame",org.json.JSONArray(files.indices.map{i->
                 val feature=frameFeatures?.optJSONObject(i)
                 val insufficient=feature?.optBoolean("insufficientFeatures",false)==true
                 JSONObject().put("file",files[i].name)
-                    .put("status",if(graphAccepted&&i in poseOnly)"included by recorded pose in full capture graph"
-                        else if(graphAccepted&&i in selected)"included by verified visual constraints in full capture graph"
+                    .put("status",if(assembled&&i in poseOnly)"included by recorded pose (unverified)"
+                        else if(assembled&&i in selected)"included by verified visual constraints"
                         else if(insufficient)"insufficient features for OpenCV matching" else if(used==null)"not solved" else if(i in selected)"included in OpenCV component" else "excluded by OpenCV")
                     .apply{if(feature!=null){put("keypoints",feature.optInt("keypoints"));put("descriptors",feature.optInt("descriptors"))}}
             }))

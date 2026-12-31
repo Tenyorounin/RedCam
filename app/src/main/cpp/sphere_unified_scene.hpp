@@ -71,7 +71,7 @@ inline bool acceptCameraCandidate(const std::vector<Mat>& thumbs,const std::vect
 }
 inline std::vector<SourcePair> supplementalTracks(const std::vector<Mat>& thumbs,
         const std::vector<Camera>& cameras,const Mat& expected,const std::vector<SourcePair>& verified,
-        UnifiedStats& stats,const StageReporter& report){
+        UnifiedStats& stats,const StageReporter& report,bool frontier=false){
     int n=int(cameras.size());std::vector<SourcePair> result;
     struct RestoreRng{uint64_t state;~RestoreRng(){theRNG().state=state;}} restore{theRNG().state};
     std::vector<match_recovery::Frame> frames(n);
@@ -86,8 +86,8 @@ inline std::vector<SourcePair> supplementalTracks(const std::vector<Mat>& thumbs
         double error=edge?angularError(cameras,thumbs,*edge):4.;
         // Strong, already aligned overlaps don't need another costly pixel
         // search. Every overlap was evaluated; focus on weak/residual joins.
-        if(edge&&edge->points.size()>=40&&error<.65)continue;
-        candidates.push_back({a,b,std::min(5.,error)*2.+(edge?0.:2.)+overlap+(hinted?.2:0.)});
+        if(edge&&edge->points.size()>=40&&error<.65&&(!frontier||cameras[a].priority==cameras[b].priority))continue;
+        candidates.push_back({a,b,std::min(5.,error)*2.+(edge?0.:2.)+overlap+(hinted?.2:0.)+(frontier&&cameras[a].priority!=cameras[b].priority?20.:0.)});
     }
     std::sort(candidates.begin(),candidates.end(),[](auto a,auto b){return a.quality>b.quality;});
     std::vector<int> perFrame(n,0);
@@ -157,7 +157,7 @@ inline void evaluateSolvedScene(const std::vector<std::string>& paths,const std:
     // correction when several known neighbors agree. Not limited to trees,
     // sky or the equator. An accepted coherent middle ring is never reopened.
     for(int i=0;i<n;++i){
-        if(protectedFrames[i]||(ringActive(stats.scene)&&i>=9&&i<=18))continue;
+        if(!cameras[i].priority||protectedFrames[i]||(ringActive(stats.scene)&&i>=9&&i<=18))continue;
         std::vector<std::pair<Matx33d,double>> proposals;
         for(auto p:natural){
             int j=p.a==i?p.b:p.b==i?p.a:-1;if(j<0)continue;
@@ -215,7 +215,7 @@ inline void evaluateSolvedScene(const std::vector<std::string>& paths,const std:
     // preserves every relative camera rotation and avoids opening good joins.
     report("Photo Sphere: checking real ocean horizons");
     std::vector<std::pair<int,Vec3d>> horizons;
-    for(int i=0;i<n;++i){Vec3d d;if(waterHorizon(thumbs[i],cameras[i],d)&&norm(d)<3.*sphere_ring::deg)horizons.emplace_back(i,d);}
+    for(int i=0;i<n;++i){Vec3d d;if(cameras[i].priority&&waterHorizon(thumbs[i],cameras[i],d)&&norm(d)<3.*sphere_ring::deg)horizons.emplace_back(i,d);}
     stats.horizonObservations=int(horizons.size());
     if(!stats.scene.closure.accepted&&horizons.size()>=2){
         Vec3d average(0,0,0);for(auto h:horizons)average+=h.second;average*=1./horizons.size();

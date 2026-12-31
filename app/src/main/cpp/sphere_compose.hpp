@@ -18,6 +18,7 @@ struct Frame {
     Matx33f jointProjection=Matx33f::eye();
     Mat jointSupport; // 128x128 soft plane confidence in X/Y,Z/Y chart.
     Mat recoveryMesh; // Optional validated inverse source residual.
+    int registrationPriority=2; // 2 verified, 1 pose-only (gap coverage)
     bool naturalProtected=false; // independently established plane/pole/line geometry
 };
 static std::vector<Frame> makeFrames(const std::vector<Mat>& images,
@@ -884,6 +885,7 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         native.y=(p.y+.5f)*f.image->rows/frames[p.index].image->rows-.5f;
         return color(f,native);
     };
+    const bool mixedPriority=std::any_of(frames.begin(),frames.end(),[](const Frame& f){return f.registrationPriority==1;});
     constexpr int strip=64;
     std::vector<std::vector<int>> supportRows(outH,std::vector<int>(n,0)),selectedRows(outH,std::vector<int>(n,0)),fallbackRows(outH,std::vector<int>(n,0));
     std::vector<int> subjectFallbackRows(outH,0),ceilingRows(outH,0),ceilingFallbackRows(outH,0);
@@ -905,6 +907,21 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                         float sx,sy,score;if(!projectLocal(frames[i],i,result.local,ray,(x+.5f)*localW/width-.5f,(y+.5f)*localH/height-.5f,sx,sy,score))continue;
                         ++supported[i];Sample p{i,sx,sy,score};candidates.push_back(p);
                         if(score>a.score){b=a;a=p;}else if(score>b.score)b=p;
+                    }
+                    // A sensor-only photo supplies coverage, but cannot
+                    // replace or blur a region with verified visual geometry.
+                    // Re-rank only when priorities differ; successful full
+                    // OpenCV compositions retain exactly their old selection.
+                    if(mixedPriority&&a.index>=0){
+                        int high=0;for(const auto& p:candidates)high=std::max(high,frames[p.index].registrationPriority);
+                        if(std::any_of(candidates.begin(),candidates.end(),[&](const Sample& p){return frames[p.index].registrationPriority<high;})){
+                            candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const Sample& p){
+                                return frames[p.index].registrationPriority<high;
+                            }),candidates.end());
+                            a=Sample();b=Sample();for(const auto& p:candidates){
+                                if(p.score>a.score){b=a;a=p;}else if(p.score>b.score)b=p;
+                            }
+                        }
                     }
                     // Use the content-aware label if it is still supported at
                     // full resolution; otherwise retain the valid best source.

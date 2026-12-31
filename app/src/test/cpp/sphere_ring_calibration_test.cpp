@@ -2,6 +2,7 @@
 #include <iostream>
 #include "../../main/cpp/sphere_ring_calibration.hpp"
 #include "../../main/cpp/sphere_capture_graph.hpp"
+#include "../../main/cpp/sphere_capture_assembly.hpp"
 using namespace cv;
 using namespace sphere_ring;
 static Matx33d yawR(double y){double a=y*deg;return Matx33d(cos(a),0,sin(a),0,1,0,-sin(a),0,cos(a));}
@@ -58,7 +59,36 @@ static void testFullCapture(){
     pairs.resize(4);assert(!sphere_capture::solveGraph(measured,pairs).accepted);
 }
 
+// A disconnected tail joins one verified camera at a time. The anchors
+// remain bit-for-bit unchanged; a blank frame and an absent frame are not
+// promoted, and unrelated correspondences cannot create a visual camera.
+static void testProgressiveAssembly(){
+    std::vector<View> truth,views;
+    for(int i=0;i<6;++i){View v{yawR(i*19.),.85,.5,.5,Size(480,640)};truth.push_back(v);views.push_back(v);}
+    views[2].R=yawR(42.);views[3].R=yawR(52.);views[4].R=yawR(81.);
+    views[5].focal=0.;
+    const auto before=views;std::vector<int> priority{2,2,1,1,1,0};
+    std::vector<Pair> pairs;
+    for(auto ids:std::vector<std::pair<int,int>>{{0,2},{1,2},{2,3}}){
+        Pair p{ids.first,ids.second,{}};
+        for(int x=1;x<22;++x)for(int y=1;y<22;++y){
+            Point2f u(x/22.f,y/22.f);
+            auto world=truth[p.a].R*ray(truth[p.a],u,1.);
+            if((truth[p.b].R.t()*world)[2]<=0)continue;
+            auto q=pixel(truth[p.b],world);
+            if(q.x>.02&&q.x<.98&&q.y>.02&&q.y<.98)p.points.emplace_back(u,q);
+        }
+        pairs.push_back(std::move(p));
+    }
+    auto r=sphere_assembly::attach(views,priority,pairs);
+    assert(r.promoted==2&&priority==std::vector<int>({2,2,2,2,1,0}));
+    assert(cv::norm(Mat(views[0].R-before[0].R))==0&&cv::norm(Mat(views[1].R-before[1].R))==0);
+    assert(rotationDistance(views[2].R,truth[2].R)<.05&&rotationDistance(views[3].R,truth[3].R)<.05);
+    assert(cv::norm(Mat(views[4].R-before[4].R))==0&&views[5].focal==0.);
+    std::cout<<"Progressive chart: "<<r.promoted<<" attached, original core unchanged\n";
+}
 int main(){
+    testProgressiveAssembly();
     std::cout<<std::unitbuf;
     std::vector<View> actual,prior,baseline;
     const double nominal=.7046569,trueFocal=.84558828;
