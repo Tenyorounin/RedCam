@@ -1,6 +1,6 @@
 // Bounded spherical compositor. Render exactly one output-sized canvas,
-// directly from calibrated original source pixels. No pairwise graph-cut
-// graphs, full-width warped frame stacks, or native-resolution pyramids.
+// directly from calibrated original source pixels. Optional graph cuts are
+// confined to the small seam chart; no full-resolution warped frame stacks.
 #pragma once
 #include "sphere_panorama_resolution.hpp"
 #include "sphere_scene_constraints.hpp"
@@ -17,7 +17,8 @@ struct Frame {
     bool jointGround=false;
     Matx33f jointProjection=Matx33f::eye();
     Mat jointSupport; // 128x128 soft plane confidence in X/Y,Z/Y chart.
-    Mat recoveryMesh; // Optional bounded inverse warp, only partial-sphere recovery.
+    Mat recoveryMesh; // Optional validated inverse source residual.
+    bool naturalProtected=false; // independently established plane/pole/line geometry
 };
 static std::vector<Frame> makeFrames(const std::vector<Mat>& images,
         const std::vector<detail::CameraParams>& cameras,const std::vector<int>& included,
@@ -498,7 +499,7 @@ struct Result {
     int chartWidth=0,chartHeight=0;
     panorama_crop::Crop viewport;
     std::vector<cv::Size> nativeSourceSizes;
-    Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;};
+    Mat image,mask,ownership,sceneRepair,nadirRepair; nadir_cleanup::Plan nadir;std::vector<int> supported,selected,fallback;std::vector<Vec3f> gains;LocalAlignment local;SubjectPlan subjects;ceiling::Plan overhead;upper::Plan sharedUpper,sharedLower;std::string highlightDiagnostics="{}"; long long subjectBlendExcluded=0;int seamMoved=0,groundPathMoved=0,groundPaths=0,naturalGraphCuts=0,naturalSeamChanged=0;double groundCostBefore=0,groundCostAfter=0;};
 // Measure the actual selected pixels, after all geometry and subject
 // ownership decisions. The correction is only a tiny, common-coordinate
 // patch inside a previously accepted narrow-overlap ground repair.
@@ -600,6 +601,62 @@ static void refineVisibleNarrowShape(Result& result,const std::function<void(con
     if(applied)report("REW: verified "+std::to_string(applied)+" final visible seam shape correction");
 }
 
+// Evaluate the natural seam graph against the actual primary-renderer
+// source samples, after its existing local flow and line corrections.
+// Never change an already validated plane, pole or unrelated scene region.
+static sphere_scene::Seams naturalSeamPass(const std::vector<Frame>& frames,const LocalAlignment& local,
+        const std::vector<Vec3f>& gains,const Mat& labels){
+    const int n=int(frames.size()),w=labels.cols,h=labels.rows;
+    Mat band(h,w,CV_8U,Scalar(0));Rays rays(w,h);
+    for(int y=1;y<h-1;++y)for(int x=0;x<w;++x){
+        int a=labels.at<short>(y,x);
+        if(a<0||frames[a].naturalProtected)continue;
+        for(Point p:{Point((x+w-1)%w,y),Point((x+1)%w,y),Point(x,y-1),Point(x,y+1)}){
+            int b=labels.at<short>(p);
+            if(b>=0&&b!=a&&!frames[b].naturalProtected){band.at<uchar>(y,x)=255;break;}
+        }
+    }
+    if(!countNonZero(band))return {};
+    // Dilation wraps at longitude 0. Chart borders are not new seams.
+    Mat padded;copyMakeBorder(band,padded,0,0,8,8,BORDER_WRAP);
+    dilate(padded,padded,getStructuringElement(MORPH_RECT,Size(15,15)));
+    band=padded(Rect(8,0,w,h)).clone();
+    std::vector<sphere_scene::Layer> layers(n);
+    Mat eligible(h,w,CV_8U,Scalar(0));
+    std::vector<Mat> gradients(n);
+    for(int i=0;i<n;++i){
+        auto& l=layers[i];l.verified=true;l.rank=Mat(h,w,CV_8U,Scalar(0));
+        l.color=Mat(h,w,CV_8UC3,Scalar(0,0,0));l.edge=Mat(h,w,CV_8U,Scalar(0));
+        Mat gray,gx,gy;cvtColor(*frames[i].image,gray,COLOR_BGR2GRAY);
+        Sobel(gray,gx,CV_32F,1,0,3,.25);Sobel(gray,gy,CV_32F,0,1,3,.25);magnitude(gx,gy,gradients[i]);
+    }
+    parallel_for_(Range(0,h),[&](const Range& rr){
+        for(int y=rr.start;y<rr.end;++y)for(int x=0;x<w;++x){
+            if(!band.at<uchar>(y,x))continue;
+            int owner=labels.at<short>(y,x);if(owner<0||frames[owner].naturalProtected)continue;
+            auto ray=rays.ray(x,y);int natural=0,validCount=0;bool ownerNatural=false;
+            for(int i=0;i<n;++i){
+                if(frames[i].naturalProtected)continue;
+                float sx,sy,score;
+                if(!projectLocal(frames[i],i,local,ray,(x+.5f)*localW/w-.5f,(y+.5f)*localH/h-.5f,sx,sy,score))continue;
+                auto c=adjustColor(color(frames[i],{i,sx,sy,score}),gains[i]);
+                Vec3b v(saturate_cast<uchar>(c[0]),saturate_cast<uchar>(c[1]),saturate_cast<uchar>(c[2]));
+                auto& l=layers[i];l.rank.at<uchar>(y,x)=uchar(128+int(std::clamp(score,0.f,.5f)*250.f));
+                l.color.at<Vec3b>(y,x)=v;l.edge.at<uchar>(y,x)=saturate_cast<uchar>(
+                    gradients[i].at<float>(std::clamp(cvRound(sy),0,gradients[i].rows-1),std::clamp(cvRound(sx),0,gradients[i].cols-1))*3.f);
+                // Real green vegetation, blue sky/water. Neutral indoor
+                // walls, bright white ceilings and paving are not evidence.
+                bool evidence=(v[0]>v[2]+15&&v[0]>v[1]+4&&v[1]>v[2]+4)||
+                    (v[1]>v[0]+10&&v[1]>v[2]-5&&v[2]>v[0]+4);
+                ++validCount;natural+=evidence;if(i==owner)ownerNatural=evidence;
+            }
+            if(ownerNatural&&natural>=2&&validCount>=2&&layers[owner].rank.at<uchar>(y,x))
+                eligible.at<uchar>(y,x)=255;
+        }
+    });
+    return sphere_scene::refineSeededSeams(layers,labels,eligible);
+}
+
 static Result compose(const std::vector<Frame>& frames,int width,const std::string& subjectModel,const pole::Proposal& proposal,const pole::Proposal& lowerProposal,const std::function<void(const std::string&)>& report,bool useRew,const Mat& nadirDepth,bool nadirRequested,const panorama_resolution::Input* originals=nullptr,bool horizontalCrop=false,Vec3f chartGravity=Vec3f(0,0,0)){
     int height=width/2;const int n=static_cast<int>(frames.size());Result result;
     result.supported.assign(n,0);result.selected.assign(n,0);result.fallback.assign(n,0);
@@ -662,6 +719,16 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         seams=planSeams(frames,result.local,result.gains,report);
     if(useRew&&refineNarrowSeams(frames,result.local,seams.labels,report))
         seams=planSeams(frames,result.local,result.gains,report);
+    if(!horizontalCrop){
+        report("Photo Sphere: checking graph-cut seams against established source boundaries");
+        try{
+            auto candidate=naturalSeamPass(frames,result.local,result.gains,seams.labels);
+            if(candidate.changed>0&&candidate.graphCuts>0){
+                seams.labels=std::move(candidate.labels);
+                result.naturalGraphCuts=candidate.graphCuts;result.naturalSeamChanged=candidate.changed;
+            }
+        }catch(const std::exception&){}
+    }
     result.seamMoved=seams.moved;result.groundPathMoved=seams.groundPathMoved;result.groundPaths=seams.groundPaths;result.groundCostBefore=seams.groundCostBefore;result.groundCostAfter=seams.groundCostAfter;
     // Retain the complete Build 221 geometry, even if subject detection
     // or the optional model is unavailable.
@@ -925,22 +992,32 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     if(!subjectOwned&&blocked&&candidates.size()>1)++excludedRows[oy];
                     if(!subjectOwned&&!blocked&&candidates.size()>1){
                         Vec3f base=adjustColor(sampleLow(frames[a.index],low[a.index],a),gain);
+                        auto clearBlue=[](const Vec3f& v){return v[0]>v[2]+15.f&&v[0]>v[1]+4.f&&v[1]>v[2]+4.f;};
+                        const bool skyCheck=!horizontalCrop&&ray[1]<-.045f&&!frames[a.index].naturalProtected&&
+                            clearBlue(base)&&norm(c-base)<28.f;
+                        bool skyFeather=false;
                         Vec3f sum=base;float total=1.f;
                         for(const auto& p:candidates){
                             if(p.index==a.index)continue;
                             if(contaminated(p)){++excludedRows[oy];continue;}
                             float w=smooth(1.f-(a.score-p.score)/.19f);
-                            if(w<.002f)continue;
+                            if(w<.002f&&!skyCheck)continue;
                             Vec3f other=adjustColor(sampleLow(frames[p.index],low[p.index],p),result.gains[p.index]);
+                            const bool realSky=skyCheck&&!frames[p.index].naturalProtected&&clearBlue(other);
+                            if(skyCheck&&!realSky)continue; // don't feather a roof/tree into blue sky
+                            if(realSky){w=smooth(1.f-(a.score-p.score)/.30f);skyFeather=true;}
+                            if(w<.002f)continue;
                             Vec3f d=other-base;
                             const float chroma=std::max(d[0],std::max(d[1],d[2]))-std::min(d[0],std::min(d[1],d[2]));
                             const float light=std::abs(luminance(d));
-                            w*=clamp01((85.f-chroma)/55.f)*clamp01((100.f-light)/65.f);
+                            w*=realSky?clamp01((105.f-chroma)/55.f)*clamp01((140.f-light)/80.f):
+                                clamp01((85.f-chroma)/55.f)*clamp01((100.f-light)/65.f);
                             if(w<=0.f)continue;
                             sum+=other*w;total+=w;
                         }
                         Vec3f correction=sum*(1.f/total)-base;
-                        Vec3f adjusted=c;for(int k=0;k<3;++k)adjusted[k]+=std::max(-35.f,std::min(35.f,correction[k]));
+                        const float limit=skyFeather?48.f:35.f;
+                        Vec3f adjusted=c;for(int k=0;k<3;++k)adjusted[k]+=std::max(-limit,std::min(limit,correction[k]));
                         c=protectHighlights(c,adjusted);
                     }
                     // A clipped secondary source may contribute to a previously

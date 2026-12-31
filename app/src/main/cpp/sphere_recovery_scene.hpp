@@ -1,4 +1,4 @@
-// Additional recovery-only registration. A failed global stitch still has
+// Additional scene registration. A failed global stitch still has
 // genuine point matches; retain and reuse them for localized mesh warps.
 // Skyline matching adds a separate observation for sparse natural contours.
 #pragma once
@@ -57,14 +57,14 @@ inline int newCoverageHoles(const std::vector<Mat>& thumbs,const std::vector<Cam
 }
 inline void refineRing(const std::vector<std::string>& paths,const std::vector<Mat>& thumbs,
                        const std::vector<Camera>& measured,std::vector<Camera>& cameras,
-                       const std::vector<SourcePair>& pairs,SceneStats& stats){
+                       const std::vector<SourcePair>& pairs,SceneStats& stats,bool solved=false){
     const int n=int(cameras.size());if(n!=28||paths.size()!=28||measured.size()!=28)return;
     for(int i=0;i<n;++i)if(recoveryTarget(paths,i)!=i)return;
     constexpr int first=9,last=18;
     std::vector<sphere_ring::View> prior,baseline;
     for(int i=first;i<=last;++i){
         if(!measured[i].priority||!cameras[i].priority||thumbs[i].empty()||std::abs(measured[i].R(1,2))>.25||
-           std::abs(cameras[i].focal/measured[i].focal-1.)>.005)return;
+           (!solved&&std::abs(cameras[i].focal/measured[i].focal-1.)>.005))return;
         prior.push_back(ringView(measured[i],thumbs[i]));
         baseline.push_back(ringView(cameras[i],thumbs[i]));
     }
@@ -74,7 +74,7 @@ inline void refineRing(const std::vector<std::string>& paths,const std::vector<M
     if(!stats.ring.accepted)return;
     auto trial=cameras;double scale=stats.ring.scale;
     for(int i=first;i<=last;++i){
-        trial[i].R=stats.ring.poses[i-first];trial[i].focal=measured[i].focal*scale;trial[i].priority=2;
+        trial[i].R=stats.ring.poses[i-first];trial[i].focal=measured[i].focal*scale;trial[i].cx=measured[i].cx;trial[i].cy=measured[i].cy;trial[i].priority=2;
         if(!valid(trial[i])){stats.ring.accepted=false;return;}
     }
     stats.ringCoverageNewHoles=newCoverageHoles(thumbs,cameras,trial);

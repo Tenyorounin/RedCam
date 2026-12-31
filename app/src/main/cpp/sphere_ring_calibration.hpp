@@ -1,4 +1,4 @@
-// Recovery-only, same-lens focal calibration and coherent equatorial camera
+// Same-lens focal calibration and coherent equatorial camera
 // graph. Fit actual correspondences, never "zoom" a single source to hide a
 // seam. The measured chart constrains loop order, gravity and global gauge.
 #pragma once
@@ -117,7 +117,16 @@ inline Solve solve(const std::vector<View>& prior,const std::vector<View>& basel
     if(usable.size()<9)return best;
     std::vector<Matx33d> old;for(const auto& v:baseline)old.push_back(v.R);
     double oldPrior=0;for(auto& e:original){
-        oldPrior+=e.priorDisagreement;double error=edgeResidual(e,old);best.before+=error;best.worstBefore=std::max(best.worstBefore,error);
+        oldPrior+=e.priorDisagreement;
+        // Compare against the actual baseline intrinsics, not the EXIF
+        // prior. A successful bundle adjustment may already have corrected
+        // the lens scale; evaluating it at the wrong focal would regress it.
+        const auto& p=usable[best.edgeBefore.size()];
+        std::vector<double> errs;
+        for(size_t k=0;k<p.points.size();++k)if(k%4==1)
+            errs.push_back(angle(old[e.a]*ray(baseline[e.a],p.points[k].first,1.),
+                                 old[e.b]*ray(baseline[e.b],p.points[k].second,1.)));
+        double error=quantile(errs,.5);best.before+=error;best.worstBefore=std::max(best.worstBefore,error);
         best.badLinks+=error>2.5;best.edgeBefore.push_back(error);
     }
     best.before/=original.size();oldPrior/=original.size();best.links=int(original.size());

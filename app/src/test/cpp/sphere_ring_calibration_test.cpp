@@ -45,5 +45,7 @@ int main(){
     // No-op on an already coherent, correctly calibrated sphere; no change
     // in the complete good stitching path or insufficiently linked ring.
     auto good=solve(actual,actual,pairs);assert(!good.accepted&&good.badLinks==0);
+    // A good OpenCV solve may have a substantially different focal from EXIF.
+    auto calibrated=solve(prior,actual,pairs);assert(!calibrated.accepted&&calibrated.badLinks==0);
     pairs.pop_back();assert(!solve(prior,baseline,pairs).accepted);
 }

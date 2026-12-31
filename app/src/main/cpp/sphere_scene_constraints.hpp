@@ -227,12 +227,12 @@ public:
         return level;
     }
 };
-inline int swapLabels(const std::vector<Layer>& layers,Mat& labels,int a,int b){
+inline int swapLabels(const std::vector<Layer>& layers,Mat& labels,int a,int b,const Mat& eligible=Mat()){
     int w=labels.cols,h=labels.rows;
     Mat index(h,w,CV_32S,Scalar(-1));std::vector<Point> pts;
     for(int y=0;y<h;++y)for(int x=0;x<w;++x){
         int k=labels.at<short>(y,x);
-        if((k==a||k==b)&&layers[a].rank.at<uchar>(y,x)&&layers[b].rank.at<uchar>(y,x)){
+        if((eligible.empty()||eligible.at<uchar>(y,x))&&(k==a||k==b)&&layers[a].rank.at<uchar>(y,x)&&layers[b].rank.at<uchar>(y,x)){
             index.at<int>(y,x)=int(pts.size());pts.emplace_back(x,y);
         }
     }
@@ -358,4 +358,48 @@ inline Seams chooseSeams(const std::vector<Layer>& layers){
     out.changed=countNonZero(out.labels!=initial);
     return out;
 }
+// Additive graph-cut pass starting from the established full-renderer seam.
+// Only cells admitted by the caller's evidence mask may change. The old
+// labels, including protected geometry and genuine holes, remain fixed.
+inline Seams refineSeededSeams(const std::vector<Layer>& layers,const Mat& baseline,const Mat& eligible){
+    Seams out;out.labels=baseline.clone();
+    if(layers.empty()||baseline.empty()||eligible.size()!=baseline.size()||
+       countNonZero(eligible)==0)return out;
+    int n=int(layers.size()),w=baseline.cols,h=baseline.rows;
+    auto objective=[&](const Mat& labels){
+        double sum=0;
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            int a=labels.at<short>(y,x);if(a<0||a>=n)continue;
+            if(eligible.at<uchar>(y,x))sum+=dataCost(layers[a],y,x);
+            int xx=wrap(x+1,w);
+            if(eligible.at<uchar>(y,x)||eligible.at<uchar>(y,xx))
+                sum+=seamCost(layers,a,labels.at<short>(y,xx),y,x,y,xx);
+            if(y+1<h&&(eligible.at<uchar>(y,x)||eligible.at<uchar>(y+1,x)))
+                sum+=seamCost(layers,a,labels.at<short>(y+1,x),y,x,y+1,x);
+        }
+        return sum;
+    };
+    out.before=objective(out.labels);out.after=out.before;
+    std::vector<int> adjacent(n*n,0);
+    auto count=[&](int a,int b){if(a>=0&&b>=0&&a<n&&b<n&&a!=b){if(a>b)std::swap(a,b);++adjacent[a*n+b];}};
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(eligible.at<uchar>(y,x)){
+        int a=baseline.at<short>(y,x);count(a,baseline.at<short>(y,wrap(x+1,w)));
+        if(y+1<h)count(a,baseline.at<short>(y+1,x));
+    }
+    std::vector<std::pair<int,int>> order;
+    for(int a=0;a<n;++a)for(int b=a+1;b<n;++b)if(adjacent[a*n+b]>=4)order.emplace_back(adjacent[a*n+b],a*n+b);
+    std::sort(order.rbegin(),order.rend());
+    for(size_t i=0;i<std::min<size_t>(30,order.size());++i){
+        int p=order[i].second;Mat candidate=out.labels.clone();
+        int changed=swapLabels(layers,candidate,p/n,p%n,eligible);
+        if(!changed)continue;
+        double cost=objective(candidate);
+        if(cost+std::max(.05,out.after*.00001)<out.after){
+            out.labels=std::move(candidate);out.after=cost;++out.graphCuts;
+        }
+    }
+    out.changed=countNonZero(out.labels!=baseline);
+    return out;
+}
+
 }

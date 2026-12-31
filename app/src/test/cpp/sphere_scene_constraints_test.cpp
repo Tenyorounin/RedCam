@@ -60,4 +60,23 @@ int main(){
         int i=seams.labels.at<short>(y,x);
         if(y==0||y==h-1)assert(i==-1);else assert(i>=0&&layers[i].rank.at<uchar>(y,x)>0);
     }
+    // Seeded refinement on an already composed sphere: lock the ceiling,
+    // floor and uncovered cells. A candidate may only modify the mask.
+    Mat baseline(h,w,CV_16S,Scalar(-1)),eligible(h,w,CV_8U,Scalar(0));
+    for(int y=1;y<h-1;++y)for(int x=0;x<w;++x){
+        baseline.at<short>(y,x)=short(x<48?0:1);
+        if(y>8&&y<h-9&&x>=30&&x<=65)eligible.at<uchar>(y,x)=255;
+    }
+    auto seeded=refineSeededSeams(layers,baseline,eligible);
+    assert(seeded.after<=seeded.before);
+    assert(seeded.changed>0&&seeded.graphCuts>0);
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        int i=seeded.labels.at<short>(y,x);
+        if(!eligible.at<uchar>(y,x))assert(i==baseline.at<short>(y,x));
+        if(i>=0)assert(layers[i].rank.at<uchar>(y,x)>0);
+    }
+    eligible.setTo(0);
+    auto guarded=refineSeededSeams(layers,baseline,eligible);
+    assert(guarded.changed==0&&countNonZero(guarded.labels!=baseline)==0);
+
 }

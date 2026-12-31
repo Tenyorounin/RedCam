@@ -157,6 +157,7 @@ struct GeometricLink {
 #include "sphere_compose.hpp"
 #include "sphere_partial_recovery.hpp"
 #include "sphere_progressive_recovery.hpp"
+#include "sphere_unified_scene.hpp"
 #include "sphere_repair.hpp"
 #include "coach_native.hpp"
 struct VerifiedMatchCache {
@@ -596,6 +597,9 @@ protected:
             }
             ground_->save(groundReport_);saveFeatures(true);
             report_("OpenCV: checked verified camera matches against independent ground lines");
+        }
+        if(cache_&&cache_->preservePartial){
+            cache_->recoveryFeatures=features;cache_->recoveryPairs=pairs;
         }
         report_("OpenCV: all images connected; estimating camera rotations");
     }
@@ -2001,7 +2005,20 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         }
         if(status!=Stitcher::OK)throw std::runtime_error("OpenCV camera solve status "+std::to_string(status)+(horizontalPanorama?"; no partial panorama saved":"; starting Photo Sphere recovery"));
         verifiedCache.baseline.clear();verifiedCache.pairs.clear();
+        // Final verified matches, after independent structural-line checks,
+        // are available to the same scene checks on a successful solve.
+        std::vector<sphere_partial::SourcePair> sceneVerified,sceneNatural;
+        if(!horizontalPanorama){
+            try{
+                sphere_partial::saveLocalMatches(recoverySeed+".tracks",verifiedCache.recoveryFeatures,verifiedCache.recoveryPairs);
+                sceneVerified=sphere_partial::loadLocalMatches(recoverySeed+".tracks",n);
+            }catch(const std::exception&){}
+        }
         verifiedCache.recoveryFeatures.clear();verifiedCache.recoveryPairs.clear();
+        sphere_partial::UnifiedStats unified;
+        std::vector<sphere_partial::Camera> sceneCameras;
+        std::vector<Mat> sceneThumbs;
+        std::vector<uchar> protectedSceneFrames(n,0);
         reportStage("OpenCV: orienting solved sphere and calculating spherical layout");
         auto cameras=stitcher->cameras();
         if(cameras.size()!=included.size())throw std::runtime_error("OpenCV camera/component mismatch");
@@ -2048,6 +2065,30 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             reportStage("OpenCV: panorama leveling: "+orientationMethod+" ("+std::to_string(level.support)+" supports)");
         }else {
             orientSphere(cameras,included,targetIds,down,oriented);
+            // The established renderer remains the baseline. Extra scene
+            // observations are tested in its upright chart before plane
+            // geometry, so no correction invalidates a previously fitted plane.
+            try{
+                sceneCameras=sphere_partial::fromSolved(cameras,included,images);
+                sceneThumbs=sphere_partial::sceneThumbnails(images);
+                for(const auto& edge:groundModel.edges)if(edge.accepted&&edge.lines>=3){
+                    protectedSceneFrames[edge.a]=protectedSceneFrames[edge.b]=1;
+                }
+                unified.protectedFrames=int(std::count(protectedSceneFrames.begin(),protectedSceneFrames.end(),uchar(1)));
+                if(std::all_of(sceneCameras.begin(),sceneCameras.end(),[](const auto& c){return c.priority==2;})){
+                    sceneNatural=sphere_partial::supplementalTracks(sceneThumbs,sceneCameras,expectedOverlap,sceneVerified,unified,reportStage);
+                    auto candidate=sceneCameras;
+                    sphere_partial::evaluateSolvedScene(originalPaths,sceneThumbs,calibration,sceneVerified,sceneNatural,
+                        protectedSceneFrames,candidate,unified,reportStage);
+                    if(unified.cameraAccepted||unified.globalLevel){
+                        sphere_partial::publishSolved(candidate,included,images,cameras);
+                        sceneCameras.swap(candidate);
+                    }
+                }else sceneCameras.clear();
+            }catch(const std::exception&){
+                sceneCameras.clear();sceneThumbs.clear();
+                reportStage("Photo Sphere: optional scene checks unavailable; keeping established camera geometry");
+            }
             // If later geometry/compositing fails the solved camera set survives.
             try{sphere_partial::checkpoint(recoverySeed,cameras,included,images);}
             catch(const std::exception&){}
@@ -2157,6 +2198,25 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
             }
         }catch(const std::exception&){reportStage("OpenCV: pole recovery unavailable; retaining measured projection");}
         reportStage("OpenCV: preserving a single verified floor-pole projection");
+        if(!horizontalPanorama){
+            for(size_t i=0;i<renderFrames.size();++i){
+                const int id=included[i];
+                bool upperLine=false;
+                for(const auto& edge:upperProposal.evidence)if(edge.lines.size()>=3&&
+                    (edge.a==int(i)||edge.b==int(i)))upperLine=true;
+                renderFrames[i].naturalProtected=upperLine||protectedSceneFrames[id]||placements[id].active||
+                    renderFrames[i].ground||renderFrames[i].jointGround||renderFrames[i].target==0||renderFrames[i].target==27;
+            }
+            reportStage("Photo Sphere: checking local natural-feature mesh residuals");
+            if(!sceneCameras.empty())try{
+                auto candidateFrames=renderFrames;
+                sphere_partial::evaluateSolvedMeshes(sceneThumbs,sceneCameras,sceneVerified,sceneNatural,included,candidateFrames,unified);
+                if(unified.meshAccepted)renderFrames.swap(candidateFrames);
+            }catch(const std::exception&){}
+            std::ofstream sceneReport(diagnosticRoot+"/unified-scene.json");
+            sceneReport<<sphere_partial::unifiedDiagnostics(unified);
+            sceneThumbs.clear();sceneCameras.clear();sceneVerified.clear();sceneNatural.clear();
+        }
         groundModel.save(groundReport,placements);
         cv::imwrite(diagnosticRoot+"/coverage-before-blend.png",after);
         baseFrames.clear();before.release();
@@ -2173,7 +2233,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         std::vector<Vec3f> gains(cameras.size(),Vec3f(1,1,1));
         std::vector<int> fallback(cameras.size(),0);
         int prePixels=-1,postPixels=-1,finalPixels=-1,recoveredPixels=0;
-        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}";long long upperRendered=0,lowerRendered=0;int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
+        sphere_render::LocalAlignment localDiagnostics;sphere_render::SubjectPlan subjectDiagnostics;sphere_render::ceiling::Plan ceilingDiagnostics;long long subjectBlendExcluded=0;std::string upperValidation="{}",lowerValidation="{}",highlightDiagnostics="{}";long long upperRendered=0,lowerRendered=0;int naturalGraphCuts=0,naturalSeamChanged=0;
+        int seamMoved=0,groundPathMoved=0,groundPaths=0;double groundCostBefore=0,groundCostAfter=0;
         std::string nadirDiagnostics="{\"status\":\"not_requested\"}";
         auto saveProjection=[&](const std::string& stage){
             std::ofstream f(diagnosticRoot+"/opencv-projection.json");
@@ -2182,7 +2243,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
              <<",\"panoramaLevelSupports\":"<<level.support<<",\"panoramaLevelResidualDegrees\":"<<level.rmsDegrees<<",\"focalOptimizationUnrestricted\":true,\"localRefinementApplied\":"<<((localDiagnostics.rewFitted>0||localDiagnostics.count>0||!localDiagnostics.edgeMeasurements.empty())?"true":"false")<<",\"groundPlaneRefinementApplied\":"<<(refinement.accepted>0?"true":"false")
              <<",\"sensorDirectionGuidanceAvailable\":false,\"acceptedLocalMeshes\":"<<std::count_if(localDiagnostics.accepted.begin(),localDiagnostics.accepted.end(),[](int n){return n>0;})<<",\"freeFormMeshDisabled\":true,\"boundedMeasuredOffsets\":true"
              <<",\"acceptedGroundPlanePlacements\":"<<refinement.accepted<<",\"rejectedCoveragePlacements\":"<<rejectedCoveragePlacements
-             <<",\"compositor\":\"direct_output_strip_verified_point_coherent_band_and_seam_composition\",\"graphCutDisabled\":true,\"multibandDisabled\":true,\"contrastAwareNarrowFeather\":true"
+             <<",\"compositor\":\"direct_output_strip_verified_point_coherent_band_and_seam_composition\",\"multibandDisabled\":true,\"contrastAwareNarrowFeather\":true"
+             <<",\"unifiedScene\":"<<sphere_partial::unifiedDiagnostics(unified)<<",\"naturalSeamGraphCuts\":"<<naturalGraphCuts<<",\"naturalSeamChangedCells\":"<<naturalSeamChanged
              <<",\"ringPreferredAtPoles\":true,\"lowFrequencyColourBlend\":true,\"originalProjectionHoleFallback\":true,\"floorDuplicateProjectionDisabled\":true,\"contentAwareSeams\":true"
              <<",\"floorCoverageStretchDisabled\":true,\"floorFootprintScale\":"<<floorExpansion.scale<<",\"floorFootprintAnchor\":["<<floorExpansion.anchorX<<","<<floorExpansion.anchorZ<<"]"
              <<",\"floorFootprintAnchorPoints\":"<<floorExpansion.anchorPoints<<",\"floorFootprintAnchorMedianShift\":"<<floorExpansion.anchorMedianShift
@@ -2353,6 +2415,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
         if(!ceilingDiagnostics.labels.empty()){Mat ownership;ceilingDiagnostics.labels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/ceiling-ownership.png",ownership);ceilingDiagnostics.labels.release();}
         if(!ceilingDiagnostics.region.empty()){cv::imwrite(diagnosticRoot+"/ceiling-plane-mask.png",ceilingDiagnostics.region);ceilingDiagnostics.region.release();}
         if(!subjectDiagnostics.baselineLabels.empty()){Mat ownership;subjectDiagnostics.baselineLabels.convertTo(ownership,CV_8U,1,1);cv::imwrite(diagnosticRoot+"/baseline-ownership.png",ownership);subjectDiagnostics.baselineLabels.release();}
+        naturalGraphCuts=composed.naturalGraphCuts;naturalSeamChanged=composed.naturalSeamChanged;
         seamMoved=composed.seamMoved;groundPathMoved=composed.groundPathMoved;groundPaths=composed.groundPaths;groundCostBefore=composed.groundCostBefore;groundCostAfter=composed.groundCostAfter;
         Mat finalMap;
         if(horizontalPanorama){

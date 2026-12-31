@@ -171,6 +171,28 @@ inline void recover(const std::vector<std::string>& paths,int width,const std::s
             refineRing(paths,thumbs,measured,refinedCameras,pairs,scene);
             if(scene.ring.accepted)report("Photo Sphere recovery: coherent middle ring verified");
         }
+        else if(matchedCount>0){
+            // A solved component is not an exemption from evaluating ring
+            // geometry. Keep its existing correspondences as a strict guard.
+            report("Photo Sphere recovery: checking shared ring against verified component");
+            auto candidate=refinedCameras;
+            refineRing(paths,thumbs,measured,candidate,pairs,scene,true);
+            if(scene.ring.accepted){
+                bool safe=true;
+                for(const auto& p:pairs)if(p.points.size()>=16&&matched[p.a].priority==2&&matched[p.b].priority==2){
+                    auto a=ringView(refinedCameras[p.a],thumbs[p.a]),b=ringView(refinedCameras[p.b],thumbs[p.b]);
+                    auto c=ringView(candidate[p.a],thumbs[p.a]),d=ringView(candidate[p.b],thumbs[p.b]);
+                    std::vector<double> before,after;
+                    for(size_t k=0;k<p.points.size();++k)if(k%4==1){
+                        auto t=p.points[k];before.push_back(sphere_ring::angle(a.R*sphere_ring::ray(a,t.first,1.),b.R*sphere_ring::ray(b,t.second,1.)));
+                        after.push_back(sphere_ring::angle(c.R*sphere_ring::ray(c,t.first,1.),d.R*sphere_ring::ray(d,t.second,1.)));
+                    }
+                    if(sphere_ring::quantile(after,.5)>sphere_ring::quantile(before,.5)+.12||
+                       sphere_ring::quantile(after,.8)>sphere_ring::quantile(before,.8)+.22){safe=false;break;}
+                }
+                if(safe)refinedCameras.swap(candidate);else scene.ring.accepted=false;
+            }
+        }
         report("Photo Sphere recovery: matching natural skyline contours");
         if(scene.ring.accepted){
             // Try the common scale on still-unregistered same-lens upper
