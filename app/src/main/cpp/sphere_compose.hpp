@@ -8,6 +8,7 @@
 #include "sphere_regional_fit.hpp"
 #include "sphere_coherent_fit.hpp"
 #include "sphere_coherent_tracks.hpp"
+#include "sphere_joint_foreground.hpp"
 #include <array>
 namespace sphere_render {
 using namespace cv;
@@ -60,7 +61,7 @@ struct Rays {
     }
     Vec3f ray(int x,int y)const{return Vec3f(sinX[x]*sinY[y],cosY[y],cosX[x]*sinY[y]);}
 };
-struct Sample {int index=-1;float x=0,y=0,score=-2;bool regional=false;bool coherent=false;};
+struct Sample {int index=-1;float x=0,y=0,score=-2;bool regional=false;bool coherent=false;bool joint=false;};
 struct AlignmentLink {int a=-1,b=-1;std::vector<std::pair<Point2f,Point2f>> points;};
 inline float clamp01(float a){return std::max(0.f,std::min(1.f,a));}
 inline float smooth(float a){a=clamp01(a);return a*a*(3.f-2.f*a);}
@@ -747,6 +748,7 @@ struct RegionalPlan {
     std::vector<std::vector<sphere_region::Fit>> regions;
     std::vector<sphere_coherent::Fit> coherent;
     std::vector<Mat> foreground;
+    std::vector<sphere_joint_fg::Plan> jointForeground;
     int tested=0,accepted=0,sourceCount=0;std::string diagnostics="{}";
 };
 inline bool regionalSample(const Frame& f,const std::vector<sphere_region::Fit>& regions,const Vec3f& ray,Sample& p,const sphere_coherent::Fit* coherent=nullptr){
@@ -794,6 +796,52 @@ static bool anchorRay(const Frame& f,int id,Point2f ref,Projector projectFinal,V
         while(u<0)u+=localW;while(u>=localW)u-=localW;
     }
     Point2f q;if(!evaluate(u,v,q)||norm(ref-q)>.0035f)return false;ray=localRay(u,v);return true;
+}
+// A near object's upper part can belong to two different exposures, even
+// when the ceiling has excellent matches. Search those overlaps separately.
+static sphere_joint_fg::Plan jointForegroundPlan(const std::vector<Frame>& frames,const std::vector<Mat>& depth,
+        int i,const sphere_coherent::Fit& fit,const std::vector<std::pair<int,std::vector<sphere_region::Observation>>>& groups){
+    using namespace sphere_joint_fg;
+    Plan empty;if(groups.size()<2||std::hypot(fit.a,fit.b)>.89f)return empty;
+    auto input=[&](int j){Matx33d P;for(int k=0;k<9;++k)P.val[k]=frames[j].original.val[k];return Input{j,frames[j].image,&depth[j],P};};
+    auto low=input(i);auto inv=low.projection.inv()*pixels(low);
+    std::vector<std::pair<double,int>> nearby;
+    for(int j=0;j<int(frames.size());++j){
+        if(j==i||frames[j].target<9||frames[j].target>18||frames[j].registrationPriority!=2||depth[j].empty())continue;
+        auto q=input(j);auto P=q.projection*inv;double score=0;
+        for(int y=0;y<=10;++y)for(int x=0;x<=10;++x){
+            auto r=P*Vec3d(.05+.09*x,-.26+.056*y,1.);
+            if(r[2]<=0)continue;double u=r[0]/r[2]*frames[j].invW,v=r[1]/r[2]*frames[j].invH;
+            score+=std::max(0.,std::min({u,v,1-u,1-v}));
+        }
+        if(score>2.0)nearby.emplace_back(score,j);
+    }
+    std::sort(nearby.begin(),nearby.end(),[](auto a,auto b){return a.first>b.first;});
+    if(nearby.size()<2)return empty;
+    // The two strongest angular overlaps are enough for a joint foreground
+    // test; no unbounded pairwise SIFT search on the phone.
+    std::vector<Input> candidates{input(nearby[0].second),input(nearby[1].second)};
+    std::vector<Pair> tracks;for(auto& g:groups)for(auto o:g.second)tracks.push_back({o.actual,o.at,1.});
+    auto T=normToPhys(fit.aspect);auto M=T.inv()*Matx33d(fit.a,-fit.b,fit.dx,fit.b,fit.a,fit.dy,0,0,1)*T;
+    auto plan=solve(low,candidates,tracks,M);
+    if(plan.accepted)for(auto& g:groups)if(g.first>=0&&g.first<int(depth.size())&&!depth[g.first].empty()){
+        std::vector<Pair> side;for(auto o:g.second)side.push_back({o.actual,o.at,1.});addSide(plan,low,input(g.first),side);
+    }
+    return plan;
+}
+inline bool jointSample(const RegionalPlan& regional,const std::vector<Frame>& frames,int i,const Vec3f& ray,Sample& p,bool fallback=false){
+    for(auto& plan:regional.jointForeground){Point2f uv;if(!plan.sample(i,ray,uv,fallback))continue;
+        p={i,uv.x/frames[i].invW,uv.y/frames[i].invH,std::min({uv.x,uv.y,1-uv.x,1-uv.y})+.08f,true,true,true};return true;}
+    return false;
+}
+inline int jointOwner(const RegionalPlan& regional,const Vec3f& ray){
+    for(auto& plan:regional.jointForeground){int i=plan.preferred(ray);if(i>=0)return i;}return -1;
+}
+inline bool jointMainContext(const RegionalPlan& regional,int i,const Vec3f& ray){
+    for(auto& plan:regional.jointForeground){Point2d q;if(plan.hasMain(i)&&plan.chartPoint(ray,q))return true;}return false;
+}
+inline bool jointOld(const RegionalPlan& regional,int i,const Vec3f& ray){
+    for(auto& plan:regional.jointForeground)if(plan.duplicate(i,ray))return true;return false;
 }
 template<class Projector>
 static RegionalPlan lateRegions(const std::vector<Frame>& frames,const std::vector<AlignmentLink>& links,
@@ -864,20 +912,51 @@ static RegionalPlan lateRegions(const std::vector<Frame>& frames,const std::vect
         // magnification caused by camera translation.
         if(frame.target>=1&&frame.target<=8&&depth.size()==frames.size()&&!depth[i].empty()){
             auto fit=sphere_coherent::fit(rawGroups,frame.invH/frame.invW);
+            std::vector<std::pair<int,std::vector<sphere_region::Observation>>> independentGroups;
             // The pose-guided optical flow groups may align locally yet
             // contain repeated texture correspondences that bias the shared
             // apparent scale. Independently re-detect the two supported sides.
+            // The ordinary graph may omit a photographed neighbour. If a
+            // substantial residual is already measured, search the two sides
+            // of its expected lower-ring overlap directly, even without a link.
+            if(coherentAnchors.size()<2&&!pooled.empty()){
+                std::vector<float> drift;for(auto o:pooled)drift.push_back(norm(o.actual-o.at));
+                if(sphere_coherent::median(drift)>.045f){
+                    auto inv=frame.original.inv();
+                    std::vector<std::pair<float,int>> neighbours;
+                    for(int j=0;j<int(frames.size());++j){
+                        auto& a=frames[j];if(j==int(i)||a.target<1||a.target>8||a.registrationPriority!=2||a.ground||a.jointGround)continue;
+                        if(std::find(coherentAnchors.begin(),coherentAnchors.end(),j)!=coherentAnchors.end())continue;
+                        float coverage=0.f;for(int y=1;y<10;++y)for(int x=1;x<10;++x){
+                            auto ray=inv*Vec3f(x/(10.f*frame.invW),y/(10.f*frame.invH),1.f);
+                            float sx,sy,sc;if(project(a,ray,sx,sy,sc,true))coverage+=std::max(0.f,sc);
+                        }
+                        if(coverage>.25f)neighbours.push_back({coverage,j});
+                    }
+                    std::sort(neighbours.begin(),neighbours.end(),[](auto a,auto b){return a.first>b.first;});
+                    for(auto e:neighbours)if(coherentAnchors.size()<2)coherentAnchors.push_back(e.second);
+                }
+            }
             if(coherentAnchors.size()>=2){
                 std::vector<std::vector<sphere_region::Observation>> independentlyMatched;
                 for(int j:coherentAnchors)try{
                     auto points=sphere_coherent::rectifyTracks(*frame.image,*frames[j].image,frame.original,frames[j].original);
-                    if(points.size()>=15)independentlyMatched.push_back(std::move(points));
+                    if(points.size()>=15){independentGroups.emplace_back(j,points);independentlyMatched.push_back(std::move(points));}
                 }catch(const cv::Exception&){}
                 auto alternative=sphere_coherent::fit(independentlyMatched,frame.invH/frame.invW);
                 if(alternative.accepted&&(!fit.accepted||alternative.after<fit.after*1.15f))fit=alternative;
             }
             if(!fit.accepted)fit=sphere_coherent::fit(coherentGroups,frame.invH/frame.invW);
             if(fit.accepted){
+                if(independentGroups.size()>=2)try{
+                    auto plan=jointForegroundPlan(frames,depth,int(i),fit,independentGroups);
+                    if(!first)details<<",";first=false;
+                    details<<"{\"frame\":"<<frame.target<<",\"jointForeground\":\""<<plan.status<<"\",\"upperTracks\":"<<plan.upperTracks
+                           <<",\"upperHeld\":"<<plan.upperHeld<<",\"upperHeldErrorPx\":"<<plan.upperError
+                           <<",\"bridgeProposals\":"<<plan.proposals<<",\"bridgeTracks\":"<<plan.lowerTracks
+                           <<",\"bridgeHeld\":"<<plan.lowerHeld<<",\"sideAnchors\":"<<plan.sideAnchors<<"}";
+                    if(plan.accepted){out.jointForeground.push_back(std::move(plan));++out.accepted;}
+                }catch(const cv::Exception&){}
                 // Adjacent middle-ring images may contain too few reliable
                 // point tracks on a close object. Match their depth silhouette
                 // in the candidate's physical chart, without using depth as
@@ -1136,7 +1215,9 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         try{
             auto final=finalExposure(frames,[&](int i,const Vec3f& ray,float nx,float ny,Sample& p){
                 p.index=i;
-                if(regionalSample(frames[i],regional.regions[i],ray,p,&regional.coherent[i])&&!contaminated(p))return true;
+                if(jointSample(regional,frames,i,ray,p))return true;
+                if(jointOld(regional,i,ray))return false;
+                if(!jointMainContext(regional,i,ray)&&regionalSample(frames[i],regional.regions[i],ray,p,&regional.coherent[i])&&!contaminated(p))return true;
                 if(referenceContext(ray)&&originalReference(i,ray,p))return true;
                 return finalBase(i,ray,nx*localW-.5f,ny*localH-.5f,p)&&!duplicatedForeground(i,p);
             },result.gains,alignmentLinks);
@@ -1149,8 +1230,19 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
         localPhoto=localColour(frames,result.gains,alignmentLinks);result.localColourDiagnostics=localPhoto.diagnostics;
     }catch(const std::exception&){}
     auto gainFor=[&](const Sample& p,Vec3f raw){
-        return sphere_color::castAdjustedGain(localGain(localPhoto,frames,result.gains,p),raw,castGains[p.index],castRefs[p.index]);
+        auto g=sphere_color::castAdjustedGain(localGain(localPhoto,frames,result.gains,p),raw,castGains[p.index],castRefs[p.index]);
+        if(p.joint)for(auto& plan:regional.jointForeground)if(plan.layer(p.index)){
+            g=g.mul(sphere_joint_fg::residualGain(plan,p.index,{p.x*frames[p.index].invW,p.y*frames[p.index].invH}));break;
+        }
+        return g;
     };
+    for(auto& plan:regional.jointForeground)try{
+        sphere_joint_fg::replan(plan,[&](int i,Point2f uv){
+            Sample p{i,uv.x/frames[i].invW,uv.y/frames[i].invH,0,true,true};
+            Vec3f raw=color(frames[i],p),out=finalColor(raw,gainFor(p,raw),true);
+            return Vec3b(saturate_cast<uchar>(out[0]),saturate_cast<uchar>(out[1]),saturate_cast<uchar>(out[2]));
+        });
+    }catch(const cv::Exception&){}
     // Registration, colour matching and seam planning stay at their validated
     // working resolution. Final output samples the original JPEGs directly.
     // Landscape computes a crop and angular scale; a Photo Sphere keeps the
@@ -1253,9 +1345,12 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                     const int x=(ox+viewport.x)%width;
                     const Vec3f ray=rays.ray(x,y);Sample a,b,coherentCoverageFallback;candidates.clear();
                     bool coherentReference=referenceContext(ray);
+                    int jointPreferred=jointOwner(regional,ray);
                     for(int i=0;i<n;++i){
                         Sample p{i};
-                        const bool mapped=regionalSample(frames[i],regional.regions[i],ray,p,&regional.coherent[i]);
+                        const bool jointMapped=jointSample(regional,frames,i,ray,p);
+                        if(!jointMapped&&jointOld(regional,i,ray))continue;
+                        const bool mapped=jointMapped||(!jointMainContext(regional,i,ray)&&regionalSample(frames[i],regional.regions[i],ray,p,&regional.coherent[i]));
                         // A detector can mistake static machinery for a moving
                         // person. Never veto independently validated geometry
                         // with a low-pass *blend* exclusion mask.
@@ -1300,6 +1395,14 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                         // loss and structural agreement. Do not silently
                         // substitute a new seam just for a score fluctuation.
                         for(const auto& p:candidates)if(p.index==preferred){b=a;a=p;break;}
+                    }
+                    if(jointPreferred>=0){
+                        for(const auto& p:candidates)if(p.index==jointPreferred&&p.coherent){a=p;b=Sample();break;}
+                    }
+                    // Prefer independently verified side extension over
+                    // the original misplaced foreground if pixels are missing.
+                    if(a.index<0)for(int i=0;i<n;++i){
+                        Sample p{i};if(jointSample(regional,frames,i,ray,p,true)&&p.score>a.score)a=p;
                     }
                     // Ground placement can leave a hole despite true camera
                     // coverage. Never render the floor pole twice with conflicting
@@ -1364,11 +1467,26 @@ static Result compose(const std::vector<Frame>& frames,int width,const std::stri
                         if(id==a.index)result.sceneRepair.at<uchar>(oy,ox)=255;
                     }
                     const float band=ray[1]>.30f?.008f:.015f;
-                    if(a.coherent&&!subjectOwned&&b.index>=0&&!contaminated(b)){
+                    if(jointPreferred<0&&a.coherent&&!subjectOwned&&b.index>=0&&!contaminated(b)){
                         auto other=finalColor(sourceColor(b),gainFor(b,sourceColor(b)),!horizontalCrop);
                         float edge=std::min({a.x*frames[a.index].invW,a.y*frames[a.index].invH,1-a.x*frames[a.index].invW,1-a.y*frames[a.index].invH});
                         float alpha=(1-smooth(edge/.014f))*.72f*clamp01(1.f-norm(c-other)/80.f);
                         c=c*(1-alpha)+other*alpha;
+                    }
+                    // Smooth only the low-frequency colour of verified
+                    // floor-like boundary pixels, using a real alternate
+                    // photograph. Never average the engine or the rail geometry.
+                    if(a.joint&&jointPreferred>=0){
+                        float w=0.f;for(auto& plan:regional.jointForeground)w=std::max(w,sphere_joint_fg::featherWeight(plan,a.index,{a.x*frames[a.index].invW,a.y*frames[a.index].invH}));
+                        if(w>.005f){
+                            Sample bg;for(auto p:candidates)if(!p.coherent&&p.index!=a.index&&!contaminated(p)&&p.score>bg.score)bg=p;
+                            if(bg.index>=0){Vec3f ar=sampleLow(frames[a.index],low[a.index],a),br=sampleLow(frames[bg.index],low[bg.index],bg);
+                                Vec3f ca=finalColor(ar,gainFor(a,ar),true),cb=finalColor(br,gainFor(bg,br),true);
+                                Vec3f d=cb-ca;w*=clamp01(1.f-norm(d)/100.f);Vec3f adjusted=c+d*w;
+                                for(int k=0;k<3;++k)adjusted[k]=std::clamp(adjusted[k],0.f,255.f);
+                                c=finalHighlight(c,adjusted,true);
+                            }
+                        }
                     }
                     const bool blocked=contaminated(a);
                     if(!subjectOwned&&b.index>=0&&std::abs(a.score-b.score)<band&&(blocked||contaminated(b)))++excludedRows[oy];

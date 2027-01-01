@@ -48,7 +48,7 @@ jobs:
         run: |
           if [ ! -f /usr/include/opencv4/opencv2/video/tracking.hpp ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends libopencv-core-dev libopencv-imgproc-dev libopencv-calib3d-dev libopencv-video-dev
+            sudo apt-get install -y --no-install-recommends libopencv-core-dev libopencv-imgproc-dev libopencv-calib3d-dev libopencv-video-dev libopencv-features2d-dev
           fi
           g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_natural_tracks_test.cpp -o /tmp/natural-tracks-test -lopencv_video -lopencv_calib3d -lopencv_imgproc -lopencv_core
           /tmp/natural-tracks-test
@@ -67,6 +67,11 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_coherent_fit_test.cpp -o /tmp/sphere-coherent-test -lopencv_imgproc -lopencv_core
           /tmp/sphere-coherent-test
+
+      - name: Test joint foreground registration and protected source ownership
+        run: |
+          g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_joint_foreground_test.cpp -o /tmp/sphere-joint-test -lopencv_features2d -lopencv_calib3d -lopencv_imgproc -lopencv_core
+          /tmp/sphere-joint-test
 
       - name: Test Photo Sphere repair geometry
         run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/sphere_repair_math_test.cpp -o /tmp/sphere-repair-test && /tmp/sphere-repair-test
