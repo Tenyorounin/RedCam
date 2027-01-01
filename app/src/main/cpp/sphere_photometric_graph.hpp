@@ -70,25 +70,40 @@ inline double median(std::vector<float> v){
     auto m=v.begin()+v.size()/2;std::nth_element(v.begin(),m,v.end());return *m;
 }
 struct Result {
-    std::vector<Vec3f> gain;
+    std::vector<Vec3f> gain,castGain;
+    std::vector<Vec3i> castRef;
     std::vector<Vec3i> links;
     std::vector<int> brightnessLinks;
-    int pairs=0,independentChannelEdges=0,matchedEdges=0,matchedSamples=0;
+    int pairs=0,independentChannelEdges=0,matchedEdges=0,matchedSamples=0,severeCastFrames=0;
     std::string diagnostics()const{
         std::ostringstream out;out<<"{\"method\":\"final_overlap_independent_channels\",\"pairs\":"<<pairs
-            <<",\"independentChannelEdges\":"<<independentChannelEdges<<",\"matchedSurfaceEdges\":"<<matchedEdges<<",\"matchedSurfaceSamples\":"<<matchedSamples<<",\"frames\":[";
+            <<",\"severeCastFrames\":"<<severeCastFrames<<",\"independentChannelEdges\":"<<independentChannelEdges<<",\"matchedSurfaceEdges\":"<<matchedEdges<<",\"matchedSurfaceSamples\":"<<matchedSamples<<",\"frames\":[";
         for(size_t i=0;i<gain.size();++i){
             if(i)out<<",";
             out<<"{\"index\":"<<i<<",\"brightnessLinks\":"<<brightnessLinks[i]
                <<",\"channelLinksBGR\":["<<links[i][0]<<","<<links[i][1]<<","<<links[i][2]<<"],\"gainBGR\":["
-               <<gain[i][0]<<","<<gain[i][1]<<","<<gain[i][2]<<"],\"supported\":"<<(brightnessLinks[i]?"true":"false")<<"}";
+               <<gain[i][0]<<","<<gain[i][1]<<","<<gain[i][2]<<"],\"castGainBGR\":["<<castGain[i][0]<<","<<castGain[i][1]<<","<<castGain[i][2]<<"],\"supported\":"<<(brightnessLinks[i]?"true":"false")<<"}";
         }
         out<<"]}";return out.str();
     }
 };
+// A severe chromatic imbalance should not turn neutral or already
+// bright highlights green. Apply the measured extra correction only to
+// the deficient channel in pixels exhibiting that actual cast.
+inline Vec3f castAdjustedGain(Vec3f gain,Vec3f raw,Vec3f extra,Vec3i refs){
+    auto base=gain;
+    for(int c=0;c<3;++c){
+        int ref=refs[c];if(ref<0||ref>2||extra[c]<=1.f||raw[ref]<25.f||raw[c]<5.f)continue;
+        float ratio=raw[c]/std::max(1.f,raw[ref]);
+        float t=std::clamp((.83f-ratio)/.34f,0.f,1.f);t=t*t*(3.f-2.f*t);
+        float headroom=std::max(1.f,.91f*raw[ref]*base[ref]/std::max(1.f,raw[c]*base[c]));
+        gain[c]*=std::min(std::pow(extra[c],t),headroom);
+    }
+    return gain;
+}
 class Graph {
     int n;
-    struct Pair {std::vector<float> channel[3],matched[3];};
+    struct Pair {std::vector<float> channel[3],matched[3],chroma[3][3];};
     int matchedSamples=0;
     std::vector<Pair> pairs;
     static std::vector<double> solve(int n,const std::vector<Edge>& edges,const std::vector<double>& prior,double regularization){
@@ -110,7 +125,17 @@ public:
     explicit Graph(int count):n(count),pairs(size_t(count)*count){}
     void add(int i,int j,const Vec3f& a,const Vec3f& b,bool matched=false){
         if(i<0||j<0||i>=n||j>=n||i>=j)return;
-        if(matched)++matchedSamples;
+        if(matched){
+            ++matchedSamples;
+            // Contrast in a weak channel relative to a strong measured
+            // channel. Never use a clipped or near-black reference.
+            for(int c=0;c<3;++c)for(int ref=0;ref<3;++ref)if(c!=ref&&
+                a[c]>=8&&b[c]>=8&&a[c]<247&&b[c]<247&&a[ref]>=40&&b[ref]>=40&&
+                a[ref]<247&&b[ref]<247&&a[c]<.85f*a[ref]&&b[c]<.85f*b[ref]){
+                float d=std::log(b[c]/a[c])-std::log(b[ref]/a[ref]);
+                if(std::isfinite(d)&&std::abs(d)<1.65f)pairs[i*n+j].chroma[c][ref].push_back(d);
+            }
+        }
         // Independently reject clipped, nearly black and extreme samples.
         // Never recover missing colour by inventing a channel.
         for(int c=0;c<3;++c){
@@ -121,7 +146,7 @@ public:
         }
     }
     Result finish(const std::vector<Vec3f>& provisional={},const std::vector<int>& priority={})const{
-        Result r;r.gain.assign(n,Vec3f(1,1,1));r.links.assign(n,Vec3i(0,0,0));r.brightnessLinks.assign(n,0);
+        Result r;r.gain.assign(n,Vec3f(1,1,1));r.castGain.assign(n,Vec3f(1,1,1));r.castRef.assign(n,Vec3i(-1,-1,-1));r.links.assign(n,Vec3i(0,0,0));r.brightnessLinks.assign(n,0);
         r.matchedSamples=matchedSamples;if(n==0)return r;
         std::vector<Edge> all,channels[3];
         for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
@@ -167,6 +192,47 @@ public:
                 if(!r.brightnessLinks[i]&&provisional.size()==size_t(n))r.gain[i][c]=provisional[i][c];
             }
         }
+        // A clipped-colour scene can exceed the normal colour/exposure
+        // guard substantially. Keep the normal solver unchanged, then
+        // extend ONLY a weak measured channel on a proven severe cast.
+        // Match relative channel ratios to the less-cast source; do not
+        // globally white-balance the scene or darken its reference.
+        struct CastEdge {int a,b,c,ref;float raw,residual;};
+        std::vector<CastEdge> cast;
+        for(int i=0;i<n;++i)for(int j=i+1;j<n;++j)for(int c=0;c<3;++c)for(int ref=0;ref<3;++ref){
+            const auto& v=pairs[i*n+j].chroma[c][ref];if(v.size()<15)continue;
+            std::vector<float> train,test,dev;
+            for(size_t k=0;k<v.size();++k)(k%3==1?test:train).push_back(v[k]);
+            float m=float(median(train));for(float d:train)dev.push_back(std::abs(d-m));
+            if(median(dev)>.18)continue;dev.clear();for(float d:test)dev.push_back(std::abs(d-m));
+            if(test.size()<5||median(dev)>.24)continue;
+            float current=std::log((r.gain[i][c]/r.gain[i][ref])/(r.gain[j][c]/r.gain[j][ref]));
+            cast.push_back({i,j,c,ref,m,m-current});
+        }
+        std::vector<Vec3f> correction(n,Vec3f(0,0,0));std::vector<Vec3i> refId(n,Vec3i(-1,-1,-1));
+        for(auto e:cast)if(std::abs(e.raw)>.55f&&std::abs(e.residual)>.30f&&e.raw*e.residual>0){
+            int target=e.raw<0?e.b:e.a;float amount=.85f*std::abs(e.residual);
+            if(amount>correction[target][e.c]){correction[target][e.c]=amount;refId[target][e.c]=e.ref;}
+        }
+        // Carry the correction into immediately adjacent same-cast frames
+        // only where measured matches also support it. Stop at two hops;
+        // never extend it through a different illumination boundary.
+        for(int hop=0;hop<2;++hop){
+            auto next=correction;auto refs=refId;
+            for(auto e:cast)if(std::abs(e.raw)<.18f&&std::abs(e.residual)<.22f){
+                for(int dir:{0,1}){
+                    int from=dir?e.b:e.a,to=dir?e.a:e.b;
+                    if(refId[from][e.c]!=e.ref||correction[from][e.c]<.22f||correction[to][e.c]>.12f)continue;
+                    float amount=correction[from][e.c]+(dir?e.residual:-e.residual);
+                    if(amount>.18f){next[to][e.c]=std::min(amount,correction[from][e.c]+.08f);refs[to][e.c]=e.ref;}
+                }
+            }
+            correction.swap(next);refId.swap(refs);
+        }
+        for(int i=0;i<n;++i){bool changed=false;for(int c=0;c<3;++c)if(correction[i][c]>.18f){
+            r.castGain[i][c]=std::min(3.2f,r.gain[i][c]*std::exp(std::min(.9f,correction[i][c])))/r.gain[i][c];
+            r.castRef[i][c]=refId[i][c];changed=true;
+        }if(changed)++r.severeCastFrames;}
         return r;
     }
 };

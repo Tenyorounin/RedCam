@@ -219,9 +219,9 @@ object SphereStitcher {
         val start=android.os.SystemClock.elapsedRealtime()
         try {
             RelativeDepthEstimator(context).use { estimator ->
-                val lower=files.indices.filter{targetIds[it] in 0..8}
+                val lower=files.indices.filter{targetIds[it] in 0..18}
                 for((count,i) in lower.withIndex()){
-                    progress("AI: analysing ground surface ${count+1}/${lower.size}")
+                    progress("AI: analysing foreground and ground surfaces ${count+1}/${lower.size}")
                     var raw:Bitmap?=null
                     var upright:Bitmap?=null
                     try {

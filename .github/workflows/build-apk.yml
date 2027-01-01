@@ -63,6 +63,11 @@ jobs:
           g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_ring_calibration_test.cpp -o /tmp/sphere-ring-test -lopencv_calib3d -lopencv_core
           /tmp/sphere-ring-test
 
+      - name: Test coherent foreground geometry and severe colour casts
+        run: |
+          g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_coherent_fit_test.cpp -o /tmp/sphere-coherent-test -lopencv_imgproc -lopencv_core
+          /tmp/sphere-coherent-test
+
       - name: Test Photo Sphere repair geometry
         run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/sphere_repair_math_test.cpp -o /tmp/sphere-repair-test && /tmp/sphere-repair-test
 

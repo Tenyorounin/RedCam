@@ -2520,7 +2520,8 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                 panorama.latitude.push_back(std::asin(std::clamp(d[1],-1.,1.)));
             }
         }
-        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama,Vec3f(float(chartGravity[0]),float(chartGravity[1]),float(chartGravity[2])),finalAlignmentLinks);
+        std::vector<Mat> renderDepth;for(int i:included)renderDepth.push_back(aiDepth[i]);
+        auto composed=sphere_render::compose(renderFrames,width,subjectModel?str(env,subjectModel):std::string(),upperProposal,lowerProposal,reportStage,true,nadirDepth,aiCleanupRequested&&!horizontalPanorama,useOriginals?&panorama:nullptr,horizontalPanorama,Vec3f(float(chartGravity[0]),float(chartGravity[1]),float(chartGravity[2])),finalAlignmentLinks,renderDepth);
         if(horizontalPanorama)width=composed.chartWidth;
         else {
             std::ofstream resolution(diagnosticRoot+"/sphere-resolution.json");
