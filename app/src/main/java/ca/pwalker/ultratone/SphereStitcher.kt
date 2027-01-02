@@ -326,7 +326,24 @@ object SphereStitcher {
             report.put("jointSurfaceRequested",jointSurface).put("surfaceAiRequested",jointSurface&&options.aiSurfaceOpenCv)
             val depthMaps=if(jointSurface&&options.aiSurfaceOpenCv)
                 sphereSurfaceDepth(files,targetLabels,context,progress,report) else FloatArray(0)
-            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,grouped,measuredDirections,groundCalibration,maxIterations,subjectModel,jointSurface,depthMaps,visualRequested&&context!=null,horizontalPanorama,mode.nativeAxis,panoramaGravity,SphereNative.StageReporter{message->progress(message)})
+            // Always attempt learned correction for Photo Sphere, including ZIP reprocessing.
+            // No preference or developer toggle may disable an installed model.
+            val udisRequested=!horizontalPanorama
+            val udis=if(udisRequested&&context!=null){
+                // Verify and unpack the APK asset on this background worker, never in the viewfinder.
+                try{UdisModelStore.ensureBundled(context)}catch(e:Exception){report.put("udisBundleError",e.message?:e.javaClass.simpleName)}
+                catch(e:OutOfMemoryError){report.put("udisBundleError","Insufficient memory")}
+                if(UdisModelStore.ready(context)){
+                    try{UdisModel(context)}catch(e:Exception){report.put("udisModelError",e.message?:e.javaClass.simpleName);null}
+                    catch(e:OutOfMemoryError){report.put("udisModelError","Insufficient memory");null}
+                }else null
+            }else null
+            if(udisRequested&&udis==null&&!report.has("udisModelError"))
+                report.put("udisModelError","No verified UDIS++ model installed")
+            report.put("udisRequested",udisRequested).put("udisModelReady",udis!=null).put("udisVariant",udis?.variant?.label?:"none")
+            try {
+            SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,grouped,measuredDirections,groundCalibration,maxIterations,subjectModel,jointSurface,depthMaps,visualRequested&&context!=null,horizontalPanorama,mode.nativeAxis,panoramaGravity,udis?.let { model -> SphereNative.UdisPredictor { a,b -> try{ model.predict(a,b) }catch(e:Exception){FloatArray(0)}catch(e:OutOfMemoryError){FloatArray(0)} } },SphereNative.StageReporter{message->progress(message)})
+            } finally { udis?.close() }
             val native=JSONObject(nativeReport.readText())
             val used=native.getJSONArray("included")
             check(used.length()>0&&(!horizontalPanorama||used.length()==files.size)){"OpenCV did not produce usable camera geometry"}

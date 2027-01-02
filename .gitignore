@@ -2,3 +2,6 @@
 **/build/
 app/src/main/assets/fused_model_uint8_256.onnx
 app/src/main/assets/fused_model_uint8_256.onnx.download
+
+# Private derived UDIS++ weights (not committed)
+/app/src/main/assets/udis/UltraTone-UDISpp-Lite-models.zip

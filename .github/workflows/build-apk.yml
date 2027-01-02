@@ -2,7 +2,7 @@ name: Build UltraTone release APK
 
 on:
   push:
-    branches: [main, feature/photo-sphere, feature/lightcycle-geometry-experiment]
+    branches: [main, feature/photo-sphere, feature/lightcycle-geometry-experiment, feature/udis-android, feature/udis-lite, feature/udis-331-baseline]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -30,7 +30,7 @@ jobs:
           log-accepted-android-sdk-licenses: false
 
       - name: Install Android SDK 35
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
@@ -48,7 +48,7 @@ jobs:
         run: |
           if [ ! -f /usr/include/opencv4/opencv2/video/tracking.hpp ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends libopencv-core-dev libopencv-imgproc-dev libopencv-calib3d-dev libopencv-video-dev
+            sudo apt-get install -y --no-install-recommends libopencv-core-dev libopencv-imgproc-dev libopencv-calib3d-dev libopencv-video-dev libopencv-features2d-dev
           fi
           g++ -std=c++17 -O2 -I/usr/include/opencv4 app/src/test/cpp/sphere_natural_tracks_test.cpp -o /tmp/natural-tracks-test -lopencv_video -lopencv_calib3d -lopencv_imgproc -lopencv_core
           /tmp/natural-tracks-test
@@ -66,6 +66,9 @@ jobs:
       - name: Test Photo Sphere repair geometry
         run: g++ -std=c++17 -Wall -Wextra -Werror app/src/test/cpp/sphere_repair_math_test.cpp -o /tmp/sphere-repair-test && /tmp/sphere-repair-test
 
+      - name: Test UDIS++ native geometry
+        run: g++ -std=c++17 -O2 -Wall -Wextra -Werror app/src/test/cpp/udis_geometry_test.cpp -o /tmp/udis-test && /tmp/udis-test
+
       - name: Verify colour rendering and build UltraTone release APK
         run: gradle --no-daemon :app:testReleaseUnitTest :app:assembleRelease
 
@@ -78,6 +81,7 @@ jobs:
           assert len(catalog["looks"]) == 20
           apk = pathlib.Path("app/build/outputs/apk/release/app-arm64-v8a-release.apk")
           with zipfile.ZipFile(apk) as archive:
+              assert "lib/arm64-v8a/libsphere_native.so" in archive.namelist(), "Native sphere library missing"
               for source in root.iterdir():
                   if source.is_file():
                       assert archive.read("assets/builtin_luts/" + source.name) == source.read_bytes(), source.name

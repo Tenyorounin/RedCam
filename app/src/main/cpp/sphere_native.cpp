@@ -17,6 +17,7 @@
 #include "sphere_panorama_crop.hpp"
 #include "sphere_panorama_axis.hpp"
 #include "sphere_panorama_level.hpp"
+#include "udis_sphere.hpp"
 using namespace cv;
 using namespace cv::detail;
 static std::string str(JNIEnv* e,jstring s){const char* p=e->GetStringUTFChars(s,nullptr);std::string v(p);e->ReleaseStringUTFChars(s,p);return v;}
@@ -1729,8 +1730,22 @@ static bool inImage(const Point2f& p,const Size& size){
     return std::isfinite(p.x)&&std::isfinite(p.y)&&p.x>=0&&p.x<=size.width-1&&p.y>=0&&p.y<=size.height-1;
 }
 
+extern "C" JNIEXPORT jfloatArray JNICALL Java_ca_pwalker_ultratone_SphereNative_udisWarpFeatures(
+        JNIEnv* env,jobject,jfloatArray feature,jfloatArray homography){
+    try{
+        constexpr int n=512*64*64;
+        if(env->GetArrayLength(feature)!=n||env->GetArrayLength(homography)!=8)throw std::runtime_error("Invalid UDIS++ feature input");
+        std::vector<float> in(n),out(n);float h[8];
+        env->GetFloatArrayRegion(feature,0,n,in.data());env->GetFloatArrayRegion(homography,0,8,h);
+        udis::warpFeatures(in.data(),h,out.data());
+        jfloatArray result=env->NewFloatArray(n);
+        if(result)env->SetFloatArrayRegion(result,0,n,out.data());
+        return result;
+    }catch(const std::exception& e){auto c=env->FindClass("java/lang/IllegalStateException");if(c)env->ThrowNew(c,e.what());return nullptr;}
+}
+
 extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchPanorama(
-        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jboolean horizontalPanorama,jint panoramaAxis,jfloatArray panoramaGravity,jobject stageReporter) {
+        JNIEnv* env,jobject,jobjectArray paths,jint width,jstring output,jstring reportPath,jbyteArray matchingMask,jbyteArray expectedMask,jintArray targetLabels,jboolean groupedRequested,jfloatArray recordedDirections,jfloatArray groundCalibration,jint maxIterations,jstring subjectModel,jboolean jointSurfaceRequested,jfloatArray relativeDepthMaps,jboolean aiCleanupRequested,jboolean horizontalPanorama,jint panoramaAxis,jfloatArray panoramaGravity,jobject udisPredictor,jobject stageReporter) {
     try {
         const int n=env->GetArrayLength(paths);
         if(n<2 || width<2 || width%2 || panoramaAxis<0 || panoramaAxis>2) throw std::runtime_error("Invalid panorama inputs");
@@ -2357,6 +2372,45 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                     int a=index[p.a],b=index[p.b];if(a>b){std::swap(a,b);for(auto& t:p.points)std::swap(t.first,t.second);}
                     finalAlignmentLinks.push_back({a,b,std::move(p.points)});
                 }
+            }
+            if(udisPredictor){
+                int attempted=0,accepted=0,points=0;
+                try{
+                    auto cls=env->GetObjectClass(udisPredictor);
+                    auto method=env->GetMethodID(cls,"predict","([F[F)[F");env->DeleteLocalRef(cls);
+                    if(env->ExceptionCheck()){env->ExceptionClear();method=nullptr;}
+                    if(method){
+                        auto pairs=sceneVerified;
+                        std::sort(pairs.begin(),pairs.end(),[](const auto& a,const auto& b){return a.points.size()>b.points.size();});
+                        std::vector<int> idx(n,-1);for(size_t k=0;k<included.size();k++)idx[included[k]]=int(k);
+                        std::set<int> visited;
+                        // Bounded, diverse verified pairs. No independently warped
+                        // photograph is substituted for a spherical source frame.
+                        for(int pass=0;pass<2&&attempted<8;pass++)for(const auto& pair:pairs){
+                            if(attempted>=8)break;
+                            if(pair.a<0||pair.b<0||pair.a>=n||pair.b>=n||idx[pair.a]<0||idx[pair.b]<0||pair.points.size()<12)continue;
+                            if(visited.count(pair.a)&&visited.count(pair.b))continue;
+                            if(pass==0&&visited.count(pair.a)+visited.count(pair.b)>0)continue;
+                            visited.insert(pair.a);visited.insert(pair.b);attempted++;
+                            reportStage("UDIS++: verifying overlap "+std::to_string(attempted)+"/8");
+                            try {
+                                auto a=udis_sphere::normalized(images[pair.a]),b=udis_sphere::normalized(images[pair.b]);
+                                auto motion=udis_sphere::predict(env,udisPredictor,method,a,b);
+                                if(motion.empty())continue;
+                                auto p=udis_sphere::corroborated(a,b,motion.data(),pair.points);
+                                if(p.empty())continue;
+                                int i=idx[pair.a],j=idx[pair.b];
+                                if(i>j){std::swap(i,j);for(auto& t:p)std::swap(t.first,t.second);}
+                                points+=int(p.size());accepted++;
+                                auto link=std::find_if(finalAlignmentLinks.begin(),finalAlignmentLinks.end(),[&](const auto& l){return l.a==i&&l.b==j;});
+                                if(link!=finalAlignmentLinks.end())link->points.insert(link->points.end(),p.begin(),p.end());
+                                else finalAlignmentLinks.push_back({i,j,std::move(p)});
+                            }catch(const std::exception&){}
+                        }
+                    }
+                }catch(const std::exception&){}
+                std::ofstream f(diagnosticRoot+"/udis.json");
+                f<<"{\"model\":\"UDIS++\",\"attemptedPairs\":"<<attempted<<",\"acceptedPairs\":"<<accepted<<",\"corroboratedPoints\":"<<points<<",\"independentPairSeamsDisabled\":true}";
             }
             sceneThumbs.clear();sceneCameras.clear();sceneVerified.clear();sceneNatural.clear();
         }
