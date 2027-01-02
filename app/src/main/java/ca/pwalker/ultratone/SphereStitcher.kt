@@ -19,7 +19,7 @@ object SphereStitcher {
     data class Options(val fastPreview:Boolean=false,val diagnostics:Boolean=true,
         val aiGapCleanup:Boolean=true,val boundedOpenCvSolve:Boolean=true,
         val groupedOpenCv:Boolean=true,val jointSurfaceOpenCv:Boolean=true,
-        val aiSurfaceOpenCv:Boolean=true,val udisExperimental:Boolean=false)
+        val aiSurfaceOpenCv:Boolean=true)
     private enum class Dataset(val metadata:String,val nativeAxis:Int){
         SPHERE("photo_sphere",0),HORIZONTAL("horizontal_panorama",0),
         VERTICAL("vertical_panorama",1),IMPORTED("imported_panorama",2);
@@ -326,11 +326,16 @@ object SphereStitcher {
             report.put("jointSurfaceRequested",jointSurface).put("surfaceAiRequested",jointSurface&&options.aiSurfaceOpenCv)
             val depthMaps=if(jointSurface&&options.aiSurfaceOpenCv)
                 sphereSurfaceDepth(files,targetLabels,context,progress,report) else FloatArray(0)
-            val udis=if(options.udisExperimental&&!horizontalPanorama&&context!=null){
+            // Always attempt learned correction for Photo Sphere, including ZIP reprocessing.
+            // No preference or developer toggle may disable an installed model.
+            val udisRequested=!horizontalPanorama
+            val udis=if(udisRequested&&context!=null&&UdisModelStore.ready(context)){
                 try{UdisModel(context)}catch(e:Exception){report.put("udisModelError",e.message);null}
                 catch(e:OutOfMemoryError){report.put("udisModelError","Insufficient memory");null}
             }else null
-            report.put("udisRequested",options.udisExperimental).put("udisModelReady",udis!=null).put("udisVariant",udis?.variant?.label?:"none")
+            if(udisRequested&&udis==null&&!report.has("udisModelError"))
+                report.put("udisModelError","No verified UDIS++ model installed")
+            report.put("udisRequested",udisRequested).put("udisModelReady",udis!=null).put("udisVariant",udis?.variant?.label?:"none")
             try {
             SphereNative.stitchPanorama(files.map{it.absolutePath}.toTypedArray(),width,out.absolutePath,nativeReport.absolutePath,mask,expectedMask,targetLabels,grouped,measuredDirections,groundCalibration,maxIterations,subjectModel,jointSurface,depthMaps,visualRequested&&context!=null,horizontalPanorama,mode.nativeAxis,panoramaGravity,udis?.let { model -> SphereNative.UdisPredictor { a,b -> try{ model.predict(a,b) }catch(e:Exception){FloatArray(0)}catch(e:OutOfMemoryError){FloatArray(0)} } },SphereNative.StageReporter{message->progress(message)})
             } finally { udis?.close() }

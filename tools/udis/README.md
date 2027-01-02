@@ -13,11 +13,11 @@ python tools/udis/export.py upstream warp.pth composition.pth converted
 
 The exporter compares original PyTorch network forward to the exported FP32 graph, including the C++ homography feature sampler through ctypes. It uses the authors' Carpark-DHW sample, not random weights. The reference manifest records actual max absolute errors and graph hashes. The model pack contains the three ONNX files, manifest, original license and attribution. Android accepts only the exact graph hashes used in the reference run, so a re-export with different tool versions may need separately verified hashes.
 
-The optional model pack is installed through DEV / Install UDIS++ model ZIP; then enable the correction in DEV. It stays off by default. The global/local graphs use the original ResNet feature stages and regression weights, normalized 3x3 patch dot-products in place of dynamic convolution, and full learned 13x13 mesh offsets. The C++ port solves DLT and TPS using pivoted linear solves; boundary sampling follows original PyTorch code. The learned composition mask is separately callable for a registered pair. The 360-degree sphere retains its existing independently validated spherical geometry and seam system; pair masks are not globally consistent.
+Install the model pack once through DEV / Install UDIS++ model ZIP. The verified model automatically participates in every Photo Sphere stitch and reprocess, including upgrades from builds where correction was off. If no pack is installed, or inference cannot finish, the existing OpenCV pipeline remains available. The global/local graphs use the original ResNet feature stages and regression weights, normalized 3x3 patch dot-products in place of dynamic convolution, and full learned 13x13 mesh offsets. The C++ port solves DLT and TPS using pivoted linear solves; boundary sampling follows original PyTorch code. The learned composition mask is separately callable for a registered pair. The 360-degree sphere retains its existing independently validated spherical geometry and seam system; pair masks are not globally consistent.
 
 The correction evaluates a bounded number of already verified overlaps. The predicted TPS correspondences must agree with original feature tracks, have a non-folding local Jacobian, and pass image-patch validation before contributing to the existing regional fit. It never replaces source photographs or changes global camera geometry directly. See udis.json in diagnostics for attempted/accepted pairs and point counts. It does not perform UDIS++'s optional test-time gradient-based warp adaptation; that upstream procedure trains the network per pair and is not part of the frozen inference model.
 
-No claim of photo quality, device inference time, or memory footprint is made by the numerical parity test. Use the disabled mode as a control.
+No claim of photo quality, device inference time, or memory footprint is made by the numerical parity test. For an OpenCV-only control, use an installation without a model pack.
 
 ## Lite experimental warp pack (20 MB budget)
 
@@ -37,11 +37,10 @@ python tools/udis/train_lite.py upstream warp.pth /private/frames converted-lite
 ```
 
 The private training images and activation cache should not be committed.
-Install the Lite ZIP via the existing DEV import, choose Lite and enable the
-experimental correction. Existing FP32 installation remains supported. Both
+Install the Lite ZIP via the existing DEV import; the selected model participates automatically. Existing FP32 installation remains supported. Both
 models use the same native geometry and original overlap/patch rejection gates.
 This model is **not numerically equivalent** to the reference: difficult
-held-out overlaps can yield large differences. It is not enabled by default;
+held-out overlaps can yield large differences. The existing validation gates still reject unsupported predictions;
 representative device and visual quality testing are still needed. The saved
 manifest lists teacher comparison and independent SIFT/homography residual
 checks (the latter are a proxy for, not the complete Android acceptance gate).

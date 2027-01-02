@@ -118,7 +118,7 @@ internal object SphereProcessingJob {
 }
 
 private class SphereProcessingWorker(private val context:Context, private val stage:(String)->Unit){
-    private val options=SphereStitcher.Options(udisExperimental=UdisModelStore.enabled(context))
+    private val options=SphereStitcher.Options()
     private val prefs=context.getSharedPreferences("SphereCaptureActivity",Context.MODE_PRIVATE)
     private val cacheDir get()=context.cacheDir
     private val filesDir get()=context.filesDir

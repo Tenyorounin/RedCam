@@ -80,7 +80,6 @@ internal object UdisModelStore {
         "warp-local.onnx" to "48423c3daed72c3da54d95487ea9d97fde9faa6c007d3f06da46d2bc2bfd111a"
     )
     private fun hashes(variant:Variant)=if(variant==Variant.LITE)lite else reference
-    private const val PREF="udisExperimental"
     private const val MODEL_PREF="udisModelVariant"
     private fun prefs(context:Context)=context.getSharedPreferences("SphereCaptureActivity",Context.MODE_PRIVATE)
     fun root(context:Context,variant:Variant)=File(context.filesDir,variant.dir)
@@ -90,8 +89,6 @@ internal object UdisModelStore {
         return selected?.takeIf{ready(context,it)} ?: Variant.values().firstOrNull{ready(context,it)}
     }
     fun ready(context:Context)=active(context)!=null
-    fun enabled(context:Context)=ready(context)&&prefs(context).getBoolean(PREF,false)
-    fun setEnabled(context:Context,enabled:Boolean){prefs(context).edit().putBoolean(PREF,enabled&&ready(context)).apply()}
     fun select(context:Context,variant:Variant){require(ready(context,variant));prefs(context).edit().putString(MODEL_PREF,variant.name).apply()}
     private fun digest(file:File):String {
         val md=MessageDigest.getInstance("SHA-256")

@@ -236,7 +236,7 @@ class MainActivity : ComponentActivity() {
             val app=applicationContext
             Thread {
                 val result=runCatching{UdisModelStore.install(app,uri)}
-                runOnUiThread{if(!isDestroyed)message(if(result.isSuccess)"UDIS++ "+result.getOrNull()?.label+" installed; enable it in DEV" else "UDIS++ install failed: "+result.exceptionOrNull()?.message)}
+                runOnUiThread{if(!isDestroyed)message(if(result.isSuccess)"UDIS++ "+result.getOrNull()?.label+" installed; used automatically in Photo Sphere" else "UDIS++ install failed: "+result.exceptionOrNull()?.message)}
             }.start()
         }
     }
@@ -1830,19 +1830,14 @@ class MainActivity : ComponentActivity() {
         if(sphere)sphereSession.setMenuOpen(true)
         var chosen=false
         android.app.AlertDialog.Builder(this).setTitle("DEV · Build ${getString(R.string.ultratone_build_number)}")
-            .setItems(arrayOf("Reprocess ZIP","Install UDIS++ model ZIP","UDIS++ correction: "+(if(UdisModelStore.enabled(this))"ON" else "OFF"),"UDIS++ model: "+(UdisModelStore.active(this)?.label?:"not installed"))){_,which->
-                if(which==3){
+            .setItems(arrayOf("Reprocess ZIP","Install UDIS++ model ZIP","UDIS++ model: "+(UdisModelStore.active(this)?.let{it.label+" (automatic)"}?:"not installed"))){_,which->
+                if(which==2){
                     val installed=UdisModelStore.Variant.values().filter{UdisModelStore.ready(this,it)}
                     if(installed.size<2)message(if(installed.isEmpty())"Install a verified model ZIP" else "Only "+installed[0].label+" is installed")
                     else {
                         val next=installed.first{it!=UdisModelStore.active(this)}
                         UdisModelStore.select(this,next);message("UDIS++ "+next.label+" selected")
                     }
-                    return@setItems
-                }
-                if(which==2){
-                    if(UdisModelStore.ready(this)){UdisModelStore.setEnabled(this,!UdisModelStore.enabled(this));message(if(UdisModelStore.enabled(this))"Experimental UDIS++ enabled" else "UDIS++ disabled")}
-                    else message("Install the verified UDIS++ model ZIP first")
                     return@setItems
                 }
                 if(which==1){
