@@ -111,6 +111,13 @@ tasks.named("preBuild").configure { dependsOn(downloadPortraitDepthModel,downloa
 android {
     namespace = "ca.pwalker.ultratone"
     compileSdk = 35
+    ndkVersion = "27.2.12479018"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
 
     defaultConfig {
         applicationId = "ca.pwalker.ultratone"
@@ -118,6 +125,7 @@ android {
         targetSdk = 35
         versionCode = 69
         versionName = "1.1.0"
+        externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
         // Identify the installed CI build without changing release version or signing.
         resValue("string", "ultratone_build_number", System.getenv("GITHUB_RUN_NUMBER") ?: "local")
     }

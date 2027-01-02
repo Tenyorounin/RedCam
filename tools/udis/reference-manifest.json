@@ -1,0 +1,16 @@
+{
+  "upstream": "b4158950ab1411268c67a48169ba732a19d399d0",
+  "checkpoint_sha256": [
+    "672064b8480812a148ef68457b6a4154ddbf65a213cbb2d58d7afa879486c0da",
+    "0a90ea26ed562a58963b5de193031d647ce9e930bcb9ed32f06bd93e3c594cf0"
+  ],
+  "global_max_abs": 0.0015869140625,
+  "native_feature_warp_max_abs": 4.398822784423828e-05,
+  "local_max_abs": 0.014921188354492188,
+  "composition_max_abs": 1.0192394256591797e-05,
+  "models": {
+    "warp-global.onnx": "7e4eda3bfae4a564073374874d59e9548b7599756782399231dc3bbe9427ece6",
+    "warp-local.onnx": "dd4222d81cdf86c50332a1c9696125bb7dbe7aa7ddd003de3271f2d291c5aad0",
+    "composition.onnx": "c774451bfb5866c3e107c81724f23cb53d99897ec035a35b891d7eb6dff1ce21"
+  }
+}

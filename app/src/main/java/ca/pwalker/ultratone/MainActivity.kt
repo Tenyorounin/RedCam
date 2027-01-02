@@ -231,6 +231,15 @@ class MainActivity : ComponentActivity() {
     private val sphereBackCallback=object: androidx.activity.OnBackPressedCallback(false){
         override fun handleOnBackPressed(){ requestSphereBack() }
     }
+    private val udisModelPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri ->
+        if(uri!=null){
+            val app=applicationContext
+            Thread {
+                val result=runCatching{UdisModelStore.install(app,uri)}
+                runOnUiThread{if(!isDestroyed)message(if(result.isSuccess)"UDIS++ model installed; enable it in DEV" else "UDIS++ install failed: "+result.exceptionOrNull()?.message)}
+            }.start()
+        }
+    }
     private val sphereZipPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri ->
         if(uri!=null&&!isBusy&&!longExposureHoldActive&&!isSweepMode())
             enterSphereMode(zip=uri)
@@ -1821,7 +1830,16 @@ class MainActivity : ComponentActivity() {
         if(sphere)sphereSession.setMenuOpen(true)
         var chosen=false
         android.app.AlertDialog.Builder(this).setTitle("DEV · Build ${getString(R.string.ultratone_build_number)}")
-            .setItems(arrayOf("Reprocess ZIP")){_,_->
+            .setItems(arrayOf("Reprocess ZIP","Install UDIS++ model ZIP","UDIS++ correction: "+(if(UdisModelStore.enabled(this))"ON" else "OFF"))){_,which->
+                if(which==2){
+                    if(UdisModelStore.ready(this)){UdisModelStore.setEnabled(this,!UdisModelStore.enabled(this));message(if(UdisModelStore.enabled(this))"Experimental UDIS++ enabled" else "UDIS++ disabled")}
+                    else message("Install the verified UDIS++ model ZIP first")
+                    return@setItems
+                }
+                if(which==1){
+                    udisModelPicker.launch(arrayOf("application/zip","application/octet-stream"))
+                    return@setItems
+                }
                 chosen=true
                 if(isSweepMode()){
                     sphereSession.requestLeave{leaveSphereMode(previousSphereMode);sphereZipPicker.launch(arrayOf("application/zip","application/octet-stream"))}
