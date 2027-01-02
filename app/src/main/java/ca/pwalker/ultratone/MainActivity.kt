@@ -1830,10 +1830,10 @@ class MainActivity : ComponentActivity() {
         if(sphere)sphereSession.setMenuOpen(true)
         var chosen=false
         android.app.AlertDialog.Builder(this).setTitle("DEV · Build ${getString(R.string.ultratone_build_number)}")
-            .setItems(arrayOf("Reprocess ZIP","Install UDIS++ model ZIP","UDIS++ model: "+(UdisModelStore.active(this)?.let{it.label+" (automatic)"}?:"not installed"))){_,which->
+            .setItems(arrayOf("Reprocess ZIP","Install UDIS++ model ZIP","UDIS++ model: "+(UdisModelStore.active(this)?.let{it.label+" (automatic)"}?:if(UdisModelStore.bundledAvailable(this))"Lite (bundled, automatic)" else "not installed"))){_,which->
                 if(which==2){
                     val installed=UdisModelStore.Variant.values().filter{UdisModelStore.ready(this,it)}
-                    if(installed.size<2)message(if(installed.isEmpty())"Install a verified model ZIP" else "Only "+installed[0].label+" is installed")
+                    if(installed.size<2)message(if(installed.isEmpty())(if(UdisModelStore.bundledAvailable(this))"Bundled Lite installs automatically when stitching" else "Install a verified model ZIP") else "Only "+installed[0].label+" is installed")
                     else {
                         val next=installed.first{it!=UdisModelStore.active(this)}
                         UdisModelStore.select(this,next);message("UDIS++ "+next.label+" selected")

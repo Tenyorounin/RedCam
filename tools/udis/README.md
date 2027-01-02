@@ -44,3 +44,25 @@ held-out overlaps can yield large differences. The existing validation gates sti
 representative device and visual quality testing are still needed. The saved
 manifest lists teacher comparison and independent SIFT/homography residual
 checks (the latter are a proxy for, not the complete Android acceptance gate).
+
+## One-install private Lite APK
+
+The app automatically verifies and extracts the embedded Lite ZIP on its first
+Photo Sphere processing job, with no manual model install. The existing DEV
+model importer remains available for reference and future model test packs.
+No asset extraction is done on the camera/UI thread.
+
+For an authorized private build, either put the exact Lite model ZIP at
+`app/src/main/assets/udis/UltraTone-UDISpp-Lite-models.zip` before running
+Gradle, or use `bundle_apk.py` to package it in a successfully built CI APK.
+The latter verifies the model graph SHA-256 checksums, preserves every
+non-signature APK entry, realigns using Android SDK build-tools 35 and re-signs
+with the existing project key, then verifies the original signing certificate
+and final package contents. Its signed output is the one-install APK. The
+public CI artifact is the model-free base build, as redistribution permission
+for the derived pretrained weights has not been independently confirmed.
+
+```
+python tools/udis/bundle_apk.py base.apk UltraTone-UDISpp-Lite-models.zip UltraTone-bundled.apk \
+  --build-tools "$ANDROID_HOME/build-tools/35.0.0" --keystore app/ultratone-ci-debug.keystore
+```

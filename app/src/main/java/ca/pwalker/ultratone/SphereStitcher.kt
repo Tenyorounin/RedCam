@@ -329,9 +329,14 @@ object SphereStitcher {
             // Always attempt learned correction for Photo Sphere, including ZIP reprocessing.
             // No preference or developer toggle may disable an installed model.
             val udisRequested=!horizontalPanorama
-            val udis=if(udisRequested&&context!=null&&UdisModelStore.ready(context)){
-                try{UdisModel(context)}catch(e:Exception){report.put("udisModelError",e.message);null}
-                catch(e:OutOfMemoryError){report.put("udisModelError","Insufficient memory");null}
+            val udis=if(udisRequested&&context!=null){
+                // Verify and unpack the APK asset on this background worker, never in the viewfinder.
+                try{UdisModelStore.ensureBundled(context)}catch(e:Exception){report.put("udisBundleError",e.message?:e.javaClass.simpleName)}
+                catch(e:OutOfMemoryError){report.put("udisBundleError","Insufficient memory")}
+                if(UdisModelStore.ready(context)){
+                    try{UdisModel(context)}catch(e:Exception){report.put("udisModelError",e.message?:e.javaClass.simpleName);null}
+                    catch(e:OutOfMemoryError){report.put("udisModelError","Insufficient memory");null}
+                }else null
             }else null
             if(udisRequested&&udis==null&&!report.has("udisModelError"))
                 report.put("udisModelError","No verified UDIS++ model installed")

@@ -6,6 +6,7 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.net.Uri
 import java.io.File
+import java.io.InputStream
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
@@ -65,7 +66,7 @@ internal class UdisModel(private val context:Context):AutoCloseable {
     override fun close(){try{composition?.close()}finally{try{local.close()}finally{global.close()}}}
 }
 
-/** Models are deliberately separate from the signed APK; install once, offline. */
+/** Signed APK carries the verified Lite pack. Extract on the first background stitch. */
 internal object UdisModelStore {
     enum class Variant(val label:String,val dir:String) {
         LITE("Lite","udis-lite-v1"), FP32("FP32 reference","udis-fp32-b415895")
@@ -81,6 +82,7 @@ internal object UdisModelStore {
     )
     private fun hashes(variant:Variant)=if(variant==Variant.LITE)lite else reference
     private const val MODEL_PREF="udisModelVariant"
+    private const val BUNDLED_LITE="udis/UltraTone-UDISpp-Lite-models.zip"
     private fun prefs(context:Context)=context.getSharedPreferences("SphereCaptureActivity",Context.MODE_PRIVATE)
     fun root(context:Context,variant:Variant)=File(context.filesDir,variant.dir)
     fun ready(context:Context,variant:Variant)=hashes(variant).keys.all{File(root(context,variant),it).isFile}&&File(root(context,variant),"verified").isFile
@@ -95,14 +97,30 @@ internal object UdisModelStore {
         file.inputStream().use { input -> val b=ByteArray(64*1024);while(true){val n=input.read(b);if(n<0)break;md.update(b,0,n)} }
         return md.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
     }
+    fun bundledAvailable(context:Context)=runCatching {
+        context.assets.list("udis")?.contains("UltraTone-UDISpp-Lite-models.zip")==true
+    }.getOrDefault(false)
+    @Synchronized fun ensureBundled(context:Context):Boolean {
+        if(ready(context,Variant.LITE))return true
+        if(!bundledAvailable(context))return false
+        context.assets.open(BUNDLED_LITE).use { input ->
+            check(installPack(context,input,Variant.LITE)==Variant.LITE)
+        }
+        return true
+    }
     @Synchronized fun install(context:Context,uri:Uri):Variant {
+        return (context.contentResolver.openInputStream(uri)?:error("Cannot read model ZIP")).use { input ->
+            installPack(context,input,null).also{select(context,it)}
+        }
+    }
+    private fun installPack(context:Context,input:InputStream,requiredVariant:Variant?):Variant {
         val tmp=File(context.filesDir,"udis-import-tmp")
         tmp.deleteRecursively();check(tmp.mkdirs())
         try {
             val found=mutableMapOf<String,String>()
             var entries=0
             var total=0L
-            ZipInputStream(context.contentResolver.openInputStream(uri)?:error("Cannot read model ZIP")).use { zip ->
+            ZipInputStream(input).use { zip ->
                 while(true){
                     val entry=zip.nextEntry?:break
                     require(++entries<=12){"Unexpected model archive"}
@@ -124,6 +142,7 @@ internal object UdisModelStore {
                 }
             }
             val variant=Variant.values().firstOrNull{found==hashes(it)}?:error("Model ZIP checksum mismatch or incomplete pack")
+            require(requiredVariant==null||variant==requiredVariant){"Wrong bundled model variant"}
             if(variant==Variant.LITE)require(total<=20_000_000L){"Lite pack exceeds 20 MB"}
             val root=root(context,variant)
             if(!ready(context,variant)){
@@ -131,7 +150,6 @@ internal object UdisModelStore {
                 root.deleteRecursively()
                 check(tmp.renameTo(root)){"Could not install model pack"}
             }
-            select(context,variant)
             return variant
         }finally{tmp.deleteRecursively()}
     }
