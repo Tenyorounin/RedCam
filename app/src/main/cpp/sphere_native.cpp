@@ -2410,7 +2410,7 @@ extern "C" JNIEXPORT void JNICALL Java_ca_pwalker_ultratone_SphereNative_stitchP
                     }
                 }catch(const std::exception&){}
                 std::ofstream f(diagnosticRoot+"/udis.json");
-                f<<"{\"model\":\"UDIS++ FP32\",\"attemptedPairs\":"<<attempted<<",\"acceptedPairs\":"<<accepted<<",\"corroboratedPoints\":"<<points<<",\"independentPairSeamsDisabled\":true}";
+                f<<"{\"model\":\"UDIS++\",\"attemptedPairs\":"<<attempted<<",\"acceptedPairs\":"<<accepted<<",\"corroboratedPoints\":"<<points<<",\"independentPairSeamsDisabled\":true}";
             }
             sceneThumbs.clear();sceneCameras.clear();sceneVerified.clear();sceneNatural.clear();
         }

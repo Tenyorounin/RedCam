@@ -1,0 +1,302 @@
+{
+  "model": "UDIS++ Lite (experimental)",
+  "teacher_sha256": "672064b8480812a148ef68457b6a4154ddbf65a213cbb2d58d7afa879486c0da",
+  "rank": 128,
+  "bytes": 19525932,
+  "train_pairs": 72,
+  "heldout_pairs": 26,
+  "metrics": {
+    "real": {
+      "h": {
+        "mae": 3.290877342224121,
+        "rmse": 4.694873809814453,
+        "p95": 8.745773315429688,
+        "max": 18.091262817382812
+      },
+      "m": {
+        "mae": 4.458571910858154,
+        "rmse": 9.48246955871582,
+        "p95": 17.161041259765625,
+        "max": 94.76181030273438
+      },
+      "tps": {
+        "mae": 7.973840236663818,
+        "rmse": 28.244565963745117,
+        "p95": 21.590024948120117,
+        "max": 455.1246643066406
+      }
+    },
+    "synthetic": {
+      "h": {
+        "mae": 2.9412834644317627,
+        "rmse": 5.354859828948975,
+        "p95": 12.1191987991333,
+        "max": 22.871322631835938
+      },
+      "m": {
+        "mae": 0.8046008348464966,
+        "rmse": 1.2439953088760376,
+        "p95": 2.6699633598327637,
+        "max": 6.69987678527832
+      },
+      "tps": {
+        "mae": 1.815211534500122,
+        "rmse": 3.8009047508239746,
+        "p95": 8.611557960510254,
+        "max": 23.894485473632812
+      }
+    },
+    "upstream": {
+      "h": {
+        "mae": 3.523717164993286,
+        "rmse": 4.229704856872559,
+        "p95": 6.77476692199707,
+        "max": 6.842018127441406
+      },
+      "m": {
+        "mae": 1.2425365447998047,
+        "rmse": 1.6477842330932617,
+        "p95": 3.5277295112609863,
+        "max": 5.767007827758789
+      },
+      "tps": {
+        "mae": 0.6806807518005371,
+        "rmse": 0.8552745580673218,
+        "p95": 1.597476840019226,
+        "max": 3.2456512451171875
+      }
+    }
+  },
+  "details": [
+    {
+      "name": "real:25:16",
+      "h_mae": 3.897965431213379,
+      "m_mae": 3.3244855403900146,
+      "tps_mae": 4.4322028160095215,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:16:17",
+      "h_mae": 3.323051929473877,
+      "m_mae": 2.424692392349243,
+      "tps_mae": 2.7249832153320312,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:15:5",
+      "h_mae": 9.601808547973633,
+      "m_mae": 5.912886142730713,
+      "tps_mae": 8.382040023803711,
+      "overlap_points": 201
+    },
+    {
+      "name": "real:6:7",
+      "h_mae": 3.153146743774414,
+      "m_mae": 0.28458666801452637,
+      "tps_mae": 1.9915547370910645,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:6:15",
+      "h_mae": 2.6656618118286133,
+      "m_mae": 2.3175079822540283,
+      "tps_mae": 44.210166931152344,
+      "overlap_points": 62
+    },
+    {
+      "name": "real:16:7",
+      "h_mae": 2.6430482864379883,
+      "m_mae": 0.7003234028816223,
+      "tps_mae": 2.038337469100952,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:25:24",
+      "h_mae": 1.804779291152954,
+      "m_mae": 1.3209986686706543,
+      "tps_mae": 1.1617982387542725,
+      "overlap_points": 123,
+      "independent_sift_inliers": 43,
+      "teacher_sift_median_px": 27.879528045654297,
+      "teacher_sift_p75_px": 36.98351287841797,
+      "teacher_passes_residual_gate": false,
+      "student_sift_median_px": 29.467336654663086,
+      "student_sift_p75_px": 35.3375358581543,
+      "student_passes_residual_gate": false
+    },
+    {
+      "name": "real:16:25",
+      "h_mae": 5.076491355895996,
+      "m_mae": 4.821730613708496,
+      "tps_mae": 7.045236110687256,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:6:16",
+      "h_mae": 1.9790935516357422,
+      "m_mae": 0.6049841046333313,
+      "tps_mae": 1.9405351877212524,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:26:17",
+      "h_mae": 1.2357802391052246,
+      "m_mae": 3.9040989875793457,
+      "tps_mae": 0.8763943910598755,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:15:6",
+      "h_mae": 3.0694828033447266,
+      "m_mae": 2.5271730422973633,
+      "tps_mae": 2.025575876235962,
+      "overlap_points": 207
+    },
+    {
+      "name": "real:24:16",
+      "h_mae": 2.621335029602051,
+      "m_mae": 24.89358901977539,
+      "tps_mae": 103.9154052734375,
+      "overlap_points": 69
+    },
+    {
+      "name": "real:24:15",
+      "h_mae": 1.9438800811767578,
+      "m_mae": 0.20250284671783447,
+      "tps_mae": 1.0405983924865723,
+      "overlap_points": 225
+    },
+    {
+      "name": "real:25:27",
+      "h_mae": 2.446992874145508,
+      "m_mae": 7.078869819641113,
+      "tps_mae": 33.217247009277344,
+      "overlap_points": 1,
+      "independent_sift_inliers": 16,
+      "teacher_sift_median_px": 617.3731689453125,
+      "teacher_sift_p75_px": 1192.376953125,
+      "teacher_passes_residual_gate": false,
+      "student_sift_median_px": 2083.991455078125,
+      "student_sift_p75_px": 2355.61572265625,
+      "student_passes_residual_gate": false
+    },
+    {
+      "name": "real:16:15",
+      "h_mae": 4.85828161239624,
+      "m_mae": 1.213240385055542,
+      "tps_mae": 4.095855236053467,
+      "overlap_points": 93
+    },
+    {
+      "name": "real:17:26",
+      "h_mae": 2.333238124847412,
+      "m_mae": 9.805484771728516,
+      "tps_mae": 143.1456756591797,
+      "overlap_points": 21
+    },
+    {
+      "name": "synthetic:5:0",
+      "h_mae": 4.872486114501953,
+      "m_mae": 0.2284131944179535,
+      "tps_mae": 2.278590202331543,
+      "overlap_points": 225,
+      "teacher_truth_mae": 44.640004300456255,
+      "student_truth_mae": 46.338964746723256
+    },
+    {
+      "name": "synthetic:6:1",
+      "h_mae": 11.909602165222168,
+      "m_mae": 1.4816628694534302,
+      "tps_mae": 8.351115226745605,
+      "overlap_points": 211,
+      "teacher_truth_mae": 21.166074215336973,
+      "student_truth_mae": 25.99901973741677
+    },
+    {
+      "name": "synthetic:7:2",
+      "h_mae": 1.0064563751220703,
+      "m_mae": 0.24123847484588623,
+      "tps_mae": 0.7691709995269775,
+      "overlap_points": 225,
+      "teacher_truth_mae": 88.2019099445567,
+      "student_truth_mae": 88.13774647855004
+    },
+    {
+      "name": "synthetic:15:3",
+      "h_mae": 1.0004398822784424,
+      "m_mae": 0.7322345972061157,
+      "tps_mae": 0.8131768703460693,
+      "overlap_points": 223,
+      "teacher_truth_mae": 7.662774227617741,
+      "student_truth_mae": 8.259627870276878
+    },
+    {
+      "name": "synthetic:16:4",
+      "h_mae": 0.5684765577316284,
+      "m_mae": 0.7402536869049072,
+      "tps_mae": 0.46288222074508667,
+      "overlap_points": 225,
+      "teacher_truth_mae": 1.3259331953855078,
+      "student_truth_mae": 1.316327344378469
+    },
+    {
+      "name": "synthetic:17:5",
+      "h_mae": 2.0424015522003174,
+      "m_mae": 0.7530621886253357,
+      "tps_mae": 0.9047064781188965,
+      "overlap_points": 191,
+      "teacher_truth_mae": 1.9606959699561763,
+      "student_truth_mae": 2.27267205479568
+    },
+    {
+      "name": "synthetic:24:6",
+      "h_mae": 0.8084515929222107,
+      "m_mae": 0.5691178441047668,
+      "tps_mae": 0.34781262278556824,
+      "overlap_points": 225,
+      "teacher_truth_mae": 0.6957421373050172,
+      "student_truth_mae": 0.8471093105322344
+    },
+    {
+      "name": "synthetic:25:7",
+      "h_mae": 1.321953296661377,
+      "m_mae": 1.6908236742019653,
+      "tps_mae": 0.8544216752052307,
+      "overlap_points": 225,
+      "teacher_truth_mae": 4.836957350417407,
+      "student_truth_mae": 4.261762369263895
+    },
+    {
+      "name": "upstream:carpark",
+      "h_mae": 3.133492946624756,
+      "m_mae": 1.2924717664718628,
+      "tps_mae": 0.5197316408157349,
+      "overlap_points": 105,
+      "independent_sift_inliers": 266,
+      "teacher_sift_median_px": 3.325550079345703,
+      "teacher_sift_p75_px": 4.066681385040283,
+      "teacher_passes_residual_gate": true,
+      "student_sift_median_px": 2.9090285301208496,
+      "student_sift_p75_px": 3.3462023735046387,
+      "student_passes_residual_gate": true
+    },
+    {
+      "name": "upstream:carpark-reverse",
+      "h_mae": 3.9139413833618164,
+      "m_mae": 1.192601203918457,
+      "tps_mae": 0.8416298031806946,
+      "overlap_points": 105,
+      "independent_sift_inliers": 255,
+      "teacher_sift_median_px": 2.648372173309326,
+      "teacher_sift_p75_px": 3.279665470123291,
+      "teacher_passes_residual_gate": true,
+      "student_sift_median_px": 3.43798828125,
+      "student_sift_p75_px": 4.528268337249756,
+      "student_passes_residual_gate": true
+    }
+  ],
+  "models": {
+    "warp-global.onnx": "f7109a00846012046610f65507b5b8608154686d8bbb7c0df2feb593361886a5",
+    "warp-local.onnx": "48423c3daed72c3da54d95487ea9d97fde9faa6c007d3f06da46d2bc2bfd111a"
+  }
+}

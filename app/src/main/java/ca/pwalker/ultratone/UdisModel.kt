@@ -10,15 +10,15 @@ import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
-/** Original FP32 UDIS++ frozen inference, not a substitute optical-flow model. */
+/** Original or compact teacher-distilled UDIS++ inference. */
 internal class UdisModel(private val context:Context):AutoCloseable {
     private val env=OrtEnvironment.getEnvironment()
+    val variant=UdisModelStore.active(context) ?: error("Install a verified UDIS++ model ZIP first")
     private val global:OrtSession
     private val local:OrtSession
     private var composition:OrtSession?=null
     init {
-        val root=UdisModelStore.root(context)
-        check(UdisModelStore.ready(context)){"Install the verified UDIS++ model ZIP first"}
+        val root=UdisModelStore.root(context,variant)
         global=open(File(root,"warp-global.onnx"))
         try { local=open(File(root,"warp-local.onnx")) }
         catch(t:Throwable){ global.close();throw t }
@@ -55,7 +55,8 @@ internal class UdisModel(private val context:Context):AutoCloseable {
      * It is deliberately not used to independently choose sphere-wide seams. */
     fun compositionMask(a:FloatArray,b:FloatArray,width:Int,height:Int):FloatArray {
         require(width>=512&&height>=512&&a.size==3*width*height&&a.size==b.size)
-        val net=composition?:open(File(UdisModelStore.root(context),"composition.onnx")).also{composition=it}
+        require(variant==UdisModelStore.Variant.FP32){"The Lite pack uses the existing spherical composition system"}
+        val net=composition?:open(File(UdisModelStore.root(context,variant),"composition.onnx")).also{composition=it}
         val shape=longArrayOf(1,3,height.toLong(),width.toLong())
         return tensor(a,shape).use { x -> tensor(b,shape).use { y ->
             net.run(mapOf("a" to x,"b" to y)).use {values(it,0)}
@@ -66,42 +67,56 @@ internal class UdisModel(private val context:Context):AutoCloseable {
 
 /** Models are deliberately separate from the signed APK; install once, offline. */
 internal object UdisModelStore {
-    private val hashes=mapOf(
+    enum class Variant(val label:String,val dir:String) {
+        LITE("Lite","udis-lite-v1"), FP32("FP32 reference","udis-fp32-b415895")
+    }
+    private val reference=mapOf(
         "warp-global.onnx" to "7e4eda3bfae4a564073374874d59e9548b7599756782399231dc3bbe9427ece6",
         "warp-local.onnx" to "dd4222d81cdf86c50332a1c9696125bb7dbe7aa7ddd003de3271f2d291c5aad0",
         "composition.onnx" to "c774451bfb5866c3e107c81724f23cb53d99897ec035a35b891d7eb6dff1ce21"
     )
+    private val lite=mapOf(
+        "warp-global.onnx" to "f7109a00846012046610f65507b5b8608154686d8bbb7c0df2feb593361886a5",
+        "warp-local.onnx" to "48423c3daed72c3da54d95487ea9d97fde9faa6c007d3f06da46d2bc2bfd111a"
+    )
+    private fun hashes(variant:Variant)=if(variant==Variant.LITE)lite else reference
     private const val PREF="udisExperimental"
-    fun root(context:Context)=File(context.filesDir,"udis-fp32-b415895")
-    fun ready(context:Context)=hashes.keys.all{File(root(context),it).isFile}&&File(root(context),"verified").isFile
-    fun enabled(context:Context)=ready(context)&&context.getSharedPreferences("SphereCaptureActivity",Context.MODE_PRIVATE).getBoolean(PREF,false)
-    fun setEnabled(context:Context,enabled:Boolean){context.getSharedPreferences("SphereCaptureActivity",Context.MODE_PRIVATE).edit().putBoolean(PREF,enabled&&ready(context)).apply()}
+    private const val MODEL_PREF="udisModelVariant"
+    private fun prefs(context:Context)=context.getSharedPreferences("SphereCaptureActivity",Context.MODE_PRIVATE)
+    fun root(context:Context,variant:Variant)=File(context.filesDir,variant.dir)
+    fun ready(context:Context,variant:Variant)=hashes(variant).keys.all{File(root(context,variant),it).isFile}&&File(root(context,variant),"verified").isFile
+    fun active(context:Context):Variant? {
+        val selected=Variant.values().firstOrNull{it.name==prefs(context).getString(MODEL_PREF,null)}
+        return selected?.takeIf{ready(context,it)} ?: Variant.values().firstOrNull{ready(context,it)}
+    }
+    fun ready(context:Context)=active(context)!=null
+    fun enabled(context:Context)=ready(context)&&prefs(context).getBoolean(PREF,false)
+    fun setEnabled(context:Context,enabled:Boolean){prefs(context).edit().putBoolean(PREF,enabled&&ready(context)).apply()}
+    fun select(context:Context,variant:Variant){require(ready(context,variant));prefs(context).edit().putString(MODEL_PREF,variant.name).apply()}
     private fun digest(file:File):String {
         val md=MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input -> val b=ByteArray(64*1024);while(true){val n=input.read(b);if(n<0)break;md.update(b,0,n)} }
         return md.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
     }
-    @Synchronized fun install(context:Context,uri:Uri) {
-        val root=root(context)
-        if(ready(context))return
+    @Synchronized fun install(context:Context,uri:Uri):Variant {
         val tmp=File(context.filesDir,"udis-import-tmp")
         tmp.deleteRecursively();check(tmp.mkdirs())
         try {
-            val found=mutableSetOf<String>()
+            val found=mutableMapOf<String,String>()
             var entries=0
             var total=0L
             ZipInputStream(context.contentResolver.openInputStream(uri)?:error("Cannot read model ZIP")).use { zip ->
                 while(true){
                     val entry=zip.nextEntry?:break
                     require(++entries<=12){"Unexpected model archive"}
-                    if(entry.name in hashes) {
-                        require(!entry.isDirectory&&found.add(entry.name)){"Duplicate model"}
+                    if(entry.name in reference) {
+                        require(!entry.isDirectory&&entry.name !in found){"Duplicate model"}
                         val f=File(tmp,entry.name)
                         f.outputStream().use { out ->
                             val b=ByteArray(64*1024)
                             while(true){val n=zip.read(b);if(n<0)break;total+=n;require(total<=370_000_000L){"Model ZIP too large"};out.write(b,0,n)}
                         }
-                        require(digest(f)==hashes[entry.name]){"Model checksum mismatch: "+entry.name}
+                        found[entry.name]=digest(f)
                     } else {
                         require(entry.name in setOf("manifest.json","LICENSE","NOTICE.txt")){"Unexpected model ZIP entry"}
                         val b=ByteArray(4096)
@@ -111,10 +126,16 @@ internal object UdisModelStore {
                     zip.closeEntry()
                 }
             }
-            require(found==hashes.keys){"Model ZIP is incomplete"}
-            File(tmp,"verified").writeText("UDIS++ b415895, original FP32 checkpoints")
-            root.deleteRecursively()
-            check(tmp.renameTo(root)){"Could not install model pack"}
+            val variant=Variant.values().firstOrNull{found==hashes(it)}?:error("Model ZIP checksum mismatch or incomplete pack")
+            if(variant==Variant.LITE)require(total<=20_000_000L){"Lite pack exceeds 20 MB"}
+            val root=root(context,variant)
+            if(!ready(context,variant)){
+                File(tmp,"verified").writeText("UDIS++ "+variant.label)
+                root.deleteRecursively()
+                check(tmp.renameTo(root)){"Could not install model pack"}
+            }
+            select(context,variant)
+            return variant
         }finally{tmp.deleteRecursively()}
     }
 }

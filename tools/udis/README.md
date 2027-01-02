@@ -18,3 +18,30 @@ The optional model pack is installed through DEV / Install UDIS++ model ZIP; the
 The correction evaluates a bounded number of already verified overlaps. The predicted TPS correspondences must agree with original feature tracks, have a non-folding local Jacobian, and pass image-patch validation before contributing to the existing regional fit. It never replaces source photographs or changes global camera geometry directly. See udis.json in diagnostics for attempted/accepted pairs and point counts. It does not perform UDIS++'s optional test-time gradient-based warp adaptation; that upstream procedure trains the network per pair and is not part of the frozen inference model.
 
 No claim of photo quality, device inference time, or memory footprint is made by the numerical parity test. Use the disabled mode as a control.
+
+## Lite experimental warp pack (20 MB budget)
+
+`train_lite.py` takes the pinned original warp checkpoint, a private directory
+of numbered Photo Sphere frames, and an output directory. It keeps the learned
+ResNet feature stages, correlations and convolutional regression stages; replaces
+the four largest dense matrices with rank-128 trained factorizations initialized
+from the original weights; distills the original predictions with real and
+synthetic overlapping frames and interpolated feature activations; and performs
+quantization-aware head fine-tuning. INT8 initializers are dequantized for FP32
+inference, so this is weight compression, not guaranteed INT8 compute speedup.
+The two warp graphs alone fit within 20 decimal MB. The separate composition
+network is omitted because it is already unused by the sphere pipeline.
+
+```
+python tools/udis/train_lite.py upstream warp.pth /private/frames converted-lite
+```
+
+The private training images and activation cache should not be committed.
+Install the Lite ZIP via the existing DEV import, choose Lite and enable the
+experimental correction. Existing FP32 installation remains supported. Both
+models use the same native geometry and original overlap/patch rejection gates.
+This model is **not numerically equivalent** to the reference: difficult
+held-out overlaps can yield large differences. It is not enabled by default;
+representative device and visual quality testing are still needed. The saved
+manifest lists teacher comparison and independent SIFT/homography residual
+checks (the latter are a proxy for, not the complete Android acceptance gate).
